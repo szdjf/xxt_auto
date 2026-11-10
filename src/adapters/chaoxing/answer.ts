@@ -1,0 +1,280 @@
+/**
+ * 学习通答题页解析（adapter 层）。
+ *
+ * 所有 selector 均来自 **2026-11-03 真机实测**（见《开发文档》§18.4），不是猜的：
+ *  - 题目容器：`div.singleQuesId[data]`（`data` = 题目 id）
+ *  - 题型标题：`h2.titType`（文本形如「1. 单选题」）
+ *  - 题干：`.ans-cc.timuStyle`
+ *  - **选择/判断题选项**：`span.choose[orichoice]`（选择题）/ `span.check[data]`（判断题）
+ *  - 填空：`.blankList` 内的 `blankInp`，空数在 `blankNum{qid}`
+ *  - 答案字段：`answer{qid}` / `type{qid}` / `score{qid}`
+ *
+ * ⚠️ 答题页是**一题一页**，所以这里一次只能解析出一道题。
+ *    要拿整卷必须"暂存当前题 → 翻到下一题"，那是 M3 的事。
+ */
+
+import type { RawQuestion } from "../../core/triage";
+
+export interface AnswerPageQuestion extends RawQuestion {
+  /**
+   * 页面上的答案字段名（写回时用）。
+   *
+   * ⚠️ **可能不止一个**（实测 2026-11-04）：填空题是 `answer{qid}1`、`answer{qid}2` ……
+   * 每个空一个字段（后缀是**空序号，从 1 开始**），而 `answer{qid}`（无后缀）**根本不存在**。
+   * 之前只认 `answer{qid}` → 填空题的答案**一条都写不进去**（用户反馈"填空题全是空"）。
+   *
+   * 单选/判断/多选都是**一个**字段：
+   * - 多选：`answers{qid}`（**两个 s**）
+   * - 单选/判断：`answer{qid}`
+   */
+  answerFields: string[];
+  /** 题型码字段名。 */
+  typeField: string;
+  /** 该题在整卷里的序号（页面 index 字段）。 */
+  index: number;
+  /** 页面上的作答状态（是否已作答）。 */
+  answered: boolean;
+  /** 作答记录 id（提交必需）。 */
+  workRelationAnswerId: string | null;
+  /** 页面级令牌。 */
+  enc: string | null;
+  /** 作业级令牌。 */
+  encWork: string | null;
+  /** 提交次数上限。 */
+  limitSubmitTimes: string | null;
+  /** 选项是否乱序（true 时显示顺序≠提交值，必须按文本定位）。 */
+  randomOptions: boolean;
+}
+
+/** 从表单里取某个 hidden input 的值。 */
+function hiddenValue(doc: Document, id: string): string | null {
+  const el = doc.getElementById(id) as HTMLInputElement | null;
+  if (!el) return null;
+  const v = (el.value ?? "").trim();
+  return v.length > 0 ? v : null;
+}
+
+/**
+ * 取表单里 name 形如 `answer405691362` 的字段值。
+ *
+ * ⚠️ **必须同时查 `textarea`**（实测 2026-11-04）：
+ *    填空题的答案框是 `<textarea name="answer{qid}1">`（带 `display:none`），
+ *    不是 `<input>`。只查 input → 字段"不存在" → 空数判断失效。
+ */
+function fieldValue(doc: Document, name: string): string | null {
+  const input = doc.querySelector(`input[name="${name}"]`) as HTMLInputElement | null;
+  if (input) {
+    const v = (input.value ?? "").trim();
+    return v.length > 0 ? v : null;
+  }
+  const ta = doc.querySelector(`textarea[name="${name}"]`) as HTMLTextAreaElement | null;
+  if (ta) {
+    const v = (ta.value ?? "").trim();
+    return v.length > 0 ? v : null;
+  }
+  return null;
+}
+
+/**
+ * 字段**是否存在**（不管有没有值）。
+ *
+ * 填空题的 textarea 可能存在但值为空 —— 判断"字段存不存在"要用这个，不能用 fieldValue。
+ */
+function fieldExists(doc: Document, name: string): boolean {
+  return (
+    doc.querySelector(`input[name="${name}"]`) !== null ||
+    doc.querySelector(`textarea[name="${name}"]`) !== null
+  );
+}
+
+function textOf(node: Element | null | undefined): string {
+  if (!node) return "";
+  const t = (node as HTMLElement).innerText ?? node.textContent ?? "";
+  return t.replace(/\s+/g, " ").trim();
+}
+
+/** 判断题选项：`span.check[data]` 的 data 是 true/false。 */
+function parseJudgeOptions(container: Element): Array<{ value: string; label: string }> {
+  const out: Array<{ value: string; label: string }> = [];
+  container
+    .querySelectorAll<HTMLElement>("div.clearfix.Answer, div.Answer")
+    .forEach((row) => {
+      const check = row.querySelector<HTMLElement>("span.check[data]");
+      if (!check) return;
+      const value = (check.getAttribute("data") ?? "").trim();
+      if (!value) return;
+      // 选项文本在同行的 <p> 里
+      const label = textOf(row.querySelector("p")) || check.getAttribute("aria-label") || value;
+      out.push({ value, label: label.replace(/^[AB]\.\s*/, "") });
+    });
+  return out;
+}
+
+/**
+ * 选择题选项。
+ *
+ * ⚠️ **单选和多选的 class 不一样**（实测 2026-11-03）：
+ *  - 单选：`<span data="answer{qid}" class="choose"    orichoice="A">`
+ *  - 多选：`<span data="{qid}"        class="dxcheck"  orichoice="A">`
+ * 所以两个都要查，只查 `span.choose` 会把多选题的选项**全漏掉**。
+ *
+ * 选项文本在同级的 `div.centerSpan`（id = A/B/C/D）；多选每项后面还有一个
+ * `div#redioContent{A}`（音频题用，不影响选项值）。
+ */
+function parseChoiceOptions(container: Element): Array<{ value: string; label: string }> {
+  const out: Array<{ value: string; label: string }> = [];
+  container
+    .querySelectorAll<HTMLElement>("span.choose[orichoice], span.dxcheck[orichoice]")
+    .forEach((el) => {
+      const value = (el.getAttribute("orichoice") ?? "").trim();
+      if (!value) return;
+      // 选项文本在相邻的 div.centerSpan（id = A/B/C/D）
+      const sibling = el.parentElement?.querySelector<HTMLElement>("div.centerSpan");
+      const aria = el.getAttribute("aria-label") ?? "";
+      // aria 形如「选项A.SMTP」→ 取点号后的文本
+      const ariaText = aria.includes(".") ? aria.slice(aria.indexOf(".") + 1) : "";
+      const label = textOf(sibling) || ariaText || value;
+      out.push({ value, label: label.replace(/已选择$/, "") });
+    });
+  return out;
+}
+
+/**
+ * 填空题的空数。
+ *
+ * ⚠️ 实测（2026-11-03）：**不要数 DOM 里的输入框**——页面里 `.blankList` 下的
+ * `blankInp` 元素数为 0，但真实空数是 1。权威来源是隐藏字段 `blankNum{qid}`，
+ * 它的值形如 `"1,"`（**带逗号**，多空时形如 `"1,2,"`）。
+ * 所以：优先读字段，字段读不到再退回数 DOM。
+ */
+function parseBlankCount(doc: Document, qid: string, container: Element): number {
+  const raw = fieldValue(doc, `blankNum${qid}`);
+  if (raw) {
+    // "1," → 1；"1,2," → 2；也可能是单个数字
+    const parts = raw.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+    const nums = parts.map(Number).filter((n) => Number.isFinite(n) && n > 0);
+    if (nums.length > 0) return nums.length;
+    // 形如 "3" 时直接当空数
+    const single = Number(raw);
+    if (Number.isFinite(single) && single > 0) return single;
+  }
+  // 兜底：数 DOM
+  const list = container.querySelector(".blankList");
+  if (list) {
+    const inputs = list.querySelectorAll<HTMLElement>(".blankInp, input.inp, input[type=text]");
+    if (inputs.length > 0) return inputs.length;
+  }
+  return 0;
+}
+
+/**
+ * 读出题目容器里的选项（供提交时把"选项文本"翻译回"选项字母"）。
+ *
+ * 导出给提交流程用 —— 编码多选答案时必须知道"哪个文本对应哪个字母"。
+ */
+export function readOptions(container: Element): Array<{ value: string; label: string }> {
+  const opts = parseChoiceOptions(container);
+  if (opts.length === 0) return parseJudgeOptions(container);
+  return opts;
+}
+
+/**
+ * 解析答题页当前这一道题。
+ *
+ * 返回 null 表示这一页不是答题页（或还没渲染完）。
+ */
+export function parseAnswerPage(doc: Document = document): AnswerPageQuestion | null {
+  const container = doc.querySelector<HTMLElement>("div.singleQuesId[data]");
+  if (!container) return null;
+
+  const qid = (container.getAttribute("data") ?? "").trim();
+  if (!qid) return null;
+
+  // 题型标题：「1. 单选题」
+  const typeText = textOf(container.querySelector("h2.titType")) || undefined;
+
+  // 题干：优先带 aria-label 的那个（更贴近可视题干）
+  const stemNode =
+    container.querySelector<HTMLElement>(".ans-cc.timuStyle") ??
+    container.querySelector<HTMLElement>(".fontLabel.workWrap");
+  const stem = textOf(stemNode);
+
+  // 题干里有图片 → 需人工
+  const hasImage =
+    (stemNode?.querySelectorAll("img").length ?? 0) > 0 ||
+    (container.querySelectorAll("img.ans-ued-img").length ?? 0) > 0;
+
+  // 题型码
+  const typeCode = fieldValue(doc, `type${qid}`) ?? "";
+
+  // 选项：先按选择题找，再按判断题找
+  let options = parseChoiceOptions(container);
+  if (options.length === 0) options = parseJudgeOptions(container);
+
+  const blanks = parseBlankCount(doc, qid, container);
+
+  /**
+   * 答案字段名 —— ⚠️ 三种情况（实测 2026-11-04）：
+   *
+   * | 题型 | 字段 |
+   * |---|---|
+   * | 多选 | `answers{qid}`（**两个 s**） |
+   * | 单选 / 判断 | `answer{qid}` |
+   * | **填空** | **`answer{qid}1` … `answer{qid}{n}`**（每个空一个，后缀是空序号） |
+   *
+   * 填空题**没有** `answer{qid}` 这个字段 —— 所以不能按"存在就用"的逻辑取，
+   * 必须**按空数生成**。
+   */
+  let answerFields: string[];
+  if (blanks > 0) {
+    // 填空：按空数生成 answer{qid}1..n
+    answerFields = Array.from({ length: blanks }, (_, i) => `answer${qid}${i + 1}`);
+    // 兜底：页面里若只有部分字段存在，用实际存在的那些
+    const exists = answerFields.filter((f) => fieldExists(doc, f));
+    if (exists.length > 0) answerFields = exists;
+  } else if (fieldExists(doc, `answers${qid}`)) {
+    answerFields = [`answers${qid}`];
+  } else {
+    answerFields = [`answer${qid}`];
+  }
+
+  const scoreRaw = fieldValue(doc, `score${qid}`);
+  const score = scoreRaw ? Number(scoreRaw) : undefined;
+
+  const indexRaw = hiddenValue(doc, "index");
+  const answeredRaw = answerFields.some((f) => fieldValue(doc, f) !== null);
+  const answered =
+    !!answeredRaw ||
+    !!container.querySelector("span.check.checked") ||
+    !!container.querySelector(".dxchecked") ||
+    !!container.querySelector(".check_answer");
+
+  return {
+    qid,
+    typeCode,
+    typeText,
+    stem,
+    options,
+    blanks: blanks > 0 ? blanks : undefined,
+    hasImage,
+    score: Number.isFinite(score) ? score : undefined,
+    answerFields,
+    typeField: `type${qid}`,
+    index: indexRaw ? Number(indexRaw) : 0,
+    answered,    workRelationAnswerId: hiddenValue(doc, "workRelationAnswerId"),
+    enc: hiddenValue(doc, "enc"),
+    encWork: hiddenValue(doc, "encWork"),
+    limitSubmitTimes: hiddenValue(doc, "limitWorkSubmitTimes"),
+    randomOptions: (hiddenValue(doc, "randomOptions") ?? "false") === "true",
+  };
+}
+
+/**
+ * 解析作业详情页（task-work）上的题型构成文本。
+ * 形如「共包含9道题目，其中单选题6道，多选题3道。」
+ */
+export function parseTypeSummaryText(doc: Document = document): string | null {
+  const body = doc.body?.innerText ?? "";
+  const m = body.match(/共包含[^。]{0,80}。?/);
+  return m ? m[0].trim() : null;
+}

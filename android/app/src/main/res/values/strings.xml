@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 带「嫂」字（用户要求）；当前默认「小嫂嫂助手」，换成其它只需改这一行 -->
+    <string name="app_name">小嫂嫂助手</string>
+</resources>

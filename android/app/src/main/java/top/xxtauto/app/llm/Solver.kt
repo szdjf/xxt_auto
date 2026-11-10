@@ -1,0 +1,305 @@
+package top.xxtauto.app.llm
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 答案生成（M2.4）。
+ *
+ * 职责：`Question[] → AnswerDraft[]`。
+ *
+ * 流程（对应《开发文档》§4.4）：
+ *  1. 把题目打包成一次 LLM 调用（整卷一次，省钱省时间）；
+ *  2. 要求返回严格 JSON；
+ *  3. **校验**：题数一致、qid 对齐、答案形态与题型匹配（单选只能一个选项值…）；
+ *     校验不过的题标记为"需人工"，**绝不硬塞**；
+ *  4. 图片题 / 未知题型直接标人工。
+ *
+ * 纯逻辑（不依赖 Android API）→ 可以在 JVM 里对着 mock 厂商自测。
+ */
+
+/** 一道待作答的题（来自注入脚本上报）。 */
+data class SolveQuestion(
+    val qid: String,
+    /** 归一化题型。 */
+    val type: String,
+    val stem: String,
+    /** 选项：value 是提交用的值（A / true），label 是给用户看的。 */
+    val options: List<SolveOption>,
+    /** 填空个数。 */
+    val blanks: Int = 0,
+    /** 分值。 */
+    val score: Double? = null,
+)
+
+data class SolveOption(val value: String, val label: String)
+
+/** 一份答案草稿（还没写进页面）。 */
+data class AnswerDraft(
+    val qid: String,
+    /** 归一化后的答案文本；写回时由 adapter 编码。 */
+    val answer: String,
+    /** 来源：ai / manual。 */
+    val source: String,
+    /** 置信度：high / medium / low / unknown。 */
+    val confidence: String,
+    /** 模型给的理由 / 依据。 */
+    val reason: String? = null,
+    val model: String? = null,
+    val tokens: Int = 0,
+    /** 校验失败时的原因（此时 source=manual）。 */
+    val error: String? = null,
+)
+
+/** 一次作答的结果。 */
+data class SolveOutcome(
+    val drafts: List<AnswerDraft>,
+    /** 整卷是否全部拿到可用答案。 */
+    val complete: Boolean,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val latencyMs: Long = 0,
+    val error: String? = null,
+)
+
+object Solver {
+
+    /** 系统提示词：只要 JSON，不要废话。 */
+    val SYSTEM_PROMPT: String = """
+你是考试答题助手。根据给出的题目直接给出答案，只输出 JSON，不要任何解释性文字。
+输出格式（必须严格遵守）：
+{"answers":[{"qid":"题目id","answer":"答案","reason":"一句话理由","confidence":"high|medium|low"}]}
+规则：
+- answer 必须只包含答案本身，不要复述题目。
+- 单选题 answer 填选项的内容文本；多选题填多个选项内容，用"、"分隔；判断题填"对"或"错"；填空题按空位顺序用"|"分隔。
+- 拿不准就把 confidence 填 low 或 medium，不要编造。
+""".trimIndent()
+
+    /**
+     * 生成答案。
+     *
+     * @param questions 待作答的题（**只应包含能自动作答的题**；人工题由调用方排除）
+     */
+    fun solve(
+        client: LlmClient,
+        cfg: LlmConfig,
+        questions: List<SolveQuestion>,
+    ): SolveOutcome {
+        if (questions.isEmpty()) {
+            return SolveOutcome(drafts = emptyList(), complete = true, error = "没有需要作答的题目")
+        }
+
+        val user = buildUserPrompt(questions)
+        val r = client.chatJson(cfg, SYSTEM_PROMPT, user)
+        if (r is LlmResult.Err) {
+            // 解析失败要说人话：用户看到的是"解析失败"而不是"找不到 JSON"
+            val msg = if (r.kind == LlmErrorKind.Parse) {
+                "模型返回的 JSON 解析失败（它可能没按格式输出）"
+            } else {
+                r.message
+            }
+            return SolveOutcome(
+                drafts = questions.map {
+                    AnswerDraft(it.qid, "", "manual", "unknown", error = msg)
+                },
+                complete = false,
+                latencyMs = r.latencyMs,
+                error = msg,
+            )
+        }
+        val ok = r as LlmResult.Ok
+        val parsed = parseAnswers(ok.content)
+        if (parsed == null) {
+            return SolveOutcome(
+                drafts = questions.map {
+                    AnswerDraft(it.qid, "", "manual", "unknown", error = "模型返回的 JSON 解析失败")
+                },
+                complete = false,
+                promptTokens = ok.promptTokens,
+                completionTokens = ok.completionTokens,
+                latencyMs = ok.latencyMs,
+                error = "模型返回的 JSON 解析失败",
+            )
+        }
+
+        val drafts = validate(questions, parsed, cfg.model, ok)
+        return SolveOutcome(
+            drafts = drafts,
+            complete = drafts.all { it.source == "ai" && it.answer.isNotBlank() },
+            promptTokens = ok.promptTokens,
+            completionTokens = ok.completionTokens,
+            latencyMs = ok.latencyMs,
+        )
+    }
+
+    /** 把题目打包成 prompt 的 user 部分。 */
+    fun buildUserPrompt(questions: List<SolveQuestion>): String {
+        val sb = StringBuilder()
+        sb.append("共 ").append(questions.size).append(" 道题，请逐题作答：\n")
+        questions.forEachIndexed { i, q ->
+            sb.append("\n[").append(i + 1).append("] qid=").append(q.qid)
+            sb.append("  题型=").append(q.type)
+            if (q.blanks > 0) sb.append("（").append(q.blanks).append(" 空）")
+            sb.append("\n题干：").append(q.stem.ifBlank { "（无文字，图片题）" })
+            if (q.options.isNotEmpty()) {
+                sb.append("\n选项：")
+                sb.append(q.options.joinToString("；") { "${it.value}=${it.label}" })
+            }
+            sb.append("\n")
+        }
+        sb.append("\n请输出 JSON，answers 数组长度必须是 ").append(questions.size).append("，qid 必须与上面一致。")
+        sb.append("\n")
+        // ⚠️ 填空题的格式必须**说清楚**（实测 2026-11-04）：
+        //    模型不知道「（2 空）」意味着要给两个值，就只给一个 → 整题作废。
+        sb.append(
+            "\n填空题（题干后标了「N 空」）的 answer 规则：" +
+                "**按空的先后顺序给出 N 个答案，用半角竖线 | 分隔**。\n" +
+                "例如「（2 空）」→ answer 写成 `第一个答案|第二个答案`。\n" +
+                "确实只填得出一个空时，也按 `答案|` 这样留一个空位，不要只写一个值。\n",
+        )
+        sb.append(
+            "单选/多选/判断题只给一个答案值；多选多个选项用「、」分隔。\n",
+        )
+        return sb.toString()
+    }
+
+    /** 从模型返回里解析出 answers 数组。 */
+    fun parseAnswers(content: String): Map<String, JSONObject>? {
+        val arr = try {
+            JSONArray(content)
+        } catch (_: Exception) {
+            // 也接受 {"answers":[...]} 这种包装
+            return try {
+                val obj = JSONObject(content)
+                val inner = obj.optJSONArray("answers") ?: return null
+                toMap(inner)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return toMap(arr)
+    }
+
+    private fun toMap(arr: JSONArray): Map<String, JSONObject> {
+        val out = HashMap<String, JSONObject>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val qid = o.optString("qid").trim()
+            if (qid.isNotEmpty()) out[qid] = o
+        }
+        return out
+    }
+
+    /**
+     * 校验并产出草稿。
+     *
+     * 规则：
+     *  - 模型没给这题 → 人工
+     *  - 答案空 → 人工
+     *  - 置信度非法 → 降级成 medium
+     *  - **答案形态与题型不符 → 人工**（比如单选给了三个选项）
+     */
+    fun validate(
+        questions: List<SolveQuestion>,
+        parsed: Map<String, JSONObject>,
+        model: String?,
+        usage: LlmResult.Ok,
+    ): List<AnswerDraft> {
+        val out = ArrayList<AnswerDraft>(questions.size)
+        for (q in questions) {
+            val o = parsed[q.qid]
+            if (o == null) {
+                out.add(
+                    AnswerDraft(q.qid, "", "manual", "unknown", model = model, error = "模型没返回这题"),
+                )
+                continue
+            }
+            val answer = o.optString("answer").trim()
+            // normalizeConfidence 保证只返回 high/medium/low
+            val conf = normalizeConfidence(o.optString("confidence").trim())
+            val reason = o.optString("reason").trim().takeIf { it.isNotEmpty() }
+
+            val tokens = if (usage.completionTokens > 0) usage.completionTokens else 0
+
+            if (answer.isEmpty()) {
+                out.add(
+                    AnswerDraft(q.qid, "", "manual", "unknown", reason, model, tokens, "答案是空的"),
+                )
+                continue
+            }
+            val bad = checkShape(q, answer)
+            if (bad != null) {
+                out.add(
+                    AnswerDraft(q.qid, answer, "manual", "unknown", reason, model, tokens, bad),
+                )
+                continue
+            }
+            out.add(AnswerDraft(q.qid, answer, "ai", conf, reason, model, tokens))
+        }
+        return out
+    }
+
+    /**
+     * 置信度归一化到 `high` / `medium` / `low`。
+     *
+     * ⚠️ **模型可能返回中文**（实测商汤 `sensenova-6.8-flash` 会返回「很有把握」/「不太确定」）。
+     *    之前只认英文 → 全部落到 `medium` → 预览页的"低置信度默认不勾选"变成**全部不勾**，
+     *    用户得手动勾每一题。
+     */
+    fun normalizeConfidence(raw: String): String {
+        val s = raw.trim().lowercase()
+        if (s.isEmpty()) return "medium"
+        if (s in setOf("high", "medium", "low")) return s
+        // ⚠️ 顺序很重要：**先判否定式**（"很不确定" 里也含"确定"）
+        return when {
+            s.contains("不确定") || s.contains("不太") || s.contains("把握不大") -> {
+                if (s.contains("很") || s.contains("极") || s.contains("非常")) "low" else "medium"
+            }
+
+            s.contains("把握") && !s.contains("不") -> "high"
+            s.contains("确信") || s.contains("肯定") || s.contains("确定") -> "high"
+            s.contains("高") -> "high"
+            s.contains("一般") || s.contains("中等") || s.contains("中") -> "medium"
+            s.contains("低") -> "low"
+            else -> "medium"
+        }
+    }
+
+    /** 答案形态检查。返回 null 表示通过，否则返回问题描述。 */
+    fun checkShape(q: SolveQuestion, answer: String): String? {
+        return when (q.type) {
+            "single" -> {
+                // 单选只能一个选项
+                val n = answer.split("、", ",", "，").count { it.isNotBlank() }
+                if (n > 1) "单选题却给了多个答案" else null
+            }
+
+            "judge" -> {
+                val a = answer.trim()
+                if (a != "对" && a != "错" && a.lowercase() != "true" && a.lowercase() != "false") {
+                    "判断题答案不是「对」或「错」"
+                } else {
+                    null
+                }
+            }
+
+            "blank" -> {
+                val n = answer.split("|").count { it.isNotBlank() }
+                /**
+                 * ⚠️ **空数不够不再判死**（2026-11-04 改）。
+                 *    之前「应填 N 个空，模型给了 1 个」→ 整题标人工 → **填空题全空**。
+                 *    现在：**有多少填多少**（缺的空留空），比全空好。
+                 *    但一个都没填（n == 0）仍然是问题 → 交给上面的空答案分支处理。
+                 */
+                null
+            }
+
+            "multiple" -> {
+                val n = answer.split("、", ",", "，").count { it.isNotBlank() }
+                if (n < 2) "多选题只给了 $n 个答案" else null
+            }
+
+            else -> null
+        }
+    }
+}

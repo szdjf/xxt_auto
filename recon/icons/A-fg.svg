@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108">
+  <!-- 双马尾 -->
+  <ellipse cx="30" cy="58" rx="9" ry="14" fill="#C2185B"/>
+  <ellipse cx="78" cy="58" rx="9" ry="14" fill="#C2185B"/>
+  <!-- 呆毛 -->
+  <path d="M54 30 q6 -10 12 -6" stroke="#C2185B" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <!-- 脸 -->
+  <circle cx="54" cy="56" r="24" fill="#FFF7F8"/>
+  <circle cx="54" cy="56" r="24" fill="none" stroke="#E8547C" stroke-width="3"/>
+  <!-- 刘海 -->
+  <path d="M30 52 q24 -20 48 0 q-6 -14 -24 -14 q-18 0 -24 14z" fill="#E8547C"/>
+  <!-- 眼睛 -->
+  <ellipse cx="45" cy="56" rx="3.4" ry="4.6" fill="#C2185B"/>
+  <ellipse cx="63" cy="56" rx="3.4" ry="4.6" fill="#C2185B"/>
+  <circle cx="46.2" cy="54.4" r="1.2" fill="#FFF7F8"/>
+  <circle cx="64.2" cy="54.4" r="1.2" fill="#FFF7F8"/>
+  <!-- 腮红 -->
+  <ellipse cx="38" cy="64" rx="4" ry="2.6" fill="#FFD9E2"/>
+  <ellipse cx="70" cy="64" rx="4" ry="2.6" fill="#FFD9E2"/>
+  <!-- 笑嘴 -->
+  <path d="M50 66 q4 4 8 0" stroke="#C2185B" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  明文流量策略：Learning/Chaoxing 系站点仍有部分子资源走 http。
+  只对这些域名放行明文，其余一律禁止（比全局 usesCleartextTraffic=true 安全得多）。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">chaoxing.com</domain>
+        <domain includeSubdomains="true">chaoxing.net</domain>
+        <domain includeSubdomains="true">mooc.chaoxing.com</domain>
+        <domain includeSubdomains="true">edu.cn</domain>
+    </domain-config>
+</network-security-config>

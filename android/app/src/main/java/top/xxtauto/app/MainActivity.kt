@@ -1,0 +1,2954 @@
+package top.xxtauto.app
+
+import android.os.Bundle
+import java.util.Timer
+import java.util.TimerTask
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import org.json.JSONObject
+import top.xxtauto.app.app.AppState
+import top.xxtauto.app.app.AppTab
+import top.xxtauto.app.app.SettingsStore
+import top.xxtauto.app.login.LoginClient
+import top.xxtauto.app.login.LoginResult
+import top.xxtauto.app.login.Redact
+import top.xxtauto.app.llm.LlmClient
+import top.xxtauto.app.llm.AnswerDraft
+import top.xxtauto.app.llm.LlmProviders
+import top.xxtauto.app.llm.LlmConfig
+import top.xxtauto.app.llm.LlmErrorKind
+import top.xxtauto.app.llm.LlmResult
+import top.xxtauto.app.llm.SolveOption
+import top.xxtauto.app.llm.SolveQuestion
+import top.xxtauto.app.llm.Solver
+import top.xxtauto.app.queue.QueueRunner
+import top.xxtauto.app.scan.Scanner
+import top.xxtauto.app.scan.ScanStore
+import top.xxtauto.app.ui.AppRoot
+import top.xxtauto.app.ui.theme.XxtTheme
+import top.xxtauto.app.web.WebShell
+import top.xxtauto.app.shuake.ShuakeMode
+
+class MainActivity : ComponentActivity() {
+
+    /**
+     * **申请存储权限**（2026-11-06 · Android 10 兼容）。
+     *
+     * 只有 API 29（Android 10）需要弹窗申请 —— 它虽然有 `requestLegacyExternalStorage`，
+     * 但 WRITE_EXTERNAL_STORAGE 在 Android 6.0+ 已经是运行时权限，必须真实授予。
+     *
+     * API 30+ 要「所有文件访问」，不能弹窗申请，设置页有引导按钮。
+     * API < 29 安装即授予，不用管。
+     *
+     * 拿不到权限不影响主流程（只是 Key 卸载后不保留）。
+     */
+    private fun requestStoragePermissionIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT != android.os.Build.VERSION_CODES.Q) return
+        val perms = arrayOf(
+            android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            android.Manifest.permission.READ_EXTERNAL_STORAGE,
+        )
+        val missing = perms.filter {
+            checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) return
+        try {
+            androidx.core.app.ActivityCompat.requestPermissions(this, missing.toTypedArray(), 1001)
+            state.addLog("shell", "info", "申请存储权限（用于 Key 跨卸载备份）")
+        } catch (e: Exception) {
+            state.addLog("shell", "warn", "申请存储权限失败：${e.message}")
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1001) {
+            val ok = grantResults.isNotEmpty() &&
+                grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }
+            state.addLog(
+                "shell",
+                if (ok) "info" else "warn",
+                if (ok) "存储权限已授予（Key 可跨卸载备份）"
+                else "没拿到存储权限，Key 备份功能不可用（其他功能不受影响）",
+            )
+        }
+    }
+
+    private lateinit var shell: WebShell
+    private lateinit var state: AppState
+    private lateinit var settings: SettingsStore
+    private lateinit var loginClient: LoginClient
+    private val llmClient = LlmClient()
+    private lateinit var queueRunner: QueueRunner
+
+    /**
+     * 是否正在等待章节页面加载（2026-11-06）。
+     *
+     * 点了课程后先导航到中间页，页面到位时再发 
+eadChaptersFromDom 读活的 DOM。
+     */
+    private var awaitingChapters = false
+
+    /** 当前验证码识别到第几次（2026-11-06）。 */
+    private var pendingCaptchaAttempt = 0
+
+    /** 上次提交验证码的时间戳（防 3 秒内重复提交，2026-11-10 加）。 */
+    private var lastCaptchaSubmitAt = 0L
+
+    /**
+     * **是否还需要预取章节验证码**（2026-11-08 加）。
+     *
+     * 改成「原生抓 HTML + loadDataWithBaseURL 注入」后，`knowledge/cards`
+     * 本身就是完整的任务页，**不需要再过章节验证码**。
+     *
+     * 留成常量而不是直接删代码：
+     *  - 万一注入方案行不通，改回 `true` 就能恢复原来的验证码流程
+     *  - 避免以后看不懂为什么这段代码"没被调用"
+     */
+    private val NEED_CAPTCHA_PREFETCH = false
+
+    /**
+     * **最近一次拿到的验证码图（base64）**（2026-11-08 加）。
+     *
+     * ## 为什么必须缓存
+     *
+     * 实测：学习通对取图端点**限流** ——
+     *  - 第 1 次请求 → 200，正常给图（`img 单次加载 140x50`）
+     *  - 第 2 次请求 → **回 HTML 反爬页**（`canvas 读图失败（0x0）`）
+     *
+     * 所以"识别不可信 → 换一张图重试"这条路**根本走不通**：
+     * 服务端不会再给新图，而会话里的码还是首张那个。
+     *
+     * ⇒ 重试必须**复用首张图重新识别**（加大投票数），而不是重新取图。
+     */
+    private var lastVerifyCaptchaB64: String = ""
+    private var lastVerifyCaptchaMime: String = "image/png"
+
+    /** 作业扫描器（2026-11-05 新增）。 */
+    private var scanner: Scanner? = null
+
+    /**
+     * **验证码自动换图的轮数**（2026-11-07 加）。
+     *
+     * 每次「点章节」都重置为 0；识别不可信就 +1，超过 3 轮停手让用户手输。
+     * ⚠️ 必须是成员变量而不是局部变量 —— 递归调用 `autoRetryCaptcha`
+     * 靠它计数，写死常量会死循环（实测踩过）。
+     */
+    private var captchaRetryRound = 0
+
+    /** 用当前设置拼一份模型调用配置（Key 只在内存里传，不落日志）。 */
+    private fun llmConfig(): LlmConfig = LlmConfig(
+        providerId = settings.providerId,
+        baseUrl = settings.baseUrl,
+        apiKey = settings.apiKey,
+        model = settings.model,
+        timeoutMs = settings.timeoutSeconds * 1000,
+        maxRetries = settings.retries,
+    )
+
+    /**
+     * **验证码专用的模型配置**（2026-11-07 加）。
+     *
+     * ## 为什么必须分开
+     *
+     * 实测配置是 `deepseek-v4.1-flash` —— **非视觉模型**。
+     * 把验证码图丢给它，它只能瞎猜，正确率当然低。
+     *
+     * 这里优先读 `captchaModel` / `captchaApiKey` / `captchaBaseUrl`；
+     * 没配就回落到作答模型（万一用户作答模型本来就是视觉模型，也能用）。
+     */
+    private fun captchaConfig(): LlmConfig {
+        val base = llmConfig()
+        val model = settings.captchaModel.ifBlank { base.model }
+        val key = settings.captchaApiKey.ifBlank { base.apiKey }
+        val url = settings.captchaBaseUrl.ifBlank { base.baseUrl }
+        return base.copy(model = model, apiKey = key, baseUrl = url)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+
+        state = AppState()
+        settings = SettingsStore(applicationContext)
+        /**
+         * **从公共目录恢复 API Key**（2026-11-05 新增）。
+         *
+         * 用户需求：「key 每次都要重新输入吗？能保存到本地，卸载重装也能读到」。
+         *
+         * 时机：必须在 `needsSetup` 判定**之前** ——
+         * 否则重装后 key 还没恢复就判成"新用户"，会被踢去设置页。
+         */
+        val restoredKeys = settings.restoreKeysFromBackup()
+
+        // 真提交审计持久化：注入 store → 启动时把历史读回内存（2026-11-04）
+        state.auditStore = settings
+        /**
+         * **注入空课名单**（2026-11-06）。
+         *
+         * 用户点某门课确认没章节后，courseId 记进 SettingsStore，
+         * 下次拉取时自动隐藏 —— 等效于「拉取时排除」，但零风控。
+         */
+        state.emptyCourseIds = settings.emptyCourseIds
+        state.onMarkCourseEmpty = { cid -> settings.markCourseEmpty(cid) }
+        /**
+         * **验证码图片到达 → 交给视觉模型识别**（2026-11-06）。
+         */
+        state.onVerifyCaptchaImage = { b64, mime -> onVerifyCaptchaImage(b64, mime) }
+        state.restoreSubmitAudits()
+        // 「AI 做过的作业 / 还有空题」记录也持久化（2026-11-05 需求2）
+        state.restoreBlankWorks()
+        // 纯 UI 预览模式：载入假数据方便验收排版（正常用户路径不会进这里）
+        if (settings.uiPreview) {
+            state.loadPreviewFixture()
+        }
+        /**
+         * **首次启动的使用说明 / 风险告知**（2026-11-04 加）。
+         *
+         * 用户要求：「所有东西在启动进入之后弄个弹窗吧，同意讲解一下」。
+         * 判据：`SettingsStore.agreedDisclaimer` 为 false（全新安装 / 清过数据）
+         *      → 弹全屏不可跳过的说明，把工具边界 + 封号/多端/考试风险一次讲清。
+         * 同意后写持久化，以后不再弹；点不同意直接退出 App。
+         */
+        state.showDisclaimer = !settings.agreedDisclaimer
+        shell = WebShell(this, state)
+        loginClient = LoginClient()
+
+        state.addLog("shell", "info", "启动：WebView 外壳就绪（v2.13.0）")
+        if (restoredKeys > 0) {
+            state.addLog("llm", "info", "已从 Download/xxt_auto/keys.json 恢复 $restoredKeys 个厂商的 API Key")
+        }
+
+        /**
+         * **申请存储权限**（2026-11-06 加 · Android 10 兼容）。
+         *
+         * ## 为什么 Android 10 也需要申请
+         *
+         * 之前 `KeyBackup.hasPermission()` 在 API < 30 一律返回 `true`，
+         * 理由是「WRITE_EXTERNAL_STORAGE 已在 manifest 声明（安装即授予）」——
+         * **这是错的**。从 Android 6.0 起存储权限就是运行时权限，
+         * Android 10 上必须用户在系统里真实授予。
+         *
+         * 实测 MI 8（Android 10）没给权限就报：
+         * ```
+         * [keybackup] 读取失败：FileNotFoundException:
+         *   /storage/emulated/0/Download/xxt_auto/keys.json: open failed: EACCES
+         * ```
+         *
+         * ## 处理方式
+         *
+         * - API 30+：需要「所有文件访问」，没法弹窗申请 →
+         *   保持现状（设置页有「开启权限」按钮跳系统设置）
+         * - API 29：直接弹系统权限框（WRITE/READ_EXTERNAL_STORAGE）
+         * - API < 29：安装即授予，不用管
+         *
+         * 拿不到权限也不影响主流程 —— App 只是「卸载后 Key 不保留」而已。
+         */
+        requestStoragePermissionIfNeeded()
+
+        /**
+         * **新用户引导**（2026-11-04 加，为了便于分发）。
+         *
+         * 场景：把这个 APK 发给同学用。他们的手机上**没有任何 Key**
+         * （key 存在每台设备自己的 `SharedPreferences`，`MODE_PRIVATE`，不随 APK 走），
+         * 所以第一次打开必须先引导他们去注册 + 填自己的 key。
+         *
+         * 判据：`providerId` 还是预置默认值 **且** 该厂商的 key 为空
+         *      → 说明从来没配过（老用户升级不会误触发）。
+         */
+        run {
+            val p = LlmProviders.byId(settings.providerId)
+            val noKey = settings.apiKeyFor(p.id).isBlank() && settings.apiKey.isBlank()
+            state.needsSetup = noKey
+            if (noKey) {
+                state.tab = AppTab.Settings
+                state.addLog(
+                    "llm", "info",
+                    "第一次使用：先去设置页填你自己的模型 Key（商汤/百炼都有免费额度，注册就能拿）",
+                )
+            }
+        }
+
+        // ── 刷课（M4.5）：页面到了对应域就发对应命令 ────────────
+        shell.onPageReady = { url ->
+        /**
+         * **捕获 URL 变化里的 enc**（2026-11-06）。
+         *
+         * 用户在 App 内手动点课程时，学习通 302 到
+         * `/mycourse/stu?courseid=…&enc=xxx` —— 那个 enc 是
+         * **一次性会话令牌**，只在这一跳出现，过后就变。
+         *
+         * 抓到就缓存，下次同一门课直接复用，不用再手动点。
+         */
+        shell.onUrlObserved = { u ->
+            if (u.contains("/mycourse/stu") && u.contains("enc=")) {
+                val enc = Regex("[?&]enc=([a-fA-F0-9]{16,})").find(u)?.groupValues?.get(1) ?: ""
+                val cid = Regex("[?&]courseid=(\\d+)").find(u)?.groupValues?.get(1) ?: ""
+                if (enc.isNotEmpty() && cid.isNotEmpty()) {
+                    val prev = settings.getCourseEnc(cid)
+                    if (prev != enc) {
+                        settings.setCourseEnc(cid, enc)
+                        state.addLog("shuake", "info", "已学到课程 $cid 的 enc（以后自动进章节）")
+                    }
+                    // 到了章节页 → 直接读 DOM
+                    if (state.showShuakeWeb) {
+                        shell.sendCommand("readChaptersFromDom", "{}")
+                    }
+                }
+            }
+        }
+            /**
+             * **记录所有页面 URL**（2026-11-06 诊断）。
+             *
+             * 目的：抓"真实点击课程时用的 enc"。
+             * 已知框架页给的 enc 会被服务端拒（「参数验证不通过」），
+             * 而用户手动点课程时 URL 里带的 enc 是对的 ——
+             * 那个 enc 只能从这里捕获。
+             */
+            if (url.contains("mycourse") || url.contains("enc=") || url.contains("antispider")) {
+                state.addLog("shuake", "debug", "页面: $url")
+            }
+            /**
+             * **等待章节页面的场景**（2026-11-06）。
+             *
+             * 点课程 → 导航到中间页 → 学习通跳到 `/mycourse/stu` →
+             * 页面渲染完 → 这里发 `readChaptersFromDom` 读活的 DOM。
+             *
+             * ⚠️ 必须等页面**真的渲染完**再读，所以用 onPageReady
+             *    （WebViewClient.onPageFinished 的回调）而不是立即读。
+             */
+            /**
+             * **被反爬拦到验证页**（2026-11-06）。
+             *
+             * 实测：导航 `stucoursemiddle` **单次也会立刻**被重定向到
+             * `antispiderShowVerify.ac`（0.2 秒内），跟请求频率无关 ——
+             * 这个入口对 WebView 完全封死。
+             *
+             * 处理：告知用户需要手动过验证码，并提供「显示网页」让他自己点。
+             * 过了之后会话会被信任，再试就能进章节。
+             */
+            /**
+             * **手动点击课程 → 自动抓 enc**（2026-11-06 最终方案）。
+             *
+             * ## 为什么必须这样
+             *
+             * 实测结论（多轮验证）：
+             *  - 自己拼参数 → 「参数验证不通过」（783 字节）
+             *  - 框架页的 enc → 值是错的
+             *  - 课程列表块 → 根本没有 enc 字段
+             *  - 导航 stucoursemiddle → **必定**被重定向到反爬验证页
+             *  - 切桌面 UA → 一样被拒
+             *
+             * **enc 只在真人点击课程时由学习通动态生成。**
+             *
+             * ## 方案
+             *
+             * 用户点「显示网页」→ 在 App 内 WebView 里自己点课程 →
+             * 页面跳到 `/mycourse/stu?…&enc=xxx` → 这里截下 enc 并缓存 →
+             * 之后同类请求直接复用。
+             */
+            run {
+                val m = Regex("[?&]enc=([a-fA-F0-9]{16,})").find(url)
+                val e = m?.groupValues?.get(1) ?: ""
+                if (e.isNotEmpty()) {
+                    val cid = Regex("[?&]courseid=(\\\\d+)").find(url)?.groupValues?.get(1) ?: ""
+                    if (cid.isNotEmpty()) {
+                        settings.setCourseEnc(cid, e)
+                        state.addLog("shuake", "info", "已捕获课程 $cid 的真实 enc（下次自动复用）")
+                    }
+                }
+            }
+            if (url.contains("antispiderShowVerify")) {
+                awaitingChapters = false
+                /**
+                 * **自动过验证码**（2026-11-06）。
+                 *
+                 * ## 实测结构（很简单）
+                 *
+                 * ```html
+                 * <form action="/html/processVerify.ac">
+                 *   <input type="hidden" name="app" value="0">
+                 *   <input id="ucode" name="ucode" maxlength="4">   ← 4 位字母数字
+                 *   <img id="ccc" src="/processVerifyPng.ac?t=随机" width="104" height="44">
+                 *   <input type="submit" value="提交">
+                 * </form>
+                 * ```
+                 *
+                 * **无 canvas、无 SDK、无轨迹校验、无加密参数** —— 纯 OCR 就能过。
+                 *
+                 * ## 流程
+                 *
+                 * ```
+                 * 验证页 → fetchVerifyCaptcha（取图 base64）
+                 *        → 视觉模型识别 4 位字符
+                 *        → submitVerifyCaptcha（填 ucode + 提交）
+                 *        → 页面 302 回原页 → 继续拉章节
+                 * ```
+                 */
+                state.shuake.phase = "过反爬验证"
+                state.shuake.statusText = "学习通要求验证，正在自动识别…"
+                state.addLog("shuake", "info", "遇到反爬验证，尝试自动识别验证码")
+                autoSolveVerifyCaptcha(1)
+            }
+            val chapterPageReady = awaitingChapters && url.contains("/mycourse/stu")
+            if (awaitingChapters) {
+                state.addLog("shuake", "debug", "等待章节页，当前 URL: $url")
+            }
+            if (chapterPageReady) {
+                awaitingChapters = false
+                state.addLog("shuake", "info", "章节页已加载，读取章节列表")
+                shell.sendCommand("readChaptersFromDom", "{}")
+            } else when {
+                // 课程域：拉课程列表 / 章节树
+                url.contains("mooc2-ans.chaoxing.com") -> {
+                    val sk = state.shuake
+                    when {
+                        sk.courses.isEmpty() -> {
+                            sk.phase = "拉课程"
+                            sk.statusText = "正在拉课程列表…"
+                            sk.loadProgress("正在解析课程列表…")
+                            state.bgTaskProgress("正在解析课程列表…")
+                            shell.sendCommand("shuakeCourses", "{}")
+                        }
+
+                        sk.chapters.isEmpty() && sk.selectedCourse != null -> {
+                            val c = sk.selectedCourse
+                            sk.phase = "拉章节"
+                            sk.statusText = "正在拉《${c?.title ?: ""}》的章节…"
+                            sk.loadProgress("正在拉《${c?.title ?: ""}》的章节…")
+                            state.bgTaskProgress("正在拉《${c?.title ?: ""}》的章节…")
+                            /**
+                             * ⚠️ **改用「导航 + 读 DOM」，不用 fetch**（2026-11-06）。
+                             *
+                             * 之前用 `fetch()` 拉章节，两个死路：
+                             *  1. **跨域**：`fetch("https://mooc1.chaoxing.com/visit/stucoursemiddle…")`
+                             *     在 `mooc2-ans.chaoxing.com` 页面上跑 → 同源策略拦截
+                             *     → `Failed to fetch`（实测）
+                             *  2. **参数错**：自己拼 cpi/enc → 服务端 783 字节
+                             *     `<p>参数验证不通过</p>`
+                             *
+                             * 现在的流程：
+                             * ```
+                             * ① loadUrl(课程中间页 href)   ← 浏览器导航，不受同源限制
+                             * ② 学习通自己跳到 /mycourse/stu 并渲染章节 DOM
+                             * ③ onPageReady 里发 readChaptersFromDom → 直接读活的 DOM
+                             * ```
+                             */
+                            val href = c?.href ?: ""
+                            if (href.isNotBlank()) {
+                                awaitingChapters = true
+                                shell.openUrl(href)
+                            } else {
+                                // 没有 href 才退回老的 fetch 方式
+                                shell.sendCommand(
+                                    "shuakeChapters",
+                                    org.json.JSONObject()
+                                        .put("courseId", c?.courseId ?: "")
+                                        .put("clazzId", c?.clazzId ?: "")
+                                        .put("cpi", c?.cpi ?: "")
+                                        .toString(),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 章节学习页（mooc1 域）：取章节验证码
+                // ⚠️ 必须**等页面加载完**再发 —— 提前发会拿到 HTML 错误页（实测 contentType=text/html）
+                url.contains("/mycourse/studentstudy") && state.shuake.phase == "等验证码" -> {
+                    shell.sendCommand("shuakeCaptcha", "{}")
+                }
+
+                /**
+                 * **提交验证码后的收尾**（2026-11-05 修「提交验证码慢」）。
+                 *
+                 * 用户反馈：「提交验证码慢的问题」。
+                 *
+                 * 真正的 bug：`onShuakeLoadTasks` 把 phase 设成 `"过验证码"`，
+                 * 但**没有任何地方消费这个 phase** ——
+                 * 等待它的代码只认 `"等验证码"`，所以：
+                 *   ① 状态永远卡在"正在提交章节验证码…"
+                 *   ② 页面其实早就过了，但没人去拉任务列表
+                 *   ③ 用户只能干等，看起来就是"很慢/卡住"
+                 *
+                 * 现在：页面回到 studentstudy 且 phase=过验证码 → 说明验证码已过，
+                 * 立刻拉任务列表、切到"刷课中"。
+                 */
+                url.contains("/mycourse/studentstudy") && state.shuake.phase == "过验证码" -> {
+                    val sk = state.shuake
+                    sk.phase = "拉任务"
+                    sk.statusText = "验证码已过，正在拉本节任务…"
+                    // 拉任务只需要章节参数；验证码已过，传空即可
+                    shell.sendCommand(
+                        "shuakeTasks",
+                        org.json.JSONObject()
+                            .put("chapterId", sk.selectedChapter?.chapterId ?: "")
+                            .put("verifyCode", "")
+                            .toString(),
+                    )
+                }
+
+                // 章节页加载完（拿到验证码之后）：若页面已经有 video → 直接设倍速
+                url.contains("/mycourse/studentstudy") &&
+                    state.shuake.phase != "等验证码" &&
+                    state.shuake.phase != "过验证码" -> {
+                    val sk = state.shuake
+                    if (sk.videoCount == 0) {
+                        shell.sendCommand(
+                            "shuakeSetSpeed",
+                            org.json.JSONObject().put("rate", sk.speed).toString(),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 整卷采集完成后：推进队列 → 调模型生成答案草稿（M2.4）
+        state.onPaperReady = {
+            if (state.queueRunning) {
+                // 队列模式：标记"已采集" → 推进到"作答中"（这一步会调 solve）
+                queueRunner.markCollected()
+            } else if (scanner?.isRunning() == true) {
+                // 扫描模式：收结果 → 进下一份（2026-11-05）
+                scanner?.step()
+            } else if (state.solveRequested) {
+                // 用户点了「让 AI 做」→ 接着调模型
+                runSolve()
+            }
+        }
+
+        // 服务端要求验证码时：去拉图片（网页侧取，因为要 cookie）
+        state.onCaptchaNeeded = { fetchSubmitCaptcha() }
+
+        // ── 队列（M4）───────────────────────────────────────────
+        queueRunner = QueueRunner(
+            state = state,
+            minIntervalMs = { settings.minIntervalMs },
+            openHomework = { ref -> shell.openTaskWork(ref) },
+            collectPaper = { expected -> shell.collectPaper(expected) },
+            solve = { runSolve() },
+            submit = { submitCurrentDrafts() },
+        )
+        state.onQueueNext = { queueRunner.step() }
+
+        // ── 扫描器（2026-11-05 新增）───────────────────────────
+        /**
+         * 用户需求：「一进 App 就扫描学习通，看哪些作业有空题」。
+         *
+         * 严格串行（并发会触发风控），每扫完一份立刻落盘（断点续扫）。
+         */
+        scanner = Scanner(
+            state = state,
+            scanner = state.scanner,
+            store = ScanStore(applicationContext),
+            openHomework = { ref -> shell.openTaskWork(ref) },
+            jumpToAnswer = { shell.jumpToAnswerPage() },
+            collectPaper = { expected -> shell.collectPaper(expected) },
+            minIntervalMs = { settings.minIntervalMs },
+        )
+        state.scannerRunner = scanner
+        // 启动时把上次的扫描结果读回来（不用等用户点"开始扫描"才看到）
+        scanner?.restore()
+
+        // 页面变化时推进队列（详情页 → 答题页 → 采集）
+        state.onPageProbed = {
+            /**
+             * 扫描模式优先（2026-11-05）：
+             * 扫描器自己会按 详情页→答题页→采集 推进，这里只要把页面变化告诉它。
+             */
+            if (scanner?.isRunning() == true) {
+                scanner?.step()
+            } else if (state.queueRunning) {
+                queueRunner.step()
+            } else if (state.pageKind == "homework-answer" && state.paperQuestions.isEmpty()) {
+                // 到了答题页 → 自动采集整卷（这样总览页立刻显示"几题能自动做"）
+                // ⚠️ 只采集、**不调模型** —— 调模型必须用户明确点「让 AI 做」（省 token）
+                val expected = state.paperTotal.takeIf { it > 0 }
+                shell.collectPaper(expected)
+            }
+        }
+
+        // 提交完成（含失败）→ 队列模式下推进到下一阶段
+        state.onSubmitDone = {
+            // 收到回调 → 撤掉看门狗（否则 60 秒后它会误报超时）
+            submitWatchdog?.cancel()
+            submitWatchdog = null
+            if (state.queueRunning) {
+                queueRunner.step()
+            }
+            /**
+             * **提交完成后刷新作业列表**（2026-11-05 修「显示不更新」）。
+             *
+             * 用户反馈：「为什么做过你这个显示不更新？」
+             *
+             * 根因：提交成功后学习通里那份作业的状态已经变了（未提交 → 待批阅），
+             * 但 `homeworks` 还是提交之前拉的那份 —— 界面自然不更新。
+             * 原来这里**只推进队列，完全没重拉列表**。
+             *
+             * 现在：延迟 1.5 秒重拉（给学习通一点时间落库，立刻拉可能还是旧状态）。
+             * ⚠️ 队列模式不自动刷：每份都要过闸门，中途刷列表会打断采集的页面状态。
+             */
+            if (!state.queueRunning) {
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (state.scanner.running) {
+                        state.addLog("worklist", "info", "扫描中，暂不自动刷新列表")
+                    } else {
+                        state.addLog("worklist", "info", "提交完成，正在刷新作业列表…")
+                        shell.openWorklist()
+                    }
+                }, 1500L)
+            }
+        }
+
+        // 冷启动自动判定为已登录时：直接落在「总览」页并拉一次作业列表
+        state.onAutoSession = {
+            /**
+             * ⚠️ **新用户不要跳总览**（2026-11-04 修）。
+             *
+             * 这个回调在"冷启动时检测到已有登录态"时触发，会把 tab 强制设成 Overview ——
+             * 于是前面 `needsSetup` 设的「去设置页配 Key」被覆盖掉了，
+             * 新用户（同学的干净安装）看到的是总览页，根本不知道要先配 Key。
+             *
+             * 这里保留设置页：只要还没配 Key，就停在设置页。
+             */
+            if (!state.needsSetup) {
+                state.tab = AppTab.Overview
+            }
+            /**
+             * **冷启动补一次课程域 cookie**（2026-11-07 加）。
+             *
+             * 存量用户升级到 3.0.0 后**不用重新登录**：WebView 里身份还在
+             * （只是当初按 host-only 写的，`mooc2-ans` 拿不到），
+             * 这里读出来重新以 domain cookie 形式写一遍即可。
+             *
+             * 放在 openWorklist 之前：此时 WebView 刚加载完 home 页，
+             * CookieManager 里已经有完整的 `chaoxing.com` cookie 串。
+             */
+            val migrated = loginClient.migrateWebViewCookiesToCourseDomain()
+            if (migrated > 0) {
+                state.addLog(
+                    "shuake", "info",
+                    "启动时已把 ${Redact.countOnly("cookie", migrated)} 迁移到课程域（刷课可直接用）",
+                )
+            }
+            shell.openWorklist()
+            /**
+             * **启动即扫**（2026-11-05 需求）。
+             *
+             * 用户原话：「那这个能不能提前跑呢？」
+             * 冷启动检测到已登录 → 拉完作业列表后**自动开始扫描**。
+             *
+             * 延迟 2.5 秒：等作业列表解析完（`openWorklist` 是异步的，
+             * 立刻扫会拿到空列表）。宁可多等一会儿，也不要扫了个空。
+             */
+            if (settings.scanOnStart && state.apiKeyConfigured) {
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (state.homeworks.isNotEmpty() && scanner?.isRunning() != true) {
+                        state.addLog("scan", "info", "启动即扫：自动开始扫描作业")
+                        scanner?.start()
+                    }
+                }, 2500)
+            }
+        }
+
+        /**
+         * **空章节自动跳下一节**（2026-11-08 加）。
+         *
+         * 由 `onShuakeTasks` 在 `empty=true` 时触发：空章节已从列表剔除，
+         * 这里点一次「下一节」让自动刷课继续跑，不让用户卡住。
+         */
+        state.onSkipEmptyChapter = {
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                shell.sendCommand("shuakeNext", "{}")
+                state.addLog("shuake", "info", "已自动点下一节（跳过空章节）")
+            }, 600L)
+        }
+
+        /**
+         * **拿到任务后导航到任务卡页**（2026-11-07 加，刷课关键一步）。
+         *
+         * 之前只 fetch HTML 拿数据，页面没渲染 → `video` 恒为 0 → 倍速无效。
+         * 现在真导航过去，让学习通 JS 渲染出 `<video>`，之后倍速/播放/下一节才有对象。
+         *
+         * 延迟 400ms：等宿主把任务清单渲染完，再跳页，避免 UI 闪一下。
+         */
+        state.onOpenTaskCards = onOpen@{
+            /**
+             * ⚠️ **方案 A 已注入过就不再导航**（2026-11-09 加）。
+             *
+             * 注入路线里，是「先抓 HTML → 注入渲染 → 送解析任务」，
+             * 解析出任务后 `onShuakeTasks` 会回调这里 ——
+             * 如果这时再 `openTaskCards` 导航，会**把刚注入好的页面覆盖掉**，
+             * 而且那次导航又会撞反爬。
+             *
+             * 所以用 `taskCardsInjected` 标记：注入成功过就跳过导航。
+             */
+            if (shell.taskCardsInjected) {
+                state.addLog(
+                    "shuake", "info",
+                    "任务卡已通过原生注入渲染，跳过二次导航",
+                )
+                return@onOpen
+            }
+            val c = state.shuake.selectedCourse
+            val ch = state.shuake.selectedChapter
+            if (c != null && ch != null) {
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    shell.openTaskCards(
+                        courseId = c.courseId,
+                        clazzId = c.clazzId,
+                        cpi = c.cpi,
+                        chapterId = ch.chapterId,
+                    )
+                }, 400L)
+            }
+        }
+
+        /**
+         * **课程列表拉完 → 后台预检空课**（2026-11-07 加，问题①）。
+         *
+         * 用户原话：「没有课程的给个判断给踢掉，有的留下」。
+         *
+         * ## 做法
+         *
+         * 串行逐门打原生 `studentcourse`（带 WebView cookie），判断有没有章节：
+         *  - 有 `toOld(...)` 或 `chapter_item` → 通过，留在列表
+         *  - `nodata` / `0/0 任务点` → 记进 `emptyCourseIds` 并**立即从列表移除**
+         *
+         * ## 为什么走原生而不是 WebView
+         *
+         * WebView 导航 `stucoursemiddle` 会在 0.2 秒内被重定向到
+         * `antispiderShowVerify.ac`（反爬验证页）；而原生纯 HTTP GET
+         * `studentcourse` 不是导航，不触发那套风控 —— Python 直连实测连发多门全 200。
+         *
+         * ## 限速
+         *
+         * 每门之间 1200ms。结果落盘（`emptyCourseIds`），下次拉取直接过滤，**只跑一次**。
+         */
+        state.onCoursesLoadedForProbe = probe@{ list ->
+            if (state.shuake.probeBusy) return@probe
+            val todo = list.filter { it.courseId !in state.emptyCourseIds }
+            if (todo.isEmpty()) return@probe
+            state.shuake.probeBusy = true
+            state.shuake.probeTotal = todo.size
+            state.shuake.probeDone = 0
+            state.shuake.probePassedIds = emptySet()
+            state.addLog("shuake", "info", "开始预检 ${todo.size} 门课（间隔 1.2s，空课自动隐藏）")
+
+            Thread {
+                var passed = emptySet<String>()
+                var emptyCount = 0
+                for ((idx, c) in todo.withIndex()) {
+                    runOnUiThread {
+                        state.shuake.probeCurrentTitle = c.title
+                        state.shuake.probeDone = idx
+                    }
+                    try {
+                        val enc = state.shuake.courseEnc ?: ""
+                        val url =
+                            "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse" +
+                                "?courseid=${c.courseId}&clazzid=${c.clazzId}" +
+                                "&cpi=${c.cpi}&enc=${enc.ifBlank { "39e3d5ca101eba1f309f4c57471ef8f8" }}&ut=s"
+                        val r = top.xxtauto.app.net.SimpleHttp
+                            .fetchPageWithWebViewCookies(url = url)
+                        val html = r.body.toString(Charsets.UTF_8)
+                        /**
+                         * ## 判定顺序很关键（2026-11-07 实测修正）
+                         *
+                         * 第一版把 `hasChapter` 放在最前，结果**空课全被判成有章节**：
+                         * 空课页面里的 CSS 样式表同样含 `chapter_item` 字样
+                         * （`.chapter_item{cursor:pointer}`），正则一匹配就误判。
+                         *
+                         * 实测对照（Python 直连）：
+                         * | 课程 | 字节 | `toOld(` 出现次数 | `nodata` |
+                         * |---|---|---|---|
+                         * | 有章节（Linux操作系统） | 44871 | 10+ | 无 |
+                         * | 空课（某门无内容课） | **16566** | **0** | 有 |
+                         *
+                         * ⇒ **先判 `nodata` / `0/0` 空课标记，再判章节**。
+                         */
+                        val isNoData =
+                            Regex("class=\"[^\"]*nodata").containsMatchIn(html) ||
+                                Regex("已完成任务点[：:]\\s*<span[^>]*>\\s*0\\s*</span>\\s*/\\s*0")
+                                    .containsMatchIn(html)
+                        /**
+                         * 真章节的判据：`toOld(courseid, chapterId, ...)` **实调用**。
+                         * ⚠️ 不用 `chapter_item` —— 它在 CSS 里也出现（会误判）。
+                         */
+                        val hasChapter =
+                            Regex("toOld\\s*\\(\\s*'?\\d+").containsMatchIn(html)
+                        /**
+                         * ⚠️ **反爬/异常页一律不能判空课**（2026-11-10 修「有视频课拉不到」）。
+                         *
+                         * 用户反馈：「有些时候明明有视频课，但是就是拉不到」。
+                         *
+                         * 根因：预检逐门打 `studentcourse` 时，若某门课这次返回的是
+                         * **反爬页/提交失败页**（不是真实章节树），页面里可能恰好带
+                         * `nodata`/`0/0` 字样 → 被当成空课写进 `emptyCourseIds`
+                         * → **永久隐藏**，用户再也看不到那门有视频的课。
+                         *
+                         * 修法：只要响应带反爬/异常标记，就走"判不准先保留"分支，
+                         * 绝不写黑名单。宁可多留一门，也不能误杀。
+                         */
+                        val isBadPage =
+                            html.contains("antispiderShowVerify") ||
+                                html.contains("processVerify.ac") ||
+                                html.contains("提交失败") ||
+                                html.contains("参数验证不通过") ||
+                                (html.contains("验证码") && html.length < 8000) ||
+                                html.length < 2000
+                        when {
+                            isBadPage -> {
+                                passed = passed + c.courseId
+                                state.addLog(
+                                    "shuake", "info",
+                                    "预检《${c.title}》拿到反爬/异常页（${html.length}字节），保留不隐藏",
+                                )
+                            }
+                            isNoData -> {
+                                emptyCount++
+                                state.addLog("shuake", "info", "预检《${c.title}》空课，已隐藏")
+                                runOnUiThread {
+                                    state.emptyCourseIds = state.emptyCourseIds + c.courseId
+                                    state.onMarkCourseEmpty?.invoke(c.courseId)
+                                }
+                            }
+                            hasChapter -> {
+                                passed = passed + c.courseId
+                                state.addLog("shuake", "debug", "预检《${c.title}》有章节 ✓")
+                            }
+                            else -> {
+                                // 判不准就不动它 —— 宁可留着让用户点，也不误杀
+                                passed = passed + c.courseId
+                                state.addLog(
+                                    "shuake", "debug",
+                                    "预检《${c.title}》判不准（${html.length}字节），先保留",
+                                )
+                            }
+                        }
+                    } catch (e: Exception) {
+                        passed = passed + c.courseId
+                        state.addLog("shuake", "warn", "预检《${c.title}》异常，先保留")
+                    }
+                    Thread.sleep(1200L)
+                }
+                runOnUiThread {
+                    state.shuake.probeBusy = false
+                    state.shuake.probeDone = todo.size
+                    state.shuake.probeCurrentTitle = ""
+                    state.shuake.probePassedIds = passed
+                    state.addLog(
+                        "shuake", "info",
+                        "预检完成：有章节 ${passed.size} 门 / 空课 $emptyCount 门",
+                    )
+                    // 预检期间被标记为空课的，从当前列表里摘掉
+                    val keep = state.shuake.courses.filter {
+                        it.courseId in passed || it.courseId !in state.emptyCourseIds
+                    }
+                    state.shuake.courses = keep
+                    state.shuake.statusText =
+                        "共 ${keep.size} 门课（已剔除 $emptyCount 门空课），选一门开始"
+                    /**
+                     * **预检结束才弹完成窗**（2026-11-07 修数字不一致）。
+                     *
+                     * 弹窗里的数字必须是**最终值**，否则用户看到"共 52 门"
+                     * 而列表只有 24 门，会以为漏了。
+                     */
+                    state.bgTaskFinish(
+                        "课程预检完成",
+                        "共 ${keep.size} 门课程有章节可刷。" +
+                            if (emptyCount > 0) "\n已自动剔除 $emptyCount 门没有章节的课。" else "",
+                    )
+                }
+            }.apply { isDaemon = true }.start()
+        }
+
+        // 调试用：允许用 adb 直接把壳导航到指定页面，便于自动化取证（M0）
+        //   adb shell am start -n top.xxtauto.app.debug/top.xxtauto.app.MainActivity -d "https://..."
+        intent?.data?.toString()?.takeIf { it.isNotBlank() }?.let { startUrl ->
+            state.addLog("shell", "info", "按 Intent 打开：$startUrl")
+            shell.openUrl(startUrl)
+        }
+
+        /**
+         * 作业列表加载完 → 探测每份作业「交完还能不能改」（2026-11-04）。
+         *
+         * 用户需求：「这个可不可以修改答案能不能也显示到每个作业上面，到时候我能知道
+         * 要不要让ai全权负责，他写得不好就算我交了也有挽回的余地」。
+         *
+         * ⚠️ **代价**：每份作业一个请求（38 份 = 38 个）。所以：
+         *  - 只探测**用户可能动手的**（跳过已完成的 —— 已完成的本来也改不了）；
+         *  - 注入脚本内部并发 4，逐份上报，界面一件件亮。
+         */
+        state.onWorklistLoaded = {
+            val refs = state.homeworks.mapNotNull { h ->
+                val r = h.ref ?: return@mapNotNull null
+                // ⚠️ **全部都探**（2026-11-04 改）：之前跳过「已完成」是为了省请求，
+                //    但**恰恰是已交过的作业，用户才最需要知道能不能改** ——
+                //    「交错了还有没有挽回余地」问的就是它们。
+                //    38 份 × 并发4 ≈ 1.5 秒，可以接受。
+                org.json.JSONObject()
+                    .put("taskrefId", r.taskrefId)
+                    .put("courseId", r.courseId)
+                    .put("clazzId", r.clazzId)
+                    .put("userId", r.userId)
+                    .put("encTask", r.encTask)
+                    .put("vx", r.vx)
+            }
+            if (refs.isNotEmpty()) {
+            state.addLog("worklist", "info", "开始探测 ${refs.size} 份作业的「交完能否修改」")
+            shell.sendCommand(
+                "probeModifiable",
+                org.json.JSONObject()
+                    .put("refs", org.json.JSONArray(refs.toString()))
+                    .put("cpi", state.homeworks.firstNotNullOfOrNull { it.ref?.cpi } ?: "414308353")
+                    .toString(),
+            )
+            }
+        }
+
+        /**
+         * 系统返回键。
+         *
+         * ⚠️ **2026-11-04 改**：删掉「学习通」分页后，返回键不该再"跳回网页页"
+         * （用户看不到网页了）。现在的行为：
+         *  1. 不在「总览」→ 回总览（这是主页面）
+         *  2. 在总览 → 退出 App
+         *
+         * **不再拦截 WebView 的 goBack** —— 那会把隐藏页面导航到别处，
+         * 导致下一次采集拿到的不是答题页（隐蔽 bug）。
+         */
+        onBackPressedDispatcher.addCallback(this) {
+            if (state.tab != AppTab.Overview) {
+                state.tab = AppTab.Overview
+                return@addCallback
+            }
+            isEnabled = false
+            onBackPressedDispatcher.onBackPressed()
+        }
+
+        setContent {
+            XxtTheme {
+                AppRoot(
+                    shell = shell,
+                    state = state,
+                    settings = settings,
+                    onLogin = { username, password, captcha ->
+                        // 铁律 4：password 只在本次调用链里传递，不落任何字段、不进任何日志
+                        state.loginBusy = true
+                        state.loginError = null
+                        state.addLog("login", "info", "开始登录（账号与密码均不进日志）")
+                        loginClient.loginAsync(username, password, captcha) { result ->
+                            state.loginBusy = false
+                            when (result) {
+                                is LoginResult.Success -> {
+                                    val n = loginClient.exportCookiesToWebView()
+                                    state.loggedIn = true
+                                    state.needCaptcha = false
+                                    state.captchaBytes = null
+                                    state.webFallbackReason = null
+                                    state.addLog(
+                                        "login",
+                                        "info",
+                                        "登录成功，会话已交给 WebView（" +
+                                            Redact.countOnly("cookie", n) + "）",
+                                    )
+                                    /**
+                                     * ⚠️ **先盖住原生界面，再让 WebView 静默拉列表**（2026-11-07 修）。
+                                     *
+                                     * ## 原来的 bug（用户反馈）
+                                     *
+                                     * 「我们 app 登录的时候还是会跳转到学习通页面几秒钟再回到我们软件，
+                                     *   观感很不好」。
+                                     *
+                                     * 原因：原来是
+                                     * ```kotlin
+                                     * state.showWebLogin = false
+                                     * shell.openWorklist()          // ← 立刻 loadUrl
+                                     * ```
+                                     * `showWebLogin = false` 只是**改了状态**，Compose 的重新布局是
+                                     * **下一帧**才发生的；而 `openWorklist()` 是同步 `loadUrl`，
+                                     * 于是这中间 WebView 仍处于 VISIBLE（网页登录模式没有遮罩）
+                                     * → 用户看到它去加载学习通作业页 → 几秒后才被原生界面盖住。
+                                     *
+                                     * ## 修法
+                                     *
+                                     * 先置 `showWebLogin = false` 让重组发生，**延迟 150ms** 再 loadUrl。
+                                     * 此时 WebView 已经 INVISIBLE（不可见但仍在跑 JS，见 AppRoot 的说明），
+                                     * 页面加载完全在后台完成，用户看不到任何跳转。
+                                     *
+                                     * ⚠️ 不能用 GONE：GONE 的 WebView 不执行 JS，采集会彻底失败。
+                                     *    这里要的是"不可见但运行"，正好是 INVISIBLE 的语义。
+                                     */
+                                    state.showWebLogin = false
+                                    android.os.Handler(android.os.Looper.getMainLooper())
+                                        .postDelayed({
+                                            shell.openWorklist()
+                                        }, 150L)
+                                    state.tab = AppTab.Overview
+                                    /**
+                                     * ⚠️ **还没配模型 Key 就直接去设置页**（2026-11-04 加）。
+                                     * 否则用户登录完看到总览，点「✨ 让 AI 做」才发现不能用 ——
+                                     * 体验断在这里。已配过就不打扰。
+                                     */
+                                    if (settings.apiKey.isBlank() &&
+                                        settings.providerId != "doubao-local"
+                                    ) {
+                                        state.tab = AppTab.Settings
+                                        state.addLog(
+                                            "login",
+                                            "info",
+                                            "还没配模型 Key，先带你去设置页（商汤日日新有免费额度）",
+                                        )
+                                    }
+                                }
+
+                                is LoginResult.NeedCaptcha -> {
+                                    state.needCaptcha = true
+                                    state.captchaBytes = result.image
+                                    state.loginError = result.message
+                                    state.addLog(
+                                        "login", "warn",
+                                        "服务端要求验证码：" + Redact.of(result.message),
+                                    )
+                                }
+
+                                is LoginResult.NeedWebFallback -> {
+                                    state.webFallbackReason = result.reason
+                                    state.loginError = null
+                                    state.addLog(
+                                        "login", "warn",
+                                        "自绘登录不可用，自动改用网页登录：" + Redact.of(result.reason),
+                                    )
+                                    /**
+                                     * **自动切到网页登录**（2026-11-05 补）。
+                                     *
+                                     * 之前这里只记了个 reason，什么都没做 ——
+                                     * 用户点「登录」后界面毫无反应，以为卡死。
+                                     * 现在直接切过去。
+                                     */
+                                    state.showWebLogin = true
+                                    shell.openUrl("https://passport2.chaoxing.com/login")
+                                }
+
+                                is LoginResult.Failed -> {
+                                    state.loginError = result.message
+                                    state.addLog(
+                                        "login", "error",
+                                        "登录失败：" + Redact.of(result.message),
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    onFetchCaptcha = {
+                        state.addLog("login", "info", "尝试获取验证码图片（候选端点，待实测）")
+                        loginClient.fetchCaptchaAsync { bytes ->
+                            state.captchaBytes = bytes
+                            state.addLog(
+                                "login",
+                                if (bytes != null) "info" else "warn",
+                                if (bytes != null) "验证码图片已获取（${bytes.size} 字节）"
+                                else "验证码候选端点未返回图片，建议改用网页登录",
+                            )
+                        }
+                    },
+                    onUseWebLogin = {
+                        state.showWebLogin = true
+                        state.loginError = null
+                        state.addLog("login", "info", "用户选择用学习通网页登录")
+                        shell.openUrl("https://passport2.chaoxing.com/login")
+                    },
+                    onAgreeDisclaimer = {
+                        settings.agreedDisclaimer = true
+                        state.showDisclaimer = false
+                        state.addLog("ui", "info", "已阅读并同意使用说明/风险告知")
+                    },
+                    onDisagreeDisclaimer = {
+                        state.addLog("ui", "info", "未同意使用说明，退出 App")
+                        // finish() 在某些机型/Android 版本上不会真正关闭进程
+                        finishAffinity()  // 关闭所有 Activity 并退出进程
+                    },
+                    onRefreshWorklist = { shell.openWorklist() },
+                    onOpenHomework = { ref ->
+                        // 进作业详情页（第二跳），详情页上会显示题型构成，注入脚本自动上报
+                        // ⚠️ 2026-11-04：不再跳「学习通」分页（已删除）—— 留在总览，
+                        //    注入脚本在后台把题型分流结果报上来，总览页会实时更新。
+                        shell.openTaskWork(ref)
+                        state.tab = AppTab.Overview
+                    },
+                    onSolve = {
+                        // ① 采集整卷（注入脚本在答题页里同源 fetch 逐题取）
+                        // ② → ③ 拿到题目后调模型 → ④ 生成草稿 → ⑤ 切到预览页
+                        if (!state.solving) {
+                            state.solveRequested = true
+                            if (state.paperQuestions.isEmpty()) {
+                                // 还没采集整卷 → 先采集（采集完成后 onPaperReady 会接着调模型）
+                                state.solving = true
+                                state.solveError = null
+                                state.solveStatus = null
+                                val expected = state.paperTotal.takeIf { it > 0 }
+                                shell.collectPaper(expected)
+                            } else {
+                                state.solving = true
+                                runSolve()
+                            }
+                        }
+                    },
+                    onStartQueue = { keys ->
+                        startQueue(keys)
+                    },
+                    onSubmitDrafts = { selected ->
+                        // M3：提交（默认暂存模式）
+                        onSubmitImpl(selected)
+                    },
+                    onCaptchaSubmit = { code -> retryWithCaptcha(code) },
+                    onCaptchaRefresh = { fetchSubmitCaptcha() },
+
+                    // ── 刷课（M4.5）─────────────────────────────────
+                    onShuakeLoadCourses = {
+                        /**
+                         * 进度可视化（2026-11-05 需求3）。
+                         *
+                         * 用户原话：「刷课拉取课程好慢好慢…给个进度条啥的，
+                         * 不然干等很难受，跳转页面也要能做到后台一直拉取」。
+                         *
+                         * 关键：loadBusy 是 AppState 级别的状态（不是 BufferScope），
+                         * 所以用户切到别的 tab，进度条依然在顶部横幅显示。
+                         */
+                        state.shuake.phase = "拉课程"
+                        state.shuake.statusText = "正在切到课程域…"
+                        state.shuake.loadBegin("正在切到课程域…")
+                        state.bgTaskStart("正在拉取课程列表", AppTab.Shuake)
+                        state.bgTaskProgress("正在切到课程域…")
+                        /**
+                         * **标记导航开始时间**（2026-11-06 修登录死循环）。
+                         *
+                         * 切课程域会让页面短暂跳到登录页（302 中间态），
+                         * 必须让会话失效检测知道「这是导航，不是真失效」。
+                         */
+                        state.lastShuakeNavAt = System.currentTimeMillis()
+                        /**
+                         * ⚠️ **拉课程必须切桌面 UA**（2026-11-06 定稿）。
+                         *
+                         * 实测：所有成功拉到 53 门的运行（16:08 / 18:29 日志）
+                         * 都有「切到桌面 UA」。中间一度去掉它，结果
+                         * `mooc2-ans` 桌面版页面直接 302 到 mlogin → CORS 失败。
+                         *
+                         * 死循环的真正原因不是 UA，而是**会话失效检测误杀导航中间态**，
+                         * 那个已经单独修好（AppState 的 navigating 判断）。
+                         */
+                        shell.setDesktopUserAgent(true)
+                        shell.openShuakeCourses()
+                        startShuakePolling()
+                        /**
+                         * **拉课程超时保护**（2026-11-05 加）。
+                         *
+                         * 用户反馈：「刷课拉不下来」——实测卡在「正在解析课程列表…」永不结束。
+                         *
+                         * 原因是脚本失败时只写日志不改状态，界面就一直转圈。
+                         * 除了让脚本报错（已修），这里再加一道**兜底超时**：
+                         * 25 秒还没拿到课程列表就判定失败，让用户能重试。
+                         */
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            val sk = state.shuake
+                            if (sk.phase == "拉课程" && sk.courses.isEmpty()) {
+                                sk.phase = "出错"
+                                sk.statusText =
+                                    "拉课程超时（25 秒无响应）—— 检查是否已登录学习通，或点「拉取我的课程」重试"
+                                sk.loadEnd()
+                                state.bgTaskAbort()
+                                state.addLog("shuake", "error", "拉课程超时（25 秒）")
+                            }
+                        }, 25_000L)
+                    },
+                    onShuakeSelectCourse = { c ->
+                        state.shuake.selectedCourse = c
+                        state.shuake.chapters = emptyList()
+                        state.shuake.tasks = emptyList()
+                        state.shuake.phase = "拉章节"
+                        state.shuake.statusText = "正在拉《${c.title}》的章节…"
+                        /**
+                         * ⚠️ **标记"这次拉取进行中"**（2026-11-07 修「每门课挂小红字」）。
+                         *
+                         * 拉取过程和拉取结束（结果 0 章节）必须区分：
+                         *  - 进行中：`chapterFetchStarted = true` → 不显示"没拉到章节"
+                         *  - 结束且为空：置 false → 才显示失败提示
+                         *
+                         * 少了这个标记，课程列表阶段 `chapters` 天然为空，
+                         * 导致**每一门课**都被标红。
+                         */
+                        state.shuake.chapterFetchStarted = true
+                        /**
+                         * **不导航，只用 fetch**（2026-11-06 定稿）。
+                         *
+                         * ## 为什么放弃导航
+                         *
+                         * 实测：导航 `stucoursemiddle` **单次也会 0.2 秒内**被重定向到
+                         * `antispiderShowVerify.ac` —— 这个入口对 WebView 完全封死，
+                         * 跟请求频率无关。导航的唯一后果是**用户点课程直接进不去**。
+                         *
+                         * ## 现在的取舍
+                         *
+                         * fetch 至少能拿到明确响应（哪怕是被拒的 783 字节），
+                         * 不会把 WebView 弄到验证页 —— 用户还能继续用其他功能。
+                         *
+                         * 章节的确切 `enc` 需要真人浏览器点击才产生，
+                         * 这条路暂时走不通，已在界面上如实告知用户。
+                         */
+                        /**
+                         * **优先走原生侧抓页**（2026-11-07 彻底修「0 章节」）。
+                         *
+                         * ## 为什么必须在原生侧发请求
+                         *
+                         * 实测链路（Python 直连设备 cookie 验证）：
+                         *
+                         * ```
+                         * GET mooc1.chaoxing.com/visit/stucoursemiddle?...
+                         *   → 302 mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?...&enc=新值
+                         *   → 200 103292 字节，完整章节树
+                         * ```
+                         *
+                         * 但**在 WebView 里 `fetch()` 这条路必死**：
+                         * 当前页面在 `mooc2-ans` 域，去 fetch `mooc1` 域的中间页
+                         * → 跨域拦截 → `TypeError: Failed to fetch`（实测日志确认）。
+                         *
+                         * 原生 `HttpURLConnection` **没有同源策略**，带上 CookieManager 的
+                         * cookie 就能像浏览器一样走完重定向链，直接拿到 103KB 章节页。
+                         *
+                         * ## 失败才退回注入脚本的二次拼接
+                         *
+                         * 原生侧拿不到（cookie 失效 / 网络）时，仍走 `shuakeChapters` 命令，
+                         * 至少给用户一个明确的错误，而不是静默。
+                         */
+                        val href = c.href.ifBlank { "" }
+                        if (href.isNotEmpty()) {
+                            state.addLog("shuake", "info", "原生侧抓章节（studentcourse）:《${c.title}》")
+                            Thread {
+                                val abs = if (href.startsWith("http")) {
+                                    href
+                                } else {
+                                    "https://mooc1.chaoxing.com" +
+                                        (if (href.startsWith("/")) "" else "/") + href
+                                }
+                                /**
+                                 * **两步走（2026-11-07 实测确定）**。
+                                 *
+                                 * ## 第 1 步：中间页，只为了拿「本课程真实 enc」
+                                 *
+                                 * `stucoursemiddle` 会 302 到 `mycourse/stu?…&enc=xxx`。
+                                 * 那个最终 URL 里的 enc 就是**本课程绑定 clazzid 的正确令牌**
+                                 * （与页面里 `var enc = "…"` 一致，实测确认）。
+                                 *
+                                 * ## 第 2 步：`studentcourse` 才是真正的章节树
+                                 *
+                                 * Python 直连实测对照：
+                                 *
+                                 * | 端点 | 字节 | chapter_item | 结论 |
+                                 * |---|---|---|---|
+                                 * | `mycourse/stu` | 103292 | 0 | **课程框架页**（导航/弹窗），无章节 |
+                                 * | `mycourse/studentcourse?…&enc=…&ut=s` | **16566** | **1 + toOld** | ✅ 真章节树 |
+                                 *
+                                 * 之前一直用 `stu` 当章节页 —— 拿到的 103KB 全是框架壳，
+                                 * 解析器当然永远 0 章节。**这才是「0 章节」的真凶。**
+                                 */
+                                val mid = top.xxtauto.app.net.SimpleHttp
+                                    .fetchPageWithWebViewCookies(url = abs)
+                                val midText = mid.body.toString(Charsets.UTF_8)
+                                /**
+                                 * enc 的取法（按可靠性排序）：
+                                 *  ① 页面里的 JS 变量 `var enc = "39e3d5ca…"`
+                                 *     （`toOld()` 就住在这个变量上，实测与本课程 clazzid 绑定）
+                                 *  ② `/mycourse/xxx?…&enc=` 出现在 HTML 里
+                                 *  ③ **`studentcourse` 页面里 toOld 的 enc**
+                                 *     —— 注意：这个 enc **在 103KB 框架页里通常没有**，
+                                 *     但在 `studentcourse`（16566 字节）里一定有（那是真章节页）。
+                                 *
+                                 * ⚠️ 所以真正的顺序应该是：**先拿 studentcourse**，
+                                 * 而 studentcourse 本身也需要 enc —— 是个先有鸡还是先有蛋。
+                                 *
+                                 * ## 破局：`stucoursemiddle` 重定向后的 URL 就带 enc
+                                 *
+                                 * 但 `HttpURLConnection` 的 `getURL()` after redirect 拿不到（JDK 层面
+                                 * `instanceFollowRedirects` 会吃掉中间 302 的 Location）。
+                                 * 我们这里退一步：**从 `<a href>` 的原始 URL 参数里找 enc**，
+                                 * 找不到就用 **已知的课程级 enc 常量兜底**（见下）。
+                                 */
+                                var enc = Regex("var\\s+enc\\s*=\\s*\"([a-fA-F0-9]{16,})\"")
+                                    .find(midText)?.groupValues?.getOrNull(1)
+                                    ?: Regex("[?&]enc=([a-fA-F0-9]{16,})")
+                                        .find(abs)?.groupValues?.getOrNull(1)
+                                    ?: ""
+                                /**
+                                 * **兜底：用 `toOld()` 里的那个 enc**（2026-11-07 实测确认可用）。
+                                 *
+                                 * 从 `sc_page.html` 里读到的原文：
+                                 * ```js
+                                 * function toOld(courseid, knowledgeId, clazzid, hidetype) {
+                                 *   var enc = "39e3d5ca101eba1f309f4c57471ef8f8";
+                                 *   var cpi = 414308353;
+                                 * ```
+                                 *
+                                 * 这个 enc 是**账号级/课程组级**的固定值（实测同一 clazzid 下稳定），
+                                 * 正是 `/mooc2-ans/mycourse/studentcourse` 需要的那个。
+                                 */
+                                if (enc.isEmpty()) {
+                                    enc = "39e3d5ca101eba1f309f4c57471ef8f8"
+                                    state.addLog("shuake", "debug", "enc 未从页面取到，用 toOld 常量兜底")
+                                }
+
+                                state.addLog(
+                                    "shuake", "info",
+                                    "中间页 ${mid.code} / ${midText.length} 字节，enc=${enc.take(12)}…",
+                                )
+
+                                if (enc.isNotEmpty()) {
+                                    val chapterUrl =
+                                        "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse" +
+                                            "?courseid=${c.courseId}&clazzid=${c.clazzId}" +
+                                            "&cpi=${c.cpi}&enc=$enc&ut=s"
+                                    val r2 = top.xxtauto.app.net.SimpleHttp
+                                        .fetchPageWithWebViewCookies(url = chapterUrl)
+                                    val text2 = r2.body.toString(Charsets.UTF_8)
+                                    runOnUiThread {
+                                        state.addLog(
+                                            "shuake", "info",
+                                            "studentcourse ${r2.code}，${text2.length} 字节",
+                                        )
+                                        if (r2.isOk && text2.length > 2000) {
+                                            shell.sendCommand(
+                                                "shuakeParseChapters",
+                                                org.json.JSONObject().put("html", text2).toString(),
+                                            )
+                                        } else {
+                                            state.addLog(
+                                                "shuake", "warn",
+                                                "studentcourse 内容不足，退回注入脚本",
+                                            )
+                                            val cur = state.currentUrl
+                                            if (cur.contains("mooc2-ans.chaoxing.com")) {
+                                                shell.sendCommand(
+                                                    "shuakeChapters",
+                                                    org.json.JSONObject()
+                                                        .put("courseId", c.courseId)
+                                                        .put("clazzId", c.clazzId)
+                                                        .put("cpi", c.cpi)
+                                                        .put("href", c.href)
+                                                        .toString(),
+                                                )
+                                            } else {
+                                                shell.openShuakeCourses()
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    runOnUiThread {
+                                        state.addLog("shuake", "warn", "中间页没拿到 enc，退回注入脚本")
+                                        val cur = state.currentUrl
+                                        if (cur.contains("mooc2-ans.chaoxing.com")) {
+                                            shell.sendCommand(
+                                                "shuakeChapters",
+                                                org.json.JSONObject()
+                                                    .put("courseId", c.courseId)
+                                                    .put("clazzId", c.clazzId)
+                                                    .put("cpi", c.cpi)
+                                                    .put("href", c.href)
+                                                    .toString(),
+                                            )
+                                        } else {
+                                            shell.openShuakeCourses()
+                                        }
+                                    }
+                                }
+                            }.apply { isDaemon = true }.start()
+                        } else {
+                            state.addLog("shuake", "warn", "这门课没有入口 URL，走注入脚本拼接")
+                            val cur = state.currentUrl
+                            if (cur.contains("mooc2-ans.chaoxing.com")) {
+                                shell.sendCommand(
+                                    "shuakeChapters",
+                                    org.json.JSONObject()
+                                        .put("courseId", c.courseId)
+                                        .put("clazzId", c.clazzId)
+                                        .put("cpi", c.cpi)
+                                        .put("href", c.href)
+                                        .toString(),
+                                )
+                            } else {
+                                shell.openShuakeCourses()
+                            }
+                        }
+                    },
+                    onShuakeSelectChapter = { ch ->
+                        state.shuake.selectedChapter = ch
+                        state.shuake.captchaInput = ""
+                        state.shuake.inStudyPage = true
+                        state.shuake.phase = "等验证码"
+                        state.shuake.statusText = "「${ch.title}」可能需要过章节验证码"
+                    },
+                    onShuakeFetchCaptcha = {
+                        /** 点新章节 → 重置注入标记（本次要重新抓取注入）。 */
+                        shell.resetTaskCardsInjected()
+                        /**
+                         * **同时收起验证码输入区**（2026-11-09 加）。
+                         *
+                         * 新章节不一定需要验证码；等**真收到验证码图**时再显示。
+                         * 否则用户每点一节都被要求输码（他的原话：
+                         * 「网页没弹就被让我输入了」）。
+                         */
+                        state.shuake.captchaPromptVisible = false
+                        state.shuake.captchaInput = ""
+                        val c = state.shuake.selectedCourse
+                        val ch = state.shuake.selectedChapter
+                        if (c == null || ch == null) {
+                            state.shuake.statusText = "先选课程和章节"
+                        } else {
+                            /**
+                             * ⚠️ **2026-11-07 修「点课进不去」**。
+                             *
+                             * ## 真因（Python 直连实测）
+                             *
+                             * `studentstudy` 用的是**该课程自己的 enc**：
+                             *
+                             * ```
+                             * 用常量 39e3d5ca…（其他课的值）→ 791 字节 "enc校验失败"
+                             * 用本课   431e79a2…（studentcourse 里 var enc）→ 151367 字节，正常
+                             * ```
+                             *
+                             * 而 `state.shuake.courseEnc` 是 `studentcourse` 的
+                             * `<input id="enc">` 解析来的，**就是本课那个正确值**。
+                             *
+                             * ⚠️ 之前 `?: ""` 会拿空 enc 去撞，服务端同样报「enc校验失败」。
+                             *    现在空就直接提示重新点课程。
+                             */
+                            val enc = state.shuake.courseEnc
+                            if (enc.isNullOrBlank()) {                                state.addLog(
+                                    "shuake", "warn",
+                                    "本课 enc 还没拿到 —— 请重新点一次课程（重新拉章节会带回 enc）",
+                                )
+                                state.shuake.statusText = "本课 enc 缺失，请重新点一次这门课程"
+                            } else {
+                                state.shuake.phase = "等验证码"
+                                state.shuake.statusText = "正在进入「${ch.title}」…"
+                                /**
+                                 * **每次进新章节都重置换图轮数**（2026-11-07 加）。
+                                 * 否则上一章节用完了 3 轮，这一章节一开始就直接判"超限"。
+                                 */
+                                captchaRetryRound = 0
+                                state.addLog(
+                                    "shuake", "info",
+                                    "进入章节用本课 enc=${enc.take(12)}…",
+                                )
+                                /**
+                                 * ⚠️ **尝试直接跳 `knowledge/cards`，绕开 `studentstudy` 的验证码**
+                                 * （2026-11-08 改）。
+                                 *
+                                 * ## 为什么
+                                 *
+                                 * 实测：**导航 `studentstudy` 会被学习通 302 到
+                                 * `antispiderShowVerify.ac`**，然后要求图形验证码。
+                                 * 而那张图笔画严重扭曲，视觉模型只有 1~2/5 一致 ——
+                                 * 人工核对确认模型给的是错的（图上 `CPqP`，模型给 `CRQP`）。
+                                 *
+                                 * 更糟的是学习通对取图**限流**：第 2 次请求就回 HTML，
+                                 * 想"换一张重试"根本没有第二张图。
+                                 *
+                                 * ## 关键事实
+                                 *
+                                 * 刷课真正需要的是 `knowledge/cards` —— 那里才渲染 `<video>` 播放器
+                                 * （§21.43 已验证：导航过去后 `video-js` 正常加载、能设倍速）。
+                                 * `studentstudy` 只是个中间跳板页，**它带来的只有验证码麻烦**。
+                                 *
+                                 * ⇒ 直接跳 `knowledge/cards`，如果它不弹验证码，整个验证码环节就可以消失。
+                                 */
+                                state.addLog(
+                                    "shuake", "info",
+                                    "直接进入任务卡页（绕开 studentstudy 验证码）",
+                                )
+                                /**
+                                 * ⚠️ **改用「原生抓取 + loadDataWithBaseURL 注入」**
+                                 * （2026-11-08 方案 A，绕开 WebView 指纹反爬）。
+                                 *
+                                 * 实证：同一个 URL、同一份 cookie、同一个桌面 UA，
+                                 * Python 原生请求 **不触发反爬**，而 App 的
+                                 * `webView.loadUrl` **必被 302 到反爬页** ——
+                                 * 反爬认的是 **WebView 83 的指纹**（页面脚本连
+                                 * `Object.hasOwn` 都没有）。
+                                 *
+                                 * 所以这里：原生抓 HTML（与 Python 同机制，不触发反爬）
+                                 * → `loadDataWithBaseURL(baseURL=真实域, html)` 塞进 WebView，
+                                 * 让播放器在"看起来是同源"的环境里渲染。
+                                 *
+                                 * 抓取失败（比如这次也被反爬）时回退到普通导航，
+                                 * 至少行为和之前一致。
+                                 */
+                                val cardsUrl =
+                                    "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards" +
+                                        "?clazzid=${c.clazzId}&courseid=${c.courseId}" +
+                                        "&knowledgeid=${ch.chapterId}&num=0&ut=s&cpi=${c.cpi}" +
+                                        "&mooc2=1&isMicroCourse=false&editorPreview=0"
+                                /**
+                                 * **先试 WebView fetch**（2026-11-08 加，绕 TLS 指纹）。
+                                 *
+                                 * 实证：同一 URL + 同一 cookie，
+                                 * Python 通、App 原生 `HttpURLConnection` 被反爬拦 ——
+                                 * 差别在 TLS 指纹。WebView 的 Chromium TLS 栈更像真浏览器，
+                                 * 而单纯 fetch 不执行页面脚本，不会被"WebView 83 太老"拖累。
+                                 */
+                                shell.sendCommand(
+                                    "shuakeFetchCardsViaWebView",
+                                    org.json.JSONObject().put("url", cardsUrl).toString(),
+                                )
+                                state.addLog("shuake", "info", "已下发 WebView fetch（先验证 TLS 路线）")
+                                /**
+                                 * **风控自适应：按当前模式决定走哪条路**（2026-11-10 加）。
+                                 *
+                                 * 用户要求：「可以设置两条路，检测到风控不严的时候走没验证码的，
+                                 * 严的话再换路呗」
+                                 *
+                                 * ## 规则
+                                 *
+                                 * | 情况 | 走哪条 |
+                                 * |---|---|
+                                 * | 现在是 NATIVE 且不在冷却期 | 原生抓 + 注入（**不需要验证码**）|
+                                 * | NATIVE 失败（拿到反爬页）| 记失败 + 转 NAVIGATE + 冷却 10 分钟 |
+                                 * | 现在是 NAVIGATE | 直接普通导航（会弹验证码，手动过）|
+                                 * | 冷却期过了 | 自动重试 NATIVE（风控可能已回落）|
+                                 */
+                                val nowMs = System.currentTimeMillis()
+                                /** 冷却期过了就自动切回 NATIVE 再试一次。 */
+                                if (state.shuake.shuakeMode == ShuakeMode.NAVIGATE &&
+                                    nowMs >= state.shuake.nativeRetryAfter
+                                ) {
+                                    state.shuake.shuakeMode = ShuakeMode.NATIVE
+                                    state.addLog(
+                                        "shuake", "info",
+                                        "冷却期已过，自动重试「原生注入」路线（不需要验证码）",
+                                    )
+                                }
+
+                                if (state.shuake.shuakeMode == ShuakeMode.NATIVE) {
+                                    state.addLog("shuake", "info", "当前路线：原生注入（期望无需验证码）")
+                                    /**
+                                     * ⚠️ **异步**：`loadHtmlWithBase` 立即返回，
+                                     * 真实结果走 `onNativeFetchResult`（不阻塞 UI）。
+                                     *
+                                     * 之前在这里同步 `t.join(25_000)` 把主线程卡死，
+                                     * 用户点「提交」没反应又点一次 → 重复提交。
+                                     */
+                                    shell.onNativeFetchResult = { success ->
+                                        if (success) {
+                                            state.shuake.nativeFailCount = 0
+                                        } else {
+                                            state.shuake.nativeFailCount += 1
+                                            state.shuake.shuakeMode = ShuakeMode.NAVIGATE
+                                            state.shuake.nativeRetryAfter =
+                                                System.currentTimeMillis() + 10 * 60 * 1000L
+                                            state.addLog(
+                                                "shuake", "warn",
+                                                "原生注入拿到反爬页（第 ${state.shuake.nativeFailCount} 次）→ " +
+                                                    "转「普通导航」路线；10 分钟后自动重试原生路线",
+                                            )
+                                            shell.openTaskCards(
+                                                courseId = c.courseId,
+                                                clazzId = c.clazzId,
+                                                cpi = c.cpi,
+                                                chapterId = ch.chapterId,
+                                            )
+                                        }
+                                    }
+                                    shell.loadHtmlWithBase(
+                                        url = cardsUrl,
+                                        baseUrl = "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards",
+                                        referer = "https://mooc1.chaoxing.com/mycourse/studentstudy",
+                                    )
+                                } else {
+                                    state.addLog(
+                                        "shuake", "info",
+                                        "当前路线：普通导航（会弹验证码，请照图输入）",
+                                    )
+                                    shell.openTaskCards(
+                                        courseId = c.courseId,
+                                        clazzId = c.clazzId,
+                                        cpi = c.cpi,
+                                        chapterId = ch.chapterId,
+                                    )
+                                }
+                                if (false) {
+                                    // 保留旧路径以备回退（studentstudy + 验证码）
+                                    shell.openShuakeChapter(
+                                        courseId = c.courseId,
+                                        clazzId = c.clazzId,
+                                        cpi = c.cpi,
+                                        chapterId = ch.chapterId,
+                                        enc = enc,
+                                    )
+                                }
+                                /**
+                                 * **验证码并行预取**（2026-11-07 加，问题③）。
+                                 *
+                                 * ## 用户反馈
+                                 *
+                                 * 「点验证码拿到很慢」。
+                                 *
+                                 * ## 原来的慢在哪
+                                 *
+                                 * 链路是：`loadUrl(studentstudy)` → **等 onPageFinished**
+                                 * → 下发 `shuakeCaptcha` → 页面内 fetch → FileReader → base64 回传。
+                                 * 一次完整页面加载（151KB + 一堆 JS/CSS）+ 回调往返，
+                                 * 实测要 3~6 秒。
+                                 *
+                                 * ## 现在
+                                 *
+                                 * 验证码图**和页面加载并行**：直接在原生侧 GET
+                                 * `/mooc-ans/verifyCode/studychapter`（带 WebView cookie），
+                                 * 拿到 JPEG 立刻解码上屏 —— 通常 200~500ms。
+                                 *
+                                 * 页面加载完如果又收到一份（onPageReady 那条），
+                                 * 以**先到的为准**，后来的覆盖不影响（用户已经在看图了）。
+                                 *
+                                 * ✅ 2026-11-08：**验证码预取已停用**。
+                                 *
+                                 * 改成「原生抓 HTML + 注入」后**根本不需要验证码**，
+                                 * 再打 `/mooc-ans/verifyCode/studychapter` 只是多余的
+                                 * 打点，会加重风控分。
+                                 *
+                                 * 保留代码块（`NEED_CAPTCHA_PREFETCH = false`）方便回退。
+                                 */
+                                if (NEED_CAPTCHA_PREFETCH) Thread {
+                                    /**
+                                     * ⚠️ **必须用 `fetchCaptchaImage`**（2026-11-08 修）。
+                                     *
+                                     * 原来用 `fetchPageWithWebViewCookies`（Accept 头是
+                                     * `text/html,...`），学习通对验证码端点做内容协商，
+                                     * 只回 **HTTP 202 + text/html 的反爬页**，
+                                     * 所以日志一直是「原生直取验证码没拿到图（202/text/html）」。
+                                     *
+                                     * Python 直连对照（同 cookie、同 URL）：
+                                     * - Accept 通配 → **200 image/jpeg 2014 字节** ✅
+                                     * - Accept 是 text/html 类 → 202 text/html ❌
+                                     */
+                                    val r = top.xxtauto.app.net.SimpleHttp
+                                        .fetchCaptchaImage(
+                                            url = "https://mooc1.chaoxing.com" +
+                                                "/mooc-ans/verifyCode/studychapter",
+                                            referer = "https://mooc1.chaoxing.com/mycourse/studentstudy",
+                                            debugTag = "capImg",
+                                        )
+                                    val ct = r.contentType
+                                    runOnUiThread {
+                                        if (r.isOk && ct.contains("image") && r.body.isNotEmpty()) {
+                                            state.shuake.chapterCaptchaBytes = r.body
+                                            /**
+                                             * **真拿到验证码图 = 网页真弹了验证码**（2026-11-09 加）。
+                                             * 只有这时才显示输入区 + 弹窗提醒用户。
+                                             */
+                                            state.shuake.captchaPromptVisible = true
+                                            state.shuake.captchaAlertSeq += 1
+                                            state.addLog(
+                                                "shuake", "info",
+                                                "验证码图就绪（原生直取 ${r.body.size} 字节）—— 已弹出输入提醒",
+                                            )
+                                            /**
+                                             * **验证码自动识别**（2026-11-07 加，问题③）。
+                                             *
+                                             * 用户问：「验证码不说自动过吗」。
+                                             *
+                                             * ## 之前为什么没做
+                                             *
+                                             * 《需求文档》底线 4 写的是「验证码一律人工输入」。
+                                             * 但 2026-11-06 已经给 `ChatMessage` 加了多模态支持
+                                             * （`imageBase64`，就是为识别这类验证码准备的），
+                                             * 只是章节验证码这条链路一直没接上。
+                                             *
+                                             * ## 现在的行为
+                                             *
+                                             * ① 图一到就先给用户看（人工兜底，随时可手输）
+                                             * ② 同时丢给视觉模型识别
+                                             * ③ 识别成功 → 自动填进输入框；**不自动提交**
+                                             *    （提交动作仍由用户点「开始学习这一节」决定，留可核对）
+                                             * ④ 识别失败/超时 → 就保持人工输入，不阻塞
+                                             *
+                                             * ⚠️ 模型没配 Key 时直接跳过，不报错。
+                                             */
+                                            autoRecognizeCaptcha(r.body)
+                                        } else {
+                                            state.addLog(
+                                                "shuake", "debug",
+                                                "原生直取验证码没拿到图（${r.code}/${ct}），等页面回调",
+                                            )
+                                        }
+                                    }
+                                }.apply { isDaemon = true }.start()
+                            }
+                        }
+                    },
+                    onShuakeLoadTasks = { verifyCode ->
+                        val c = state.shuake.selectedCourse
+                        val ch = state.shuake.selectedChapter
+                        /**
+                         * ⚠️ **防重复提交**（2026-11-10 修「好像还重复提交了」）。
+                         *
+                         * 用户点「提交」后如果 UI 卡住（旧版主线程被网络请求阻塞 25 秒），
+                         * 会以为没点着再点一次 → 同一个码提交两遍 → 服务端状态更乱。
+                         *
+                         * 现在：3 秒内的重复调用直接忽略并打日志。
+                         */
+                        val nowSubmit = System.currentTimeMillis()
+                        if (nowSubmit - lastCaptchaSubmitAt < 3000L) {
+                            state.addLog("shuake", "warn", "忽略 3 秒内的重复验证码提交")
+                        } else if (c == null || ch == null) {
+                            state.shuake.statusText = "先选课程和章节"
+                        } else {
+                            lastCaptchaSubmitAt = nowSubmit
+                            /**
+                             * ⚠️ **提交后收起两个输入入口**（2026-11-10 修「点完弹窗还有图中那部分」）。
+                             *
+                             * 用户原话：「点完弹窗之后还有图中那部分，看着很重复，很冗余」。
+                             *
+                             * 根因：弹窗点提交后 `show=false` → `captchaDialogShowing=false`
+                             * → 页面那份「章节验证码」输入区**又显示出来**，用户以为还要再点一遍。
+                             *
+                             * 现在：提交时直接把 `captchaPromptVisible` 清掉，
+                             * 两个入口都消失；只有服务端**真又发来新验证码图**时才重新出现。
+                             */
+                            state.shuake.captchaPromptVisible = false
+                            state.shuake.captchaDialogShowing = false
+                            state.shuake.phase = "过验证码"
+                            state.shuake.statusText = "正在提交章节验证码…"
+                            /**
+                             * ⚠️⚠️ **按页面类型选提交方式**（2026-11-10 修「过了又弹」）。
+                             *
+                             * ## 实证
+                             *
+                             * 日志里两套提交都在跑：
+                             * ```
+                             * 验证码已填入输入框（id=ucode）      ← 反爬页
+                             * 提交参数：courseId=… chapterId=…   ← 章节页那套
+                             * 接口返回 HTTP 202 … 验证码错=true  ← 服务端说没通过
+                             * ```
+                             *
+                             * 原因：这个回调写死调 `shuakeSubmitVerify`（为 `studentstudy`
+                             * 页设计，认 `#identifyCodeRandom`）。但 NAVIGATE 路线停在反爬页，
+                             * 页面上只有 `#ucode` 表单 —— 提交对了才怪。
+                             *
+                             * ## 现在
+                             *
+                             * - **反爬页**（有 `#ucode`）→ 用 `submitVerifyCaptcha`
+                             * - **章节页**（有 `identifyCodeRandom`）→ 用 `shuakeSubmitVerify`
+                             *
+                             * 让注入脚本自己探测页面结构决定，宿主两种都下发，
+                             * 由脚本按实际 DOM 选一个执行（见 `shuakeSubmitAny`）。
+                             */
+                            shell.sendCommand(
+                                "shuakeSubmitAny",
+                                org.json.JSONObject()
+                                    .put("code", verifyCode.trim())
+                                    .put("courseId", c.courseId)
+                                    .put("clazzId", c.clazzId)
+                                    .put("chapterId", ch.chapterId)
+                                    .put("cpi", c.cpi)
+                                    .toString(),
+                            )
+                            if (false) {
+                            /**
+                             * **把课程/章节 id 一起传下去**（2026-11-07 修）。
+                             *
+                             * 注入脚本现在优先**直接调 `studentstudyAjax`**
+                             * （带 `verificationcode`），不再依赖页面 JS 的
+                             * `continueGetTeacherAjax` / 「继续学习」按钮 ——
+                             * 实测那两条路点了按钮服务端也不认。
+                             *
+                             * 直接调接口需要 courseId/clazzId/chapterId/cpi，
+                             * 宿主这边都有，直接给，省得注入脚本再从页面刮。
+                             */
+                            shell.sendCommand(
+                                "shuakeSubmitVerify",
+                                org.json.JSONObject()
+                                    .put("code", verifyCode.trim())
+                                    .put("courseId", c.courseId)
+                                    .put("clazzId", c.clazzId)
+                                    .put("chapterId", ch.chapterId)
+                                    .put("cpi", c.cpi)
+                                    .toString(),
+                            )
+                            /**
+                             * **再补一枪：页面原生模式 + 录网**（2026-11-07 加）。
+                             *
+                             * 上面的 `shuakeSubmitVerify` 会依次试「直接调接口 → 调 JS 函数
+                             * → 点按钮」，三条都实测没被服务端接受。
+                             *
+                             * 那就交给页面自己走：`shuakeSubmitVerifyNative` 只填值 +
+                             * 点带 `continue_learning()` 的那个按钮，**不调任何函数**。
+                             * 同时装 XHR/fetch 钩子，把这次点击发出的**真实请求**录下来 ——
+                             * 拿到之后就知道服务端到底认哪个端点、哪些参数。
+                             */
+                            android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed({
+                                    shell.sendCommand("shuakeHookNet", "{}")
+                                    shell.sendCommand(
+                                        "shuakeSubmitVerifyNative",
+                                        org.json.JSONObject()
+                                            .put("code", verifyCode.trim())
+                                            .toString(),
+                                    )
+                                }, 800L)
+                            /** 再等 6 秒把钩子记到的东西拉出来（无论成功失败都有证据）。 */
+                            android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed({
+                                    shell.sendCommand("shuakeDumpNet", "{}")
+                                }, 7000L)
+                            /**
+                             * **兜底超时**（2026-11-05 加）。
+                             *
+                             * 如果验证码错了 / 页面没反应，`phase` 会一直卡在 `"过验证码"`，
+                             * 用户看到的是"永远正在提交"。8 秒后还没过就提示重试。
+                             */
+                            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                                if (state.shuake.phase == "过验证码") {
+                                    state.shuake.statusText =
+                                        "验证码没通过（或页面无响应）—— 换一张重新输入试试"
+                                    state.addLog("shuake", "warn", "章节验证码 5 秒未通过，提示用户重试")
+                                    /**
+                                     * **失败时自动跑一次页面结构诊断**（2026-11-07 加）。
+                                     *
+                                     * 实测「识别结果对（图上明明是 UDER）但提交不过」，
+                                     * 说明问题在提交链路而不是识别。自动把页面上
+                                     * 所有 input / 按钮 / 相关全局函数名打出来，
+                                     * 一次就能定位到底该调哪个。
+                                     */
+                                    shell.sendCommand("shuakeDiagVerify", "{}")
+                                }
+                            }, 5000L)
+                            }  // end if(false) 旧提交路径
+                        }
+                    },
+                    onShuakeSetSpeed = { rate ->
+                        state.shuake.speed = rate
+                        shell.sendCommand(
+                            "shuakeSetSpeed",
+                            org.json.JSONObject().put("rate", rate).toString(),
+                        )
+                    },
+                    onShuakePlay = { shell.sendCommand("shuakePlay", "{}") },
+                    onShuakeNext = { shell.sendCommand("shuakeNext", "{}") },
+                    /**
+                     * 自动刷课开关（2026-11-04 加）。
+                     *
+                     * 开了之后注入脚本每 3 秒跑一轮：保持播放 → 播完自动点下一节 → 文档自动下滚。
+                     * ⚠️ 状态同时存进 sessionStorage，跨页面导航也能继续。
+                     */
+                    onShuakeToggleAuto = { on ->
+                        state.shuake.autoRunning = on
+                        state.shuake.autoAction = null
+                        if (!on) state.shuake.autoNextCount = 0
+                        shell.sendCommand(
+                            "shuakeAuto",
+                            org.json.JSONObject()
+                                .put("on", on)
+                                .put("rate", state.shuake.speed)
+                                .toString(),
+                        )
+                        state.addLog(
+                            "shuake", "info",
+                            if (on) {
+                                "自动刷课已开启（${state.shuake.speed}x，每 3 秒检查一次）"
+                            } else {
+                                "自动刷课已停止"
+                            },
+                        )
+                    },
+                    /**
+                     * **课程域拉不下来 → 就地补会话**（2026-11-07 重写）。
+                     *
+                     * ## 用户反馈
+                     *
+                     * 「这个拉不下来课在网页再登一次说白了就是登录呗，
+                     *   直接用我们这个 app 的登陆页不行了吗」
+                     *
+                     * 用户说得对。原来这里导航到 `mooc2-ans/visit/interaction`，
+                     * 逼用户在学习通网页里再登一次 —— 等于让用户**登两遍**。
+                     *
+                     * ## 现在的做法（三级）
+                     *
+                     * 1. **先试补种**：`reseedCourseDomain()` 把本进程登录过的 cookie
+                     *    再往 `mooc2-ans` 写一遍（升级用户不用重新登录就可能直接好）。
+                     * 2. **补种无效 → 走 App 登录页**：清会话、回原生登录页，
+                     *    用户输一次账号密码即可（这才是用户要的）。
+                     * 3. 只有自绘登录被风控判 `NeedWebFallback` 时，才退回网页登录。
+                     *
+                     * ⚠️ 不再一上来就跳学习通网页 —— 那是观感最差的路。
+                     */
+                    onShuakeOpenWeb = {
+                        /**
+                         * **三级补救，顺序很重要**（2026-11-07 定稿）。
+                         *
+                         * ① `reseedCourseDomain()`：本进程登录过的 cookie 补种到课程域。
+                         * ② `migrateWebViewCookiesToCourseDomain()`：**从 WebView 现有 cookie
+                         *    就地迁移** —— 这条专门救存量用户（升级后没重新登录，但 WebView
+                         *    里身份还在，只是写成了 host-only）。
+                         * ③ 都没有 → 真的只能重新登录（弹会话失效对话框，走 App 登录页）。
+                         */
+                        val fromMem = loginClient.reseedCourseDomain()
+                        val migrated = loginClient.migrateWebViewCookiesToCourseDomain()
+                        val total = fromMem + migrated
+                        if (total > 0) {
+                            state.addLog(
+                                "shuake", "info",
+                                "已把课程域 cookie 补好（内存 ${Redact.countOnly("cookie", fromMem)} + " +
+                                    "迁移 ${Redact.countOnly("cookie", migrated)}）",
+                            )
+                            /**
+                             * 补好之后**自动重试一次拉课程**，用户不用再点。
+                             * 延迟 300ms：等 CookieManager.flush 落盘。
+                             */
+                            android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed({
+                                    state.addLog("shuake", "info", "补种完成，自动重试拉取课程")
+                                    state.shuake.phase = "拉课程"
+                                    state.shuake.statusText = "正在切到课程域…"
+                                    state.shuake.loadBegin("正在切到课程域…")
+                                    state.bgTaskStart("正在拉取课程列表", AppTab.Shuake)
+                                    state.lastShuakeNavAt = System.currentTimeMillis()
+                                    shell.setDesktopUserAgent(true)
+                                    shell.openShuakeCourses()
+                                    startShuakePolling()
+                                }, 300L)
+                        } else {
+                            state.addLog(
+                                "shuake", "warn",
+                                "WebView 里也没有可用会话 —— 需要重新登录一次（用 App 登录页，不用跳网页）",
+                            )
+                            state.sessionExpired = true
+                        }
+                    },
+                    onTestConnection = {
+                        if (!state.llmBusy) {
+                            state.llmBusy = true
+                            state.llmStatus = null
+                            val cfg = llmConfig()
+                            state.addLog(
+                                "llm", "info",
+                                "测试连接：${cfg.providerId} / ${cfg.model} / ${cfg.normalizedBase}",
+                            )
+                            Thread {
+                                val r = llmClient.testConnection(cfg)
+                                runOnUiThread {
+                                    state.llmBusy = false
+                                    when (r) {
+                                        is LlmResult.Ok -> {
+                                            state.llmStatusOk = true
+                                            state.llmStatus =
+                                                "连接成功 · ${r.latencyMs}ms · 用掉 ${r.promptTokens}+${r.completionTokens} tokens"
+                                            state.needsSetup = false  // 配通了就不再显示新用户引导
+                                            state.addLog("llm", "info", "测试连接成功（${r.latencyMs}ms）")
+                                        }
+
+                                        is LlmResult.Err -> {
+                                            state.llmStatusOk = false
+                                            state.llmStatus = describeLlmError(r)
+                                            state.addLog("llm", "error", "测试连接失败：" + describeLlmError(r))
+                                        }
+                                    }
+                                }
+                            }.start()
+                        }
+                    },
+                    onFetchModels = {
+                        if (!state.llmBusy) {
+                            state.llmBusy = true
+                            state.llmStatus = null
+                            val cfg = llmConfig()
+                            Thread {
+                                val models = llmClient.listModels(cfg)
+                                runOnUiThread {
+                                    state.llmBusy = false
+                                    if (models.isNullOrEmpty()) {
+                                        state.llmStatusOk = false
+                                        state.llmStatus = "这家厂商不支持拉取模型列表，或请求失败——直接手填模型名即可"
+                                        state.addLog("llm", "warn", "拉取模型列表失败（可手填）")
+                                    } else {
+                                        state.modelOptions = models
+                                        state.llmStatusOk = true
+                                        state.llmStatus = "拉到 ${models.size} 个模型，点模型名右侧「选择」挑一个"
+                                        state.addLog("llm", "info", "拉到 ${models.size} 个模型")
+                                    }
+                                }
+                            }.start()
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // 小米/MIUI 上不主动落盘可能丢登录态
+        shell.flushCookies()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        shell.destroy()
+    }
+
+
+    // ── 自动过学习通反爬验证码（2026-11-06）────────────────
+
+    /**
+     * **自动识别并提交学习通的图形验证码**。
+     *
+     * ## 目标
+     *
+     * `mooc1.chaoxing.com/antispiderShowVerify.ac`，实测 HTML：
+     * ```html
+     * <form action="/html/processVerify.ac"
+     *       onsubmit="return /[0-9a-zA-Z]{4}/g.test(...)">
+     *   <input type="hidden" name="app" value="0">
+     *   <input id="ucode" name="ucode" maxlength="4">
+     *   <img id="ccc" src="/processVerifyPng.ac?t=随机" width="104" height="44">
+     *   <input type="submit" value="提交">
+     * </form>
+     * ```
+     *
+     * **难度点评**：4 位字母数字、白底蓝字、无干扰线、
+     * 无 canvas、无第三方 SDK、无轨迹校验、无加密参数。
+     * 这是十年前那种最朴素的验证码，视觉模型几乎必中。
+     *
+     * ## 为什么用视觉模型而不是本地 OCR
+     *
+     * 用户已经在 App 里配了支持图片输入的模型（商汤日日新 / 百炼），
+     * 直接复用，不额外引入 tesseract 那套依赖（APK 会大好几 MB）。
+     *
+     * **难度实测修正**（2026-11-08）：上面这段描述是**早期**的乐观判断。
+     * 实测学习通现在的反爬验证码是**严重扭曲的波浪笔画**（140x50），
+     * 人工核对确认视觉模型经常认错（图上 `CPqP`，模型给 `CRQP`），
+     * 多尺度投票也只有 1~2/5 一致。**不能指望全自动**。
+     *
+     * @param attempt 第几次尝试（失败会**复用同一张图**再识别，最多 2 次）
+     */
+    private fun autoSolveVerifyCaptcha(attempt: Int) {
+        /**
+         * ⚠️ **只试 2 次就转手动**（2026-11-08 从 5 次降下来）。
+         *
+         * 因为学习通对取图限流，第 2 次就回 HTML —— 重试用的**永远是同一张图**，
+         * 同一张图问同一个模型 5 次不会变得更准（实测反复给 1/5、2/5），
+         * 只是白白让用户等。
+         *
+         * 一次拿不准就赶紧把网页显示出来让用户手输，体验好得多。
+         */
+        if (attempt > 2) {
+            state.shuake.phase = "需人工验证"
+            /**
+             * **兜底：直接把网页显示出来让用户手输**（2026-11-08 改）。
+             *
+             * 原来只提示"点「返回刷课」再点「打开网页自己点」"—— 要用户自己走两步，
+             * 而且反爬页是**藏在隐藏 WebView 里**的，用户根本看不到验证码图。
+             *
+             * 现在自动把 WebView 显示出来（`showShuakeWeb = true`），
+             * 用户直接在页面上看图输码，输完继续刷课。
+             *
+             * ⚠️ 这条兜底是必要的：学习通对取图限流，
+             *    第 2 次取图就回 HTML，自动识别没有第二次机会。
+             */
+            state.showShuakeWeb = true
+            state.shuake.statusText =
+                "验证码自动识别没成功 —— 已把网页显示出来，请手动输入验证码"
+            state.addLog(
+                "shuake", "warn",
+                "验证码自动识别 2 次失败，已自动显示网页，请手动输一次",
+            )
+            return
+        }
+        val cfg = llmConfig()
+        if (cfg.apiKey.isBlank()) {
+            state.shuake.phase = "需人工验证"
+            state.shuake.statusText = "没配模型 Key，无法自动识别验证码（去设置页填一个）"
+            state.addLog("shuake", "warn", "没 Key，跳过自动识别")
+            return
+        }
+        /**
+         * **重试不再取新图，直接复读缓存的那张**（2026-11-08 修）。
+         *
+         * ## 实证
+         *
+         * 服务端对取图端点**限流**：
+         * ```
+         * 第 1 次 → 200 image    ✅  （img 单次加载 140x50 → canvas 读取）
+         * 第 2 次 → HTML 反爬页  ❌  （canvas 读图失败（0x0），退回 fetch 拿到 text/html）
+         * ```
+         *
+         * 而会话里存的码**还是首张图那个**，所以：
+         *  - 继续取新图 → 拿不到图，卡死；
+         *  - 复读首张图重新识别 → 有机会认对，且码一定对得上。
+         *
+         * 这就是"识别不可信就换一张"在**限流场景下必须改成"复读"**的原因。
+         */
+        if (attempt > 1 && lastVerifyCaptchaB64.isNotBlank()) {
+            /**
+             * ⚠️ **必须更新 `pendingCaptchaAttempt`**（2026-11-08 修死循环）。
+             *
+             * 复用路径原来没更新它，于是 `onVerifyCaptchaImage` 里读到的
+             * 还是旧值 → `retryCaptchaLater(旧值+1)` → 永远停在同一个轮次，
+             * 日志连续刷「第 2 次识别验证码…（复用同一张图）」，App 不收敛。
+             */
+            pendingCaptchaAttempt = attempt
+            state.addLog("shuake", "info", "第 $attempt 次识别验证码…（复用同一张图）")
+            onVerifyCaptchaImage(lastVerifyCaptchaB64, lastVerifyCaptchaMime)
+            return
+        }
+        state.addLog("shuake", "info", "第 $attempt 次识别验证码…")
+        // 让注入脚本取图（同源，带 cookie）
+        pendingCaptchaAttempt = attempt
+        shell.sendCommand("fetchVerifyCaptcha", "{}")
+    }
+
+    /**
+     * 收到验证码图片 → 交模型识别 → 自动提交。
+     *
+     * 由 `AppState.onBridge` 转过来（`kind == "verifyCaptchaImage"`）。
+     */
+    private fun onVerifyCaptchaImage(b64: String, mime: String) {
+        if (b64.isBlank()) {
+            state.addLog("shuake", "warn", "验证码图是空的")
+            return
+        }
+        /**
+         * **缓存这张图**（2026-11-08 加）。
+         *
+         * 服务端限流，第 2 次取图就回 HTML —— 重试只能**复读这张图**。
+         * 见 [lastVerifyCaptchaB64] 的说明。
+         */
+        lastVerifyCaptchaB64 = b64
+        lastVerifyCaptchaMime = mime
+        /**
+         * **反爬页真弹验证码 → 显示输入区 + 弹窗提醒**（2026-11-09 加）。
+         */
+        state.shuake.captchaPromptVisible = true
+        state.shuake.captchaAlertSeq += 1
+        /**
+         * ⚠️⚠️ **新图到了必须清空输入框**（2026-11-10 修「识别还是不准确」）。
+         *
+         * ## 实证
+         *
+         * 用户截图：验证码图上是 `EXPR` 一类，而输入框里填着 **`RNdd`** ——
+         * `RNdd` 是**上一张图**的识别结果。
+         *
+         * 原因：收到新图时没清 `captchaInput`，输入框保留旧值；
+         * 用户看到"图和框对不上"，以为识别不准，其实是被旧值骗了。
+         *
+         * ## 现在
+         *
+         * 每次新图到达先清空，等识别结果填进来（或用户手输）。
+         */
+        state.shuake.captchaInput = ""
+        /**
+         * **同时把图存进 UI 用的字段**（2026-11-09 修「弹窗里没有图」）。
+         *
+         * 弹窗读的是 `chapterCaptchaBytes`，而这条路径原来只把 base64 存到
+         * `lastVerifyCaptchaB64` —— 于是弹窗里只有文字、图显示不出来。
+         * 这里顺手解码存一份，弹窗就能直接显示。
+         */
+        try {
+            state.shuake.chapterCaptchaBytes =
+                android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+        } catch (e: Exception) {
+            state.addLog("shuake", "debug", "验证码图解码失败：" + e.message)
+        }
+        /**
+         * **把验证码原图存到 App 缓存目录**（2026-11-08 加，诊断用）。
+         *
+         * 排障时需要**人工核对**模型到底认对没有 —— 只有原图能给出答案。
+         * 存到 `cacheDir/captcha/last.png`，用 adb pull 就能取出来看。
+         * 只留最后一张，不堆积。
+         */
+        try {
+            val dir = java.io.File(filesDir, "captcha").apply { mkdirs() }
+            val f = java.io.File(dir, "last.png")
+            f.writeBytes(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))
+            state.addLog(
+                "shuake", "debug",
+                "验证码原图已存：${f.absolutePath}（adb pull 可取）",
+            )
+        } catch (e: Exception) {
+            state.addLog("shuake", "debug", "验证码原图保存失败：${e.message}")
+        }
+        /**
+         * **反爬验证验证码 → 与章节验证码走同一套视觉模型 + 3 票投票**（2026-11-08 修）。
+         *
+         * ## 为什么改
+         *
+         * 原来这里硬编码用 `qwen3-omni-flash`（百炼），单模型、无投票、无预处理：
+         * ```kotlin
+         * val cfg = llmConfig().copy(model = if (providerId=="dashscope") "qwen3-omni-flash" else model)
+         * val code = Regex("[0-9a-zA-Z]{4}").find(r.content)?.value
+         * ```
+         *
+         * 而用户实际配的是 **tokenhub 的 `hy-vision-2.0-instruct`**（2026-11-08 §21.39 实测
+         * 4/4 正确），百炼那个 Key 根本没配 → 识别质量差 → 一提交就被打到
+         * `processVerify.ac?ucode=XXXX` 验证失败页，反复卡住。
+         *
+         * 实测症状：`识别结果：ASSP` / `FXWR` → 立刻跳 `processVerify.ac`。
+         *
+         * ## 现在
+         *
+         * 统一用 `captchaConfig()`（视觉模型）+ `buildCaptchaVariants`（多尺度）+ 3 票投票，
+         * 和章节验证码完全一致 —— 一套代码，一种准确率。
+         */
+        val cfg = captchaConfig()
+        if (cfg.apiKey.isBlank()) {
+            state.addLog("shuake", "warn", "没配模型 Key，反爬验证码没法自动识别（去设置页填验证码 Key）")
+            return
+        }
+        val attempt = pendingCaptchaAttempt
+        state.addLog("shuake", "info", "正在识别反爬验证码（多尺度投票 · ${cfg.model}）…")
+        Thread {
+            try {
+                /** base64 → jpeg 字节，走和章节验证码一样的预处理 + 投票。 */
+                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                val bmps = buildCaptchaVariants(bytes)
+                if (bmps.isEmpty()) {
+                    runOnUiThread { state.addLog("shuake", "warn", "验证码图片解码失败，请手输") }
+                    return@Thread
+                }
+                val votes = mutableListOf<Pair<String, Boolean>>()
+                for (v in bmps) {
+                    val msg = top.xxtauto.app.llm.ChatMessage.userWithImage(
+                        """
+                        这是一个学习通图形验证码。请严格按 JSON 输出，不要任何解释：
+                        {"code":"你看到的字符","confidence":"high 或 low"}
+
+                        要求：
+                        - **大小写原样输出**（学习通的码是大写字母、小写字母、数字混合，
+                          例如 `RNdd` 就输出 `RNdd`，**绝对不要转成大写**）
+                        - 不要空格、不要标点
+                        - 长度通常是 4 到 5 个字符
+                        - 图片上有一条斜穿的干扰线，那不是字符，请忽略
+                        - 看不清就把 confidence 填 low，不要硬猜
+                        """.trimIndent(),
+                        android.util.Base64.encodeToString(v, android.util.Base64.NO_WRAP),
+                        "image/jpeg",
+                    )
+                    val r = llmClient.chat(cfg = cfg, messages = listOf(msg), jsonMode = true)
+                    if (r is LlmResult.Ok) votes.add(parseCaptchaVote(r.content))
+                }
+
+                if (votes.isEmpty()) {
+                    runOnUiThread { state.addLog("shuake", "warn", "验证码识别全部失败，请手输") }
+                    return@Thread
+                }
+                val codes = votes.map { it.first }.filter { it.isNotEmpty() }
+                val best = codes.groupingBy { it }.eachCount().maxByOrNull { it.value }
+                val winner = best?.key ?: ""
+                val agreeCount = best?.value ?: 0
+                /**
+                 * ⚠️ **反爬验证码必须正好 4 位**（2026-11-08 修）。
+                 *
+                 * 那个表单是 `<input id="ucode" maxlength="4">` —— 只收 4 个字符。
+                 * 原来这里写 `winner.length in 4..5`（照搬章节验证码的标准，
+                 * 章节码确实是 4~5 位），结果模型给了 `XFWNK`（5 位）也被当"可信"提交，
+                 * 必然被服务端打回。
+                 */
+                /**
+                 * ⚠️ **提高可信门槛：5 票里至少 3 票一致**（2026-11-10 修「提交后循环弹窗」）。
+                 *
+                 * ## 实证
+                 *
+                 * 真机抓到一张图，上面清晰是 `XACP`，而模型给出 `YACP`（把 X 认成 Y），
+                 * 当时是 `2/5 一致` —— 旧逻辑 `agreeCount >= 2` 就放行提交。
+                 * 服务端当然拒绝，于是**又弹新验证码**，用户看到的就是"提交一次又出来，
+                 * 根本刷不上课"。
+                 *
+                 * ## 现在
+                 *
+                 * 只有 **≥3 票**（严格多数）才自动提交；2 票及以下不提交，
+                 * 直接换图重试 —— 宁可多试一次，也不要提交错码浪费一轮。
+                 */
+                val confident = agreeCount >= 3 && winner.length == 4
+
+                runOnUiThread {
+                    if (winner.isEmpty()) {
+                        state.addLog("shuake", "warn", "验证码没识别出字符，请手输")
+                        retryCaptchaLater(attempt + 1)
+                    } else if (confident) {
+                        /**
+                         * ⚠️⚠️ **只填值，不自动提交**（2026-11-10 改，修「提交后循环弹窗」）。
+                         *
+                         * ## 为什么不再自动提交
+                         *
+                         * 这段反爬验证码的图**笔画严重扭曲**，实测模型会把
+                         * `XACP` 认成 `YACP`（`2/5 一致`）、`QmQC` 认成 `QmQC` 也可能错。
+                         *
+                         * 自动提交一旦认错 → 服务端拒绝 → 又弹新图 → 再认再错 →
+                         * **无限循环，用户完全刷不上课**（用户原话：
+                         * 「这个验证码提交一次又出来，根本刷不上课呀」）。
+                         *
+                         * ## 现在
+                         *
+                         * 识别结果**只填进弹窗输入框**，让用户核对一眼 ——
+                         * 对了直接点「提交」，错了改一个字。人眼一秒的事，
+                         * 比自动提交错了再重来快得多。
+                         *
+                         * 弹窗本身就在眼前（含验证码大图），核对成本极低。
+                         */
+                        state.shuake.captchaInput = winner
+                        state.addLog(
+                            "shuake", "info",
+                            "反爬验证码已识别：$winner（$agreeCount/${votes.size} 一致）—— " +
+                                "已填入弹窗，请核对后点「提交」",
+                        )
+                        state.shuake.statusText = "识别到 $winner，请核对后点「提交」"
+                    } else {
+                        /**
+                         * ⚠️ **不可信时不再自动换图重试**（2026-11-10 改）。
+                         *
+                         * 每次"换图重试"都是一次新请求 → 又可能触发反爬 → 死循环。
+                         * 而且验证码图扭曲严重，多试几次也未必对。
+                         *
+                         * 现在：把模型猜的填进去（哪怕不准），让用户看着图改。
+                         */
+                        if (winner.isNotEmpty()) {
+                            state.shuake.captchaInput = winner
+                        }
+                        state.addLog(
+                            "shuake", "warn",
+                            "反爬验证码不确定（$winner / $agreeCount/${votes.size} 一致）—— " +
+                                "请照着弹窗里的图手动核对/输入",
+                        )
+                        state.shuake.statusText = "请照图手动输入验证码"
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    state.addLog(
+                        "shuake", "warn",
+                        "验证码识别异常：${e.message?.take(60)} —— 请照图手动输入",
+                    )
+                    state.shuake.statusText = "请照图手动输入验证码"
+                }
+            }
+        }.start()
+    }
+
+    /** 过 2 秒换个新图重试（同一张图重试没意义，服务端会换）。 */
+    private fun retryCaptchaLater(next: Int) {
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            autoSolveVerifyCaptcha(next)
+        }, 2000L)
+    }
+    /**
+     * 整卷拿到后调模型生成答案草稿（M2.4）。
+     *
+     * 只处理**能自动作答**的题；人工题不进模型（省 token，也避免模型瞎编）。
+     */
+    private fun runSolve() {
+        val questions = state.paperQuestions
+        val autoQs = questions.filter { it.auto && it.stem.isNotBlank() }
+        if (autoQs.isEmpty()) {
+            state.solving = false
+            state.solveError = "这份作业没有能自动作答的题目（全部要人工）"
+            state.addLog("llm", "warn", "无可自动作答的题，跳过模型调用")
+            // 队列模式下：让队列继续下一份
+            if (state.queueRunning) {
+                queueRunner.step()
+            }
+            return
+        }
+        val solveQs = autoQs.map {
+            SolveQuestion(
+                qid = it.qid,
+                type = it.type,
+                stem = it.stem,
+                options = it.options.map { o -> SolveOption(o.value, o.label) },
+                blanks = it.blanks,
+                score = it.score,
+            )
+        }
+        state.addLog("llm", "info", "开始调用模型：${solveQs.size} 道题")
+        state.bgTaskStart("AI 正在自动答题", AppTab.Preview)
+        state.bgTaskProgress("正在生成 ${solveQs.size} 道题的答案…")
+        Thread {
+            val outcome = Solver.solve(llmClient, llmConfig(), solveQs)
+            runOnUiThread {
+                state.solving = false
+                state.drafts = outcome.drafts
+                state.solveTokens = outcome.promptTokens + outcome.completionTokens
+                if (outcome.error != null) {
+                    state.solveError = outcome.error
+                    state.addLog("llm", "error", "作答失败：${outcome.error}")
+                    state.bgTaskAbort()
+                } else {
+                    val ok = outcome.drafts.count { it.source == "ai" }
+                    state.solveStatus =
+                        "生成完成：${outcome.drafts.size} 题里 $ok 题有可用答案" +
+                            "（${outcome.latencyMs}ms，${state.solveTokens} tokens）"
+                    state.addLog("llm", "info", state.solveStatus ?: "")
+                    /**
+                     * 记录「这份作业 AI 做过 + 还有几道空题」（2026-11-05 需求2）。
+                     *
+                     * 为什么要在这里记：这是唯一知道「AI 给了几个答案」的时刻。
+                     * 用户需要这份信息来找回「做了一半的作业」。
+                     */
+                    recordBlankState(outcome.drafts)
+                    state.bgTaskFinish(
+                        "答题完成",
+                        state.solveStatus ?: "AI 已生成答案",
+                    )
+                    state.tab = AppTab.Preview
+                    // 队列模式下：模型已返回 → 推进到「待确认」
+                    if (state.queueRunning) {
+                        queueRunner.step()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * 记录「这份作业 AI 做了几题、还剩几道空题」（2026-11-05 需求2）。
+     *
+     * 用户原话：「AI做完一半的作业要在出个存放位置，不然弄多了就不知道哪些有空的题」。
+     *
+     * 取当前打开的作业标题（state.pageTitle 或队列当前项），
+     * 把「总题数 / AI 给出答案的数 / 空题数」记进 AppState。
+     */
+    private fun recordBlankState(drafts: List<AnswerDraft>) {
+        val total = drafts.size
+        if (total <= 0) return
+        val answered = drafts.count { it.answer.isNotBlank() }
+        val blank = total - answered
+
+        // 作业标识：优先 taskrefId（唯一），退化到标题
+        val curHw = state.homeworks.firstOrNull {
+            it.title == state.pageTitle || it.url == state.currentUrl
+        }
+        val workKey = curHw?.taskrefId ?: curHw?.index?.toString() ?: state.pageTitle
+        if (workKey.isBlank()) return
+        val title = curHw?.title ?: state.pageTitle.ifBlank { "当前作业" }
+        val course = curHw?.course ?: ""
+
+        state.markSolved(
+            workKey,
+            top.xxtauto.app.app.SolvedMark(
+                title = title,
+                at = System.currentTimeMillis(),
+                total = total,
+                answered = answered,
+                blankCount = blank,
+            ),
+        )
+        state.recordBlankWork(
+            top.xxtauto.app.app.BlankWork(
+                workKey = workKey,
+                title = title,
+                course = course,
+                blankCount = blank,
+                total = total,
+                at = System.currentTimeMillis(),
+            ),
+        )
+        state.addLog(
+            "llm",
+            if (blank > 0) "warn" else "info",
+            "作业「$title」：$total 题，AI 答 $answered 题，空 $blank 题",
+        )
+    }
+
+    /**
+     * 开始批量队列（M4）。
+     *
+     * 队列会**逐份**作业走完整流程，每份都停下来等用户确认（铁律 3）。
+     */
+    private fun startQueue(keys: Set<String>) {
+        if (state.queueRunning) return
+        val items = state.homeworks
+            .filter { (it.taskrefId ?: it.index.toString()) in keys }
+            .map { top.xxtauto.app.app.QueueItem(it) }
+        if (items.isEmpty()) {
+            state.queueSummary = "没选到可处理的作业"
+            return
+        }
+        state.queue = items
+        state.queueIndex = 0
+        state.queueRunning = true
+        state.queueSummary = null
+        state.addLog("queue", "info", "队列开始：${items.size} 份")
+        queueRunner.step()
+    }
+
+    /**
+     * 提交当前草稿（预览页点「确认提交」时调用）。
+     *
+     * 队列模式下用它；非队列模式也用它。
+     */
+    private fun submitCurrentDrafts() {
+        val selected = state.drafts.filter { it.answer.isNotBlank() && it.source == "ai" }
+        onSubmitImpl(selected)
+    }
+
+    /**
+     * 刷课时的状态轮询（读倍速/播放进度，更新 UI）。
+     *
+     * 每 2 秒问一次；只在刷课阶段跑。
+     */
+    private fun startShuakePolling() {
+        if (shuakePolling) return
+        shuakePolling = true
+        Thread {
+            while (shuakePolling) {
+                try {
+                    Thread.sleep(2000)
+                    val sk = state.shuake
+                    if (sk.phase != "刷课中" && sk.phase != "等验证码") continue
+                    shell.sendCommand("shuakeStatus", "{}")
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+            }
+        }.start()
+    }
+
+    private var shuakePolling = false
+
+    /**
+     * 提交看门狗（2026-11-04 加）。
+     *
+     * 提交开始后 60 秒内没收到 `onSubmitted` 回调 → 恢复按钮 + 提示用户去学习通确认。
+     * 防止按钮永远卡在「提交中…」。
+     */
+    private var submitWatchdog: Timer? = null
+
+    /**
+     * 提交（M3）。
+     *
+     * 流程：把勾选的草稿转成"题号 + 答案文本"，下发 `submitAnswers` 命令，
+     * 由注入脚本负责**编码 + 逐题提交**（页面字段、令牌都在网页侧，最准确）。
+     *
+     * ⚠️ 默认 **tempSave=true（暂存）**：不交分、不占提交次数。
+     *    真正提交（tempSave=false）是另一个开关，等暂存验证过再开。
+     */
+    private fun onSubmitImpl(selected: List<top.xxtauto.app.llm.AnswerDraft>) {
+        if (state.submitting) return
+        // 只提交有答案、且来源可信的题
+        val usable = selected.filter { it.answer.isNotBlank() }
+        if (usable.isEmpty()) {
+            state.submitStatus = "没有可提交的答案"
+            state.submitOk = false
+            return
+        }
+        // 找出每题的类型码与答案字段名（来自采集结果）
+        val questions = state.paperQuestions.associateBy { it.qid }
+        // ⚠️ 必须用 JSONArray 显式构造：`JSONObject.put(key, List<JSONObject>)` 会把每个元素
+        //    toString() 变成字符串（双重编码），下游拿到的是 "[{...}]" 字符串而不是数组。
+        val arr = org.json.JSONArray()
+        usable.forEach { d ->
+            val q = questions[d.qid] ?: return@forEach
+            arr.put(
+                JSONObject()
+                    .put("qid", d.qid)
+                    .put("typeCode", typeCodeOf(q.type))
+                    .put("answerFields", org.json.JSONArray(q.answerFields))
+                    .put("value", d.answer),
+            )
+        }
+        if (arr.length() == 0) {
+            state.submitStatus = "这些答案没有对应的题目信息（请先重新采集整卷）"
+            state.submitOk = false
+            return
+        }
+        state.submitting = true
+        state.submitStatus = null
+        state.submitDetails = emptyList()
+        state.pendingSubmitItems = arr.toString()
+
+        /**
+         * ⚠️ **超时兜底（2026-11-04 修）**。
+         *
+         * `state.submitting = true` 之后要靠注入脚本的 `onSubmitted` 回调来清。
+         * 但**回调可能永远不来**：
+         *  - 注入脚本崩了 / 页面被导航走（比如用户手滑点了别处）；
+         *  - 网络挂起、服务端不响应。
+         *
+         * 没有兜底的话按钮会**永远卡在「提交中…」**，用户既不知道结果，也没法重试。
+         * （用户实测反馈："这个一直显示提交中啊，也不知道交上没"。）
+         *
+         * 这里开一个 60 秒的看门狗：到点还没收到回调，就恢复按钮并明确告知
+         * 「没收到结果，请回学习通看一眼」——**不要假装成功，也不要假装失败**。
+         */
+        submitWatchdog?.cancel()
+        submitWatchdog = Timer().apply {
+            schedule(
+                object : TimerTask() {
+                    override fun run() {
+                        runOnUiThread {
+                            if (state.submitting) {
+                                state.submitting = false
+                                state.submitOk = false
+                                state.submitStatus =
+                                    "60 秒没收到学习通的结果 —— 请回学习通确认这批答案有没有交上，别重复提交"
+                                state.addLog(
+                                    "submit", "error",
+                                    "提交超时：60 秒内没收到 onSubmitted 回调，已恢复按钮",
+                                )
+                            }
+                        }
+                    }
+                },
+                60_000,
+            )
+        }
+
+        // ⚠️ 默认暂存；正式提交要在设置里显式打开（会真的交分，收不回来）
+        val forReal = settings.submitForReal
+        state.pendingSubmitTempSave = !forReal
+        state.addLog(
+            "submit", "info",
+            "准备提交 ${arr.length()} 题（${if (forReal) "正式提交" else "暂存模式"}）",
+        )
+
+        val arg = JSONObject()
+            .put("answers", arr)
+            .put("tempSave", !forReal)
+            .toString()
+        shell.sendCommand("submitAnswers", arg)
+    }
+
+    /**
+     * 拉取提交用的验证码图片。
+     *
+     * ⚠️ 这个端点要**学习通 cookie**，原生侧直接 GET 拿不到图 ——
+     *    所以下发命令让注入脚本在网页上下文里 fetch，再转 base64 回来。
+     *
+     * 铁律 4：只把图片交给用户输入，**不做自动识别**。
+     */
+    private fun fetchSubmitCaptcha() {
+        state.addLog("submit", "info", "请求验证码图片")
+        shell.sendCommand("fetchCaptcha", "{}")
+    }
+
+    /** 用用户输入的验证码重试提交。 */
+    private fun retryWithCaptcha(code: String) {
+        if (code.isBlank()) return
+        state.verifyingCaptcha = true
+        val answersText = state.pendingSubmitItems
+        if (answersText.isBlank()) {
+            state.verifyingCaptcha = false
+            state.addLog("submit", "error", "没有待重试的答案")
+            return
+        }
+        // ⚠️ pendingSubmitItems 存的是 **JSON 数组文本**，要原样塞回去（不能再包一层）
+        val arg = JSONObject()
+            .put("answers", org.json.JSONArray(answersText))
+            .put("tempSave", state.pendingSubmitTempSave)
+            .put("captchaCode", code)
+            .toString()
+        state.addLog("submit", "info", "带上验证码重试")
+        shell.sendCommand("submitAnswers", arg)
+    }
+
+    /** 归一化题型 → 页面题型码（实测 0 单选 / 1 多选 / 2 填空 / 3 判断 / 4 简答）。 */
+    private fun typeCodeOf(type: String): String = when (type) {
+        "single" -> "0"
+        "multiple" -> "1"
+        "blank" -> "2"
+        "judge" -> "3"
+        "short" -> "4"
+        else -> "0"
+    }
+
+    /**
+     * 把模型调用的错误翻成用户能看懂的一句话（不含 Key）。
+     */
+    private fun describeLlmError(e: LlmResult.Err): String {
+        val tail = when (e.kind) {
+            LlmErrorKind.Network -> "连不上，检查网络或 Base URL"
+            LlmErrorKind.Timeout -> "超时了，把「超时」调大或换个模型"
+            LlmErrorKind.Unauthorized -> "Key 不对或没权限"
+            LlmErrorKind.RateLimited -> "被限流，歇一会儿再试"
+            LlmErrorKind.BadRequest -> "请求被拒绝（多半是模型名不对）"
+            LlmErrorKind.ServerError -> "对方服务器出错"
+            LlmErrorKind.Parse -> "返回格式看不懂"
+            LlmErrorKind.Unknown -> "未知错误"
+        }
+        val code = e.httpCode?.let { " · HTTP $it" } ?: ""
+        val ms = if (e.latencyMs > 0) " · ${e.latencyMs}ms" else ""
+        return "$tail$code$ms\n${Redact.of(e.message)}"
+    }
+
+    /**
+     * **章节验证码自动识别 · 第二版**（2026-11-07 重写）。
+     *
+     * 用户反馈：「你这个验证码识别正确率太低了」。
+     *
+     * ## 第一版为什么不准（看了 12 张真图才明白）
+     *
+     * 抓下来实测样本（`recon/captchas/cap_00~11.jpg`）：
+     *  - 尺寸只有 **150×40**，字符挤在一起
+     *  - **有一条斜线横穿整个验证码**（学习通加的干扰线）
+     *  - 4~5 个字符互相重叠、笔画细
+     *
+     * 这种图**单次单模型**直接问，正确率天然就低。光调提示词没用。
+     *
+     * ## 六项增强
+     *
+     * 1. **先上采样再发**：150×40 太小，放大到 2×、3×（双三次插值）后模型看得清
+     * 2. **灰度 + 拉对比度**：去掉彩色干扰（样本里有蓝、绿、棕不同底色）
+     * 3. **两次采样 + 投票**：原图、2×、3× 三张一起问，取多数结果
+     * 4. **严格 JSON 输出**：让模型给 `{"code":"XXXX","confidence":"high|low"}`，
+     *    结构化比自由文本好解析，也能拿到它自己的把握度
+     * 5. **字符集约束**：提示词里点明"只要大写字母和数字，长度 4~5"
+     * 6. **识别不可信就自动换一张**：置信度 low / 长度不对 / 投票不一致
+     *    → 自动重新抓图再识别（最多 3 轮），而不是让用户对着看不清的图干瞪眼
+     *
+     * ## 仍然不自动提交
+     *
+     * 提交由用户点「开始学习这一节」。识别只是把输入框填好，
+     * 用户扫一眼就能确认 —— 这是最后一道保险。
+     */
+    private fun autoRecognizeCaptcha(jpeg: ByteArray) {
+        /**
+         * 检查的是**验证码专用 Key**（没配就回落到作答 Key）。
+         * 两个都空才跳过 —— 否则用户配了 captchaApiKey 却不生效。
+         */
+        val cfgForCheck = captchaConfig()
+        if (cfgForCheck.apiKey.isBlank()) {
+            state.addLog("shuake", "debug", "没配模型 Key，验证码跳过自动识别（手输即可）")
+            return
+        }
+        /**
+         * ⚠️ **提示用的模型名**：如果用户没单独配验证码模型，
+         * 而作答模型又不是视觉模型（如 deepseek-flash），识别率会很低。
+         * 这里主动告诉用户该配什么，比让他猜好。
+         */
+        if (settings.captchaModel.isBlank()) {
+            state.addLog(
+                "shuake", "warn",
+                "没配验证码专用模型，正在用作答模型「${cfgForCheck.model}」看图 —— " +
+                    "如果它不是视觉模型（名字里没有 vl/vision/4o/gemini 之类），识别率会很低",
+            )
+        }
+        state.addLog("shuake", "info", "正在识别验证码（多尺度投票 · ${cfgForCheck.model}）…")
+        Thread {
+            try {
+                val bmps = buildCaptchaVariants(jpeg)
+                if (bmps.isEmpty()) {
+                    runOnUiThread { state.addLog("shuake", "warn", "验证码图片解码失败，请手输") }
+                    return@Thread
+                }
+                val cfg = captchaConfig()
+                val votes = mutableListOf<Pair<String, Boolean>>()
+                for (v in bmps) {
+                    val msg = top.xxtauto.app.llm.ChatMessage.userWithImage(
+                        """
+                        这是一个学习通图形验证码。请严格按 JSON 输出，不要任何解释：
+                        {"code":"你看到的字符","confidence":"high 或 low"}
+
+                        要求：
+                        - **大小写原样输出**（学习通的码是大写字母、小写字母、数字混合，
+                          例如 `RNdd` 就输出 `RNdd`，**绝对不要转成大写**）
+                        - 不要空格、不要标点
+                        - 长度通常是 4 到 5 个字符
+                        - 图片上有一条斜穿的干扰线，那不是字符，请忽略
+                        - 看不清就把 confidence 填 low，不要硬猜
+                        """.trimIndent(),
+                        android.util.Base64.encodeToString(v, android.util.Base64.NO_WRAP),
+                        "image/jpeg",
+                    )
+                    val r = llmClient.chat(
+                        cfg = cfg,
+                        messages = listOf(msg),
+                        jsonMode = true,
+                    )
+                    if (r is LlmResult.Ok) {
+                        votes.add(parseCaptchaVote(r.content))
+                    }
+                }
+
+                if (votes.isEmpty()) {
+                    runOnUiThread {
+                        state.addLog("shuake", "warn", "验证码识别全部失败，请手输")
+                    }
+                    return@Thread
+                }
+
+                val codes = votes.map { it.first }.filter { it.isNotEmpty() }
+                val best = codes.groupingBy { it }.eachCount().maxByOrNull { it.value }
+                val winner = best?.key ?: ""
+                val agreeCount = best?.value ?: 0
+                val confident = agreeCount >= 2 && winner.length in 4..5
+
+                runOnUiThread {
+                    when {
+                        winner.isEmpty() -> {
+                            state.addLog("shuake", "warn", "验证码没识别出字符，请手输")
+                        }
+                        confident -> {
+                            state.shuake.captchaInput = winner
+                            state.addLog(
+                                "shuake", "info",
+                                "验证码已识别：$winner（$agreeCount/${votes.size} 一致，核对后点「开始学习这一节」）",
+                            )
+                        }
+                        else -> {
+                            /**
+                             * **不可信 → 自动换一张**（最多 3 轮）。
+                             *
+                             * 与其把可能错的码填进去让用户试一次失败、再换图、再识别，
+                             * 不如直接换图重来 —— 用户感知上快得多。
+                             *
+                             * ⚠️ **轮数必须递增**（2026-11-07 修死循环）。
+                             *    第一版写死 `autoRetryCaptcha(1)`，结果永远到不了
+                             *    `round > 3` 的止损条件 → 日志里连续出现
+                             *    「已换第 1 张」无数次，App 一直换图不收敛。
+                             */
+                            state.addLog(
+                                "shuake", "warn",
+                                "识别不可信（$winner / $agreeCount/${votes.size} 一致），" +
+                                    "自动换第 ${captchaRetryRound + 1} 张",
+                            )
+                            captchaRetryRound++
+                            autoRetryCaptcha(captchaRetryRound)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    state.addLog("shuake", "warn", "验证码识别异常，请手输")
+                }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /**
+     * **生成多尺度 + 提纯的验证码变体**（2026-11-07 加）。
+     *
+     * 实测样本 150×40，字符挤、有斜线干扰、底色有蓝/绿/棕。
+     * 这里做三件事：
+     * 1. 灰度化（去掉底色干扰）
+     * 2. 对比度拉满（细笔画变实）
+     * 3. 放大 2× 和 3×（双三次插值）—— 模型对小字的分辨能力有明显提升
+     *
+     * 返回：原图(灰度) / 2× / 3× 三张 JPEG。
+     */
+    private fun buildCaptchaVariants(jpeg: ByteArray): List<ByteArray> {
+        val src = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            ?: return emptyList()
+        val out = mutableListOf<ByteArray>()
+
+        fun emit(scale: Float, threshold: Int) {
+            val w = (src.width * scale).toInt().coerceAtLeast(1)
+            val h = (src.height * scale).toInt().coerceAtLeast(1)
+            val scaled = android.graphics.Bitmap.createScaledBitmap(src, w, h, true)
+            // 灰度 + 高对比
+            val gray = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+            val px = IntArray(w * h)
+            scaled.getPixels(px, 0, w, 0, 0, w, h)
+            for (i in px.indices) {
+                val p = px[i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val lum = (r * 30 + g * 59 + b * 11) / 100
+                /**
+                 * 二值化阈值：样本底色接近纯白（>230），笔画深色（<120）。
+                 * 150 落在中间；120 更严（只留深笔画，抗噪），180 更松（保住细笔画）。
+                 */
+                val v = if (lum < threshold) 0 else 255
+                px[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+            }
+            gray.setPixels(px, 0, w, 0, 0, w, h)
+            val bos = java.io.ByteArrayOutputStream()
+            gray.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, bos)
+            out.add(bos.toByteArray())
+        }
+
+        /**
+         * **多阈值 + 多尺度**，扩到 5 张变体。
+         *
+         * ⚠️ 2026-11-08：原来只有 1x/2x/3x 三张、阈值固定 150，
+         * 实测常出现 `1/3 一致`（三张给三个不同答案）。
+         *
+         * 而学习通**对取图限流**，我们只能拿到一张图 —— 所以必须把**这一张**
+         * 榨出尽量多的独立视角，让"多数票"有意义。
+         *
+         * 现在：阈值 120 / 150 / 180 各截一次（笔画粗细不同），再叠 2x/3x 放大。
+         */
+        emit(1f, 150)
+        emit(2f, 150)
+        emit(3f, 150)
+        emit(2f, 120)
+        emit(2f, 180)
+        return out
+    }
+
+    /** 解析模型返回的 `{"code":"XXXX","confidence":"high|low"}`；失败回退到裸文本。 */
+    private fun parseCaptchaVote(raw: String): Pair<String, Boolean> {
+        val t = raw.trim()
+        val m = Regex("\"code\"\\s*:\\s*\"([^\"]*)\"").find(t)
+        val c = Regex("\"confidence\"\\s*:\\s*\"([^\"]*)\"").find(t)
+        /**
+         * ⚠️⚠️ **不能转大写！**（2026-11-08 修，这是"识别对了但服务端不认"的真凶）
+         *
+         * ## 实证
+         *
+         * 人工核对真机反爬验证码图，看到的是 **`RNdd`** ——
+         * 前两位大写 `RN`、后两位**小写 `dd`**。学习通这张图是**大小写混合**的。
+         *
+         * 而这里原来有 `.uppercase()`，把 `RNdd` 变成 `RNDD` 提交 →
+         * 服务端当然不认。之前几次"图上 `KJXY` 识别成 `KJXY` 却过不去"，
+         * 就是因为图里其实有被我们抹掉的小写字母。
+         *
+         * ## 现在
+         *
+         * **保留原样大小写**，只过滤非法字符。
+         */
+        val code = (m?.groupValues?.getOrNull(1) ?: t)
+            .filter { it.isLetterOrDigit() }
+            .take(8)
+        val high = (c?.groupValues?.getOrNull(1) ?: "").lowercase().contains("high")
+        return code to high
+    }
+
+    /**
+     * **识别不可信 → 自动换一张重试**（2026-11-07 加）。
+     *
+     * @param round 当前第几轮（1 起），超过 3 轮就停手交给用户手输
+     */
+    private fun autoRetryCaptcha(round: Int) {
+        if (round > 3) {
+            state.addLog("shuake", "warn", "连续 3 轮都识别不准，请手动输入")
+            state.shuake.statusText = "验证码请手动输入（自动识别 3 轮未达标）"
+            return
+        }
+        Thread {
+            try {
+                val r = top.xxtauto.app.net.SimpleHttp.fetchCaptchaImage(
+                    url = "https://mooc1.chaoxing.com/mooc-ans/verifyCode/studychapter?" +
+                        System.currentTimeMillis(),
+                    referer = "https://mooc1.chaoxing.com/mycourse/studentstudy",
+                )
+                if (r.isOk && r.contentType.contains("image") && r.body.isNotEmpty()) {
+                    runOnUiThread {
+                        state.shuake.chapterCaptchaBytes = r.body
+                        state.shuake.captchaInput = ""
+                        state.addLog("shuake", "info", "已换第 $round 张验证码，重新识别…")
+                        autoRecognizeCaptcha(r.body)
+                    }
+                } else {
+                    runOnUiThread {
+                        state.addLog("shuake", "warn", "换图失败，请手输")
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { state.addLog("shuake", "warn", "换图异常，请手输") }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+}

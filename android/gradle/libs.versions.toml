@@ -1,0 +1,34 @@
+[versions]
+# AGP 9.1.0：本机 E:\.gradle 已缓存
+agp = "9.1.0"
+# 仅用于 Compose 编译器插件（org.jetbrains.kotlin.plugin.compose）。
+# 注意：AGP 9 用内置 Kotlin，KGP 只放在 buildscript classpath（apply false），不在模块里应用。
+kotlin = "2.4.21"
+
+# ── AndroidX 版本约束（实测 minCompileSdk，本机只装了 platforms/android-36.1）──
+# compose-ui 1.12.1 → minCompileSdk=37 ✗（装不了，本机没有 android-37 平台）
+# compose-ui 1.11.0 → minCompileSdk=35 ✓
+# core-ktx   1.19.1 → minCompileSdk=37 ✗ ／ 1.18.0 → 36 ✓
+# activity-compose 1.13.0 → 36 ✓
+# material3  1.4.0 → 35 ✓
+# 因此**不用 compose-bom**（BOM 会把 compose 拉到 1.12.x 触发 37），逐个钉版本。
+composeUi = "1.11.0"
+composeMaterial3 = "1.4.0"
+coreKtx = "1.18.0"
+activityCompose = "1.13.0"
+
+[libraries]
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+
+androidx-compose-ui = { group = "androidx.compose.ui", name = "ui", version.ref = "composeUi" }
+androidx-compose-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics", version.ref = "composeUi" }
+androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling", version.ref = "composeUi" }
+androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview", version.ref = "composeUi" }
+androidx-compose-foundation = { group = "androidx.compose.foundation", name = "foundation", version.ref = "composeUi" }
+androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3", version.ref = "composeMaterial3" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

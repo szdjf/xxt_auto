@@ -1,0 +1,32 @@
+# 依赖与构建产物
+node_modules/
+dist/
+*.local
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 侦察产物：抓包原始文件可能含 cookie/真实姓名，永不入库
+# （recon/refs 下的第三方源码是只读证据，也不入库）
+recon/web-cache/
+recon/refs/
+recon/snapshots/
+recon/requests/
+
+# 密钥
+.env
+.env.*
+!.env.example
+# 签名密钥（自签名 keystore 不入库）
+android/keystore/
+
+# 构建产物
+android/app/build/
+android/.gradle/
+android/build/
+android/local.properties
+.gradle/
+*.apk

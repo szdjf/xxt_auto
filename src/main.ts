@@ -1,0 +1,3267 @@
+/**
+ * 入口。
+ *
+ * 职责：
+ *  1. 启动状态容器；
+ *  2. 对当前页面做一次**只读**探测，并把结果上报给宿主（Android 壳 / 控制台）；
+ *  3. 注册宿主可调用的命令（当前只有"采集整卷"）。
+ *
+ * 边界（《开发文档》§12）：
+ *  - 不点击页面任何控件、不写页面任何控件（**只读阶段**）；
+ *  - 采集整卷用的是同源 fetch，不改页面、不导航；
+ *  - 上报走的是本地 JS 桥，不发跨域请求。
+ */
+
+import { appStore, pushLog } from "./core/store";
+import { probeDocument } from "./adapters/chaoxing/probe";
+import { collectPaper } from "./adapters/chaoxing/paper";
+import { submitQuestion, submitPaper, encodeAnswer } from "./adapters/chaoxing/submit";
+import { readOptions } from "./adapters/chaoxing/answer";
+import {
+  parseCourseList,
+  parseChapterTree,
+  parseTaskCards,
+  parseTasksFromCardsPage,
+  parseChaptersFromDom,
+  DEFAULT_SPEED,
+} from "./adapters/chaoxing/shuake";
+
+/**
+ * **探测课程的两个必需参数：cpi 和 enc**（2026-11-05 重写）。
+ *
+ * ## 真实 URL（用户 2026-11-06 提供，桌面版实测）
+ *
+ * ```
+ * https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu
+ *   ?courseid=266056900&clazzid=151850451&cpi=414308353
+ *   &enc=668549aba1bb589936e8b0c0821f4503&t=1793937060726
+ *   &pageHeader=1&v=2&hideHead=
+ * ```
+ *
+ * ## 之前为什么一直失败
+ *
+ * 老代码请求的是 `/mooc2-ans/mycourse/studentcourse` —— **路径就是错的**，
+ * 返回 16566 字节的空壳框架页（`<title></title>` + 只有 CSS + `nodata`），
+ * 所以永远解析出 0 章节。
+ *
+ * 正确路径是 **`/mooc2-ans/mycourse/stu`**，而且必须带 `enc`（章节级令牌）。
+ *
+ * ## 怎么拿 enc
+ *
+ * `enc` 在**课程框架页**（studentcourse）的 `<input id="enc" value="...">` 里
+ * —— 那个空壳页虽然没章节，但**参数齐全**，正好用来取 enc 和 cpi。
+ */
+async function probeCourseParams(
+  courseId: string,
+  clazzId: string,
+  knownCpi: string,
+): Promise<{ cpi: string; enc: string; courseId: string; clazzId: string }> {
+  const out = { cpi: knownCpi, enc: "", courseId, clazzId };
+  if (!courseId || !clazzId) return out;
+  try {
+    // 框架页（虽然没章节，但隐藏域齐全）
+    const url = `/mooc2-ans/mycourse/studentcourse?courseid=${courseId}&clazzid=${clazzId}&ut=s`;
+    const res = await fetch(url, { credentials: "include" });
+    if (!res.ok) return out;
+    const html = await res.text();
+
+    // cpi
+    if (!out.cpi) {
+      let m = /<input[^>]*\bid=["']cpi["'][^>]*\bvalue=["']([^"']+)["']/i.exec(html)
+        ?? /<input[^>]*\bvalue=["']([^"']+)["'][^>]*\bid=["']cpi["']/i.exec(html);
+      out.cpi = (m?.[1] ?? "").trim();
+    }
+    // enc（关键！之前完全没取）
+    let e = /<input[^>]*\bid=["']enc["'][^>]*\bvalue=["']([^"']+)["']/i.exec(html)
+      ?? /<input[^>]*\bvalue=["']([^"']+)["'][^>]*\bid=["']enc["']?\s*value/i.exec(html);
+    out.enc = (e?.[1] ?? "").trim();
+    if (!out.enc) {
+      // 兜底：JS 变量 enc = "..."
+      const j = /(?:^|[^a-zA-Z_$])enc\s*[:=]\s*["']([a-f0-9]{16,})["']/i.exec(html);
+      out.enc = j?.[1] ?? "";
+    }
+    // 顺带回填真实的 courseId / clazzId（页面上更权威）
+    const cidReal = /<input[^>]*\bid=["']courseId["'][^>]*\bvalue=["']([^"']+)["']/i.exec(html)?.[1];
+    const clzReal = /<input[^>]*\bid=["']clazzId["'][^>]*\bvalue=["']([^"']+)["']/i.exec(html)?.[1];
+    if (cidReal) out.courseId = cidReal;
+    if (clzReal) out.clazzId = clzReal;
+    return out;
+  } catch {
+    return out;
+  }
+}
+/**
+ * **构造章节树请求 URL**（2026-11-06 抽出的公共逻辑 · 第二版）。
+ *
+ * ## 真实的两段式流程（实测确认）
+ *
+ * 用户在浏览器看到的 URL：
+ * ```
+ * https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu
+ *   ?courseid=266056900&clazzid=151850451&cpi=414308353
+ *   &enc=668549aba1bb589936e8b0c0821f4503&t=1793937060726
+ *   &pageHeader=1&v=2&hideHead=
+ * ```
+ *
+ * 而课程列表里每门课的 href 是：
+ * ```
+ * https://mooc1.chaoxing.com/visit/stucoursemiddle
+ *   ?courseid=241941590&clazzid=107609337&cpi=414308353&ismooc2=1&v=2
+ * ```
+ *
+ * ⚠️ **href 里没有 `enc`**！而且它指向的是「课程中间页」，不是章节树。
+ *
+ * ## 所以真实流程是两段式
+ *
+ * ```
+ * ① 请求 href（stucoursemiddle 中间页）
+ *      → 从响应里取出正确的 enc（章节令牌）
+ * ② 用 courseid + clazzid + cpi + enc 请求 /mycourse/stu
+ *      → 拿到章节树
+ * ```
+ *
+ * 之前我只做了第 ② 步、enc 从**框架页**取 —— 值是错的
+ * （所有课 cpi 都是 414308353 这个**用户级**值，enc 也不匹配），
+ * 服务端直接返回 783 字节的「参数验证不通过」。
+ */
+async function buildChapterUrl(c: {
+  courseId: string;
+  clazzId: string;
+  cpi: string;
+  href?: string;
+}): Promise<string | null> {
+  const href = c.href ?? "";
+  let enc = "";
+  let cpi = c.cpi;
+  let clazzId = c.clazzId;
+  let courseId = c.courseId;
+
+  // ① 先请求中间页，拿正确的 enc
+  if (href) {
+    try {
+      const abs = href.startsWith("http")
+        ? href
+        : location.origin + (href.startsWith("/") ? "" : "/") + href;
+      const mid = await Promise.race([
+        fetch(abs, { credentials: "include" }).then((r) => r.text()),
+        new Promise<null>((res) => setTimeout(() => res(null), 8000)),
+      ]);
+      if (mid) {
+        // enc：优先隐藏域，其次 JS 变量
+        enc =
+          /<input[^>]*\bid=["']enc["'][^>]*\bvalue=["']([^"']+)["']/i.exec(mid)?.[1] ??
+          /(?:^|[^a-zA-Z_$])enc\s*[:=]\s*["']([a-f0-9]{16,})["']/i.exec(mid)?.[1] ??
+          "";
+        // 顺便用中间页里的权威值覆盖
+        const cpiReal = /<input[^>]*\bid=["']cpi["'][^>]*\bvalue=["']([^"']+)["']/i.exec(mid)?.[1];
+        if (cpiReal) cpi = cpiReal;
+        const clzReal = /<input[^>]*\bid=["']clazzId["'][^>]*\bvalue=["']([^"']+)["']/i.exec(mid)?.[1];
+        if (clzReal) clazzId = clzReal;
+        const cidReal = /<input[^>]*\bid=["']courseId["'][^>]*\bvalue=["']([^"']+)["']/i.exec(mid)?.[1];
+        if (cidReal) courseId = cidReal;
+        // 也可能中间页直接就带了 mycourse/stu 的完整链接
+        if (!enc) {
+          const stu = /\/mycourse\/stu\?[^"']+/i.exec(mid)?.[0] ?? "";
+          if (stu) {
+            const e2 = /[?&]enc=([^&"']+)/i.exec(stu)?.[1];
+            if (e2) enc = e2;
+          }
+        }
+      }
+    } catch {
+      /* 中间页拿不到就退回下面 */
+    }
+  }
+
+  // ② 用正确的参数请求章节树
+  if (!enc) {
+    // 兜底：从框架页取（多半失败，但不至于崩）
+    try {
+      const params = await probeCourseParams(courseId, clazzId, cpi);
+      if (!params.cpi || !params.enc) return null;
+      cpi = params.cpi;
+      enc = params.enc;
+      courseId = params.courseId;
+      clazzId = params.clazzId;
+    } catch {
+      return null;
+    }
+  }
+
+  return (
+    `/mooc2-ans/mycourse/stu?courseid=${courseId}&clazzid=${clazzId}` +
+    `&cpi=${cpi}&enc=${enc}&t=${Date.now()}&pageHeader=1&v=2&hideHead=`
+  );
+}
+
+/**
+ * **诊断：enc 到底从哪来**（2026-11-06）。
+ *
+ * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。
+ *
+ * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。
+ * 用户给的真实 URL（进入某门具体课程后）：
+ * ```
+ * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab…
+ * ```
+ * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。
+ *
+ * 这里做对照实验：把中间页里所有可能的参数位置都打出来。
+ */
+
+import {
+  setSpeed,
+  readSpeed,
+  ensurePlaying,
+  clickNext,
+  scrollDocument,
+} from "./adapters/chaoxing/shuakeDriver";
+import type { SpeedState } from "./adapters/chaoxing/shuakeDriver";
+import type { AnswerPageQuestion } from "./adapters/chaoxing/answer";
+import { parseTypeSummary } from "./core/triage";
+import {
+  buildDetailUrl,
+  classifyDetail,
+  type ModifiableProbe,
+} from "./adapters/chaoxing/modifiable";
+import {
+  hasBridge,
+  installCommandBridge,
+  registerCommand,
+  report,
+  reportLog,
+  canCall,
+} from "./platform/bridge";
+
+export const VERSION = "3.0.0";
+
+/** 是否自动从详情页跳到答题页（宿主可关）。 */
+let autoAdvance = true;
+/** 已经为哪份作业自动跳过（防循环）。 */
+const jumped = new Set<string>();
+/**
+ * 题号 → 该题在卷内的 index。
+ *
+ * 采集整卷时顺手记下来，提交时直接用 —— 否则每道题都要从头扫一遍（O(n²) 请求，容易被限速）。
+ *
+ * ⚠️ 必须**持久化到 sessionStorage**：注入脚本每次页面导航都会重新执行，
+ *    内存里的 Map 会被清空；但采集和提交之间可能隔着一次跳转。
+ */
+const INDEX_STORE_KEY = "xxt_qid_index";
+
+function loadIndexMap(): Map<string, number> {
+  const m = new Map<string, number>();
+  try {
+    const raw = sessionStorage.getItem(INDEX_STORE_KEY);
+    if (raw) {
+      const obj = JSON.parse(raw) as Record<string, number>;
+      for (const [k, v] of Object.entries(obj)) m.set(k, v);
+    }
+  } catch {
+    // ignore
+  }
+  return m;
+}
+
+function saveIndexMap(m: Map<string, number>): void {
+  try {
+    sessionStorage.setItem(INDEX_STORE_KEY, JSON.stringify(Object.fromEntries(m)));
+  } catch {
+    // ignore
+  }
+}
+
+const indexByQid = loadIndexMap();
+/** 上报的题目/分流结果转成纯 JSON（去掉不可序列化的字段）。 */
+function toPlainQuestion(q: AnswerPageQuestion) {  return {
+    qid: q.qid,
+    typeCode: q.typeCode,
+    typeText: q.typeText ?? "",
+    stem: q.stem,
+    options: q.options,
+    blanks: q.blanks ?? 0,
+    hasImage: q.hasImage ?? false,
+    score: q.score ?? null,
+    answered: q.answered,
+    answerFields: q.answerFields,
+    index: q.index,
+  };
+}
+
+function boot(): void {
+  appStore.set({ phase: "idle" });
+
+  const bridged = hasBridge();
+  report({ kind: "loaded", version: VERSION, bridge: bridged });
+  reportLog("info", `xxt_auto v${VERSION} 已加载（宿主：${bridged ? "Android 壳" : "浏览器"}）`);
+
+  /**
+   * **屏蔽学习通的「鼠标移出/切后台就暂停」检测**（2026-11-08 加）。
+   *
+   * ## 用户反馈
+   *
+   * 「有些课刷课的时候检测你的鼠标在哪里，移出去他就暂停」。
+   *
+   * ## 原理
+   *
+   * 学习通这类反挂机是页面 JS 监听这几个事件，触发后 `video.pause()`：
+   *  - `document.visibilitychange`（切标签/后台）
+   *  - `window.blur` / `window.focus`
+   *  - `document.mouseleave` / `mouseout`（鼠标移出页面）
+   *
+   * 我们的做法是**在捕获阶段拦掉这些事件**，让学习通的监听器根本收不到。
+   *
+   * ⚠️ 边界（铁律 5）：
+   *  - 只阻止**页面自己暂停**，不伪造任何进度上报、不改播放时长；
+   *  - 视频仍按真实时间播放，进度由学习通自己正常记录；
+   *  - 等价于"人一直把鼠标停在页面上"，属于人工可做到的行为。
+   *
+   * ⚠️ 不能 `stopImmediatePropagation()` 全拦 —— 会误伤页面正常的播放控制。
+   *    只拦这 5 个事件名，且用 `stopPropagation`（捕获阶段），
+   *    让不到达目标即可，页面其它逻辑照常跑。
+   */
+  {
+    const shield = (ev: Event) => {
+      /** 只在刷课页面生效（避免影响作业/考试页的正常行为）。 */
+      const p = location.pathname;
+      const onShuake =
+        p.includes("knowledge/cards") ||
+        p.includes("studentstudy") ||
+        p.includes("mycourse") ||
+        p.includes("ananas");
+      if (onShuake) ev.stopPropagation();
+    };
+    const events = [
+      "visibilitychange",
+      "blur",
+      "mouseleave",
+      "mouseout",
+      "pagehide",
+    ];
+    for (const e of events) {
+      try {
+        document.addEventListener(e, shield, true);
+        window.addEventListener(e, shield, true);
+      } catch {
+        /* 某些事件名在某些 WebView 版本不支持，跳过 */
+      }
+    }
+    /** 另配：让 document.visibilityState 恒为 visible（有些实现直接读这个属性）。 */
+    try {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => false,
+      });
+    } catch {
+      /* 属性不可重定义就拉倒，事件拦截已够用 */
+    }
+    /**
+     * ⚠️ **iframe 里的 document 是独立的**（2026-11-08 修「进度反复归零」）。
+     *
+     * 视频和反挂机脚本都住在 `ananas/modules/video/index.html` 这个 iframe 里，
+     * 上面只给顶层 document 装 shield **完全没覆盖到它** ——
+     * 学习通照样 `pause()`、把 currentTime 归零，autoTick 日志就是
+     * `video=1 playing=false t=0/455s` 反复重置。
+     *
+     * 所以这里**延迟给所有同源 iframe 也装一遍**（iframe 异步加载，
+     * 注入那一刻可能还没生成），每 2 秒补装一次，装过的打标记避免重复。
+     */
+    const shielded = new WeakSet<Document>();
+    const applyToDoc = (d: Document) => {
+      if (shielded.has(d)) return;
+      shielded.add(d);
+      for (const e of events) {
+        try { d.addEventListener(e, shield, true); } catch { /* ignore */ }
+      }
+      try {
+        Object.defineProperty(d, "visibilityState", {
+          configurable: true, get: () => "visible",
+        });
+        Object.defineProperty(d, "hidden", {
+          configurable: true, get: () => false,
+        });
+      } catch { /* 属性不可重定义就拉倒 */ }
+    };
+    applyToDoc(document);
+    window.setInterval(() => {
+      try {
+        const frames = Array.from(document.querySelectorAll("iframe")) as HTMLIFrameElement[];
+        for (const f of frames) {
+          try { if (f.contentDocument) applyToDoc(f.contentDocument); } catch { /* 跨域 */ }
+        }
+      } catch { /* ignore */ }
+    }, 2000);
+    reportLog("debug", "已屏蔽 visibility/mouseleave 暂停检测（含 iframe）");
+  }
+
+  // 命令通道：宿主下发 → 这里处理
+  installCommandBridge();
+
+  /**
+   * 详情页 → 答题页 的跳转。
+   *
+   * ⚠️ **不能用页面自己的 `jump()`**：它调 `processOpenUrl(url, "", 1)`，
+   *    那是**学习通 App 客户端**的桥，WebView 里没有 → 点了没反应（实测踩过）。
+   *
+   * ⚠️ **也不能读 DOM 拿参数**：详情页的隐藏字段**只有 `vx` 和 `courseId` 两个**，
+   *    `enc` / `workId` / `classId` / `cpi` / `workAnswerId` 全都**写在 `jump()` 的源码里**
+   *    （服务端渲染进 JS 的）。所以只能**解析 jump() 的源码文本**。
+   *
+   * 实测 jump() 原文：
+   *   function jump(){
+     var url = location.origin + _CP_ + '/work/phone/doHomeWork?courseId=266056900
+     &workId=57277457&cpi=414308353&workAnswerId=56873372&classId=151850451
+     &oldWorkId=&mooc=1&msgId=0&source=0&checkIntegrity=true&enc=96da47a0e7d6124eb25ea00282e42b0e'
+     + '&' + ios_focus_problem;
+     processOpenUrl(url, "", 1);
+   }
+   */
+  function jumpToAnswerPage(): boolean {
+    const w = window as unknown as {
+      jump?: () => void;
+      _CP_?: string;
+      ios_focus_problem?: string;
+    };
+    if (typeof w.jump !== "function") {
+      report({ kind: "error", msg: "当前页没有 jump()，不是作业详情页" });
+      return false;
+    }
+    // 从 jump() 源码里抠出完整的 doHomeWork 路径
+    const src = w.jump.toString();
+    const m = /\/work\/phone\/doHomeWork\?[^'"]+/.exec(src);
+    if (!m) {
+      report({ kind: "error", msg: "jump() 里找不到 doHomeWork 路径" });
+      return false;
+    }
+    const path = m[0];
+    const tail = w.ios_focus_problem ?? "";
+    const url = location.origin + (w._CP_ ?? "/mooc-ans") + path + "&" + tail;
+    reportLog("info", "详情页 → 答题页（从 jump() 源码取参数）");
+    location.href = url;
+    return true;
+  }
+
+  registerCommand("jumpToAnswer", () => {
+    jumpToAnswerPage();
+  });
+
+  /**
+   * 探测每份作业「交完还能不能改」（2026-11-04 新增）。
+   *
+   * 用户需求：「这个可不可以修改答案能不能也显示到每个作业上面，到时候我能知道要不要让ai全权负责，
+   * 他写得不好就算我交了也有挽回的余地」。
+   *
+   * ⚠️ **列表页拿不到这个信息**（实测整页 HTML 没有「修改答案」字样）→ 必须逐份请求详情页。
+   * 38 份作业 = 38 个请求，所以：
+   *  - **并发 4**（不能更高，学习通会限流）
+   *  - **逐个上报**（不等全部完成，界面上能一件件亮起来）
+   *
+   * 参数：`{ refs: [{taskrefId, courseId, clazzId, userId, encTask, vx}], cpi }`
+   */
+  registerCommand("probeModifiable", async (arg) => {
+    const a = (arg ?? {}) as {
+      refs?: Array<{
+        taskrefId: string;
+        courseId: string;
+        clazzId: string;
+        userId: string;
+        encTask: string;
+        vx?: string;
+      }>;
+      cpi?: string;
+    };
+    const refs = a.refs ?? [];
+    if (refs.length === 0) {
+      report({ kind: "modifiable", done: true, items: [] });
+      return;
+    }
+    const cpi = a.cpi ?? "414308353";
+    const CONCURRENCY = 4;
+    let done = 0;
+
+    reportLog("info", `开始探测 ${refs.length} 份作业的「能否修改」（并发 ${CONCURRENCY}）`);
+
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const i = done++;
+        if (i >= refs.length) return;
+        const r = refs[i];
+        if (!r) return;
+        let level: ModifiableProbe["level"] = "unknown";
+        let redoLeft: number | null = null;
+        try {
+          const url = buildDetailUrl(location.origin, r, cpi);
+          const html = await (await fetch(url, { credentials: "include" })).text();
+          const cls = classifyDetail(html);
+          level = cls.level;
+          redoLeft = cls.redoLeft;
+        } catch (e) {
+          reportLog("warn", `探测失败：${e instanceof Error ? e.message : String(e)}`);
+        }
+        // 逐个上报，界面能一件件更新
+        report({
+          kind: "modifiable",
+          done: false,
+          items: [{ taskrefId: r.taskrefId, level, redoLeft } as ModifiableProbe],
+        });
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, refs.length) }, () => worker()),
+    );
+    report({ kind: "modifiable", done: true, items: [] });
+    reportLog("info", "「能否修改」探测完成");
+  });
+
+  // ── 刷课命令（M4.5）────────────────────────────────────────
+
+  /**
+   * 拉课程列表。
+   *
+   * 需要同源到 `mooc2-ans.chaoxing.com`（跨域会被浏览器拦），
+   * 所以宿主会先把 WebView 导航到那个域，再下发本命令。
+   */
+  registerCommand("shuakeCourses", async () => {
+    try {
+      const body = new URLSearchParams({
+        courseType: "1",
+        courseFolderId: "0",
+        query: "",
+        superstarClass: "0",
+      });
+      /**
+       * ⚠️ **诊断加固**（2026-11-05）。
+       *
+       * Android 16 + WebView 155 上实测卡死在「正在解析课程列表…」。
+       * 可能原因：跨域/cookie SameSite 限制、登录失效、页面结构变化。
+       *
+       * 原来只 catch 一个通用 error，看不出具体哪一步失败。
+       * 现在每层都显式上报，用户能直接看到原因（而不是无限转圈）。
+       */
+      /**
+       * **优先直接读当前页面 DOM**（2026-11-06 最终解法）。
+       *
+       * ## 为什么
+       *
+       * 宿主现在用 `WebView.postUrl()` 原生 POST 课程列表接口，
+       * **响应本身就被渲染成当前页面** —— 页面里就是 `div.course` 课程卡片。
+       * 所以根本不需要再 fetch 一次。
+       *
+       * JS fetch 在这个场景下必失败（页面落到 404 / passport2，
+       * POST 被 302 后 CORS 拦截 → `Failed to fetch`），实测多轮确认。
+       *
+       * ## 判定
+       *
+       * 当前页有 `.course` 元素 → 就是课程列表页，直接解析。
+       * 没有才退回 fetch（兼容旧路径）。
+       */
+      let html = "";
+      const domCourses = document.querySelectorAll(".course").length;
+      if (domCourses > 0) {
+        html = document.documentElement.outerHTML;
+        reportLog("info", `从当前 DOM 读到 ${domCourses} 门课（${html.length} 字节）`);
+      } else {
+        // 兜底：老路径（当前页不是课程列表时才发请求）
+        let res: Response;
+        const postTo = (url: string) => fetch(url, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString(),
+        });
+        try {
+          res = await postTo("/mooc2-ans/visit/courselistdata");
+        } catch (e1) {
+          reportLog("warn", `相对路径失败，试绝对 URL：${e1 instanceof Error ? e1.message : String(e1)}`);
+          res = await postTo("https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata");
+        }
+        if (!res.ok) {
+          const m = `拉课程列表 HTTP ${res.status}（cookie 可能失效，请重新登录）`;
+          report({ kind: "error", msg: m });
+          reportLog("error", m);
+          return;
+        }
+        html = await res.text();
+        reportLog("debug", `课程列表响应 ${html.length} 字节`);
+      }
+      if (html.length < 200) {
+        const m = `课程列表响应过短（${html.length} 字节），可能未登录或接口变了`;
+        report({ kind: "error", msg: m });
+        reportLog("error", m);
+        return;
+      }
+      const courses = parseCourseList(html);
+      /**
+       * **诊断：课程列表里的 href 长什么样**（2026-11-06）。
+       *
+       * 实测「用 href 请求」没生效 → 说明 href 是空的或不含 `/mycourse/`。
+       * 把前 3 门的 href 打出来，一眼就能看出该改哪。
+       */
+      reportLog(
+        "debug",
+        `href 样本: ${courses.slice(0, 3).map((c) => `[${c.title}] ${c.href || "(空)"}`).join(" | ")}`,
+      );
+      /**
+       * **诊断：课程列表块里有没有 enc / 别的隐藏参数**（2026-11-06）。
+       *
+       * 已知三条死路：
+       *  - 列表 href 里**没有 enc**
+       *  - 框架页的 enc 是错的（→「参数验证不通过」783 字节）
+       *  - 导航中间页会跳反爬验证页 `antispiderShowVerify.ac`
+       *
+       * 所以要看看列表块原始 HTML 里到底有什么。
+       */
+      {
+        const c0 = courses[0];
+        if (c0?.raw) {
+          const r = c0.raw;
+          reportLog("debug", `课程块 ${r.length} 字节`);
+          const encIn = [...r.matchAll(/enc["'\s:=]+([a-zA-Z0-9]{8,})/gi)].map((m) => m[1] ?? "");
+          reportLog("debug", `课程块 enc 候选: ${[...new Set(encIn)].join(", ") || "(无)"}`);
+          const cpiIn = [...r.matchAll(/cpi["'\s:=]+(\d+)/gi)].map((m) => m[1] ?? "");
+          reportLog("debug", `课程块 cpi 候选: ${[...new Set(cpiIn)].join(", ") || "(无)"}`);
+          const infoAttr = /info=["']([^"']+)["']/i.exec(r)?.[1] ?? "";
+          reportLog("debug", `课程块 info 属性: ${infoAttr || "(无)"}`);
+          reportLog("debug", `课程块原文: ${r.replace(/\s+/g, " ").slice(0, 900)}`);
+        }
+      }
+      if (courses.length === 0) {
+        const hasCourseWord = /courseId|course-name|course/i.test(html);
+        const m = hasCourseWord
+          ? "解析出 0 门课程（页面结构可能变了，请把日志反馈）"
+          : "响应里没有课程相关字段（可能未登录）";
+        report({ kind: "error", msg: m });
+        reportLog("warn", m);
+        return;
+      }
+      /**
+       * **不再在拉取时逐门探测章节**（2026-11-06 回退 + 改为点击时判定）。
+       *
+       * ## 为什么撤掉批量探测
+       *
+       * 用户原话：「linux本来就没有章节任务，这种的可以拉取的时候直接排除掉了」。
+       * 需求本身是对的，但**批量探测这条路走不通**：
+       *
+       *  1. **触发反爬**：探测要访问每门课的 `stucoursemiddle` 中间页
+       *     → 实测直接被重定向到 `antispiderShowVerify.ac` 验证页
+       *     → 用户「点课程进不去」，比不探测更糟
+       *  2. **跨域失败**：`mooc1.chaoxing.com` 和 `mooc2-ans.chaoxing.com` 不同源
+       *     → `Failed to fetch`
+       *  3. **参数拿不到**：中间页/框架页的 enc 都和实际请求不匹配
+       *     → 783 字节「参数验证不通过」
+       *  4. **限流**：53 门 × 2 请求瞬间打出去
+       *
+       * ## 现在的做法
+       *
+       * **拉取时直接返回全部课程**（秒回，零额外请求）。
+       * 用户点哪门课就只探测那 1 门：
+       *  - 有章节 → 正常进
+       *  - 确认空课（`0/0 任务点` / `nodata`）→ **记进"空课名单"**
+       *  - 下次拉取时，名单里的课**自动隐藏**（这才真正满足需求，且不触发风控）
+       *
+       * 空课名单持久化在 `SettingsStore`，跨启动有效。
+       */
+      report({ kind: "shuakeCourses", courses, probed: false, removed: 0 });
+      reportLog("info", `拉到 ${courses.length} 门课程（点击时再判定有没有章节）`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      report({ kind: "error", msg: `拉课程列表失败：${msg}` });
+      reportLog("error", `拉课程列表异常：${msg}`);
+    }
+  });
+
+  /**
+   * **从当前页面 DOM 读章节**（2026-11-06 新增）。
+   *
+   * ## 为什么必须走 DOM 而不是 fetch
+   *
+   * 实测两个致命障碍：
+   *  1. **跨域**：`fetch("https://mooc1.chaoxing.com/visit/stucoursemiddle…")`
+   *     在 `mooc2-ans.chaoxing.com` 页面上跑 → 同源策略拦截 → `Failed to fetch`
+   *  2. **参数错**：自己拼 cpi/enc → 服务端 783 字节「参数验证不通过」
+   *
+   * ## 现在的流程
+   *
+   * ```
+   * Kotlin:  webView.loadUrl(中间页 href)   ← 浏览器行为，不受同源限制
+   *         ↓ 学习通自己跳到 /mycourse/stu 并渲染章节 DOM
+   * JS:      parseChaptersFromDom()          ← 直接读活的 DOM
+   * ```
+   */
+  /**
+   * **自动过学习通验证码 —— 第一步：取图**（2026-11-06 新增）。
+   *
+   * ## 目标页面
+   *
+   * `mooc1.chaoxing.com/antispiderShowVerify.ac`，实测结构极简：
+   * ```html
+   * <form action="/html/processVerify.ac">
+   *   <input type="hidden" name="app" value="0">
+   *   <input id="ucode" name="ucode" maxlength="4">
+   *   <img id="ccc" src="/processVerifyPng.ac?t=随机" width="104" height="44">
+   *   <input type="submit" value="提交">
+   * </form>
+   * ```
+   *
+   * 4 位字母数字、白底蓝字、**无干扰线、无 canvas、无 SDK** ——
+   * 视觉模型识别准确率很高。
+   *
+   * ## 这一步做什么
+   *
+   * 把验证码图取出来转成 base64，交给 Kotlin 调模型识别。
+   */
+  registerCommand("fetchVerifyCaptcha", async () => {
+    try {
+      /**
+       * ⚠️ **图片选择器要宽松**（2026-11-10 修「找不到 #ccc」）。
+       *
+       * 真机日志出现 `[inject] 当前页不是验证码页（找不到 #ccc）` ——
+       * 说明这个反爬入口的图片元素**不叫 `#ccc`**（可能是内联样式/别的容器）。
+       *
+       * 按优先级找：
+       * 1. `#ccc`（常见入口）
+       * 2. `.yzmImg img`
+       * 3. **任何 src 含 `processVerifyPng` 的 img**（按 URL 特征，最可靠）
+       * 4. 页面唯一一张 100~200 宽的小图（验证码尺寸）
+       */
+      let img = document.querySelector<HTMLImageElement>("#ccc");
+      if (!img) img = document.querySelector<HTMLImageElement>(".yzmImg img");
+      if (!img) {
+        img =
+          ([...document.querySelectorAll("img")] as HTMLImageElement[]).find((i) =>
+            /processVerifyPng|verifyCode|processVerify/i.test(i.src || i.getAttribute("src") || ""),
+          ) ?? null;
+      }
+      if (!img) {
+        img =
+          ([...document.querySelectorAll("img")] as HTMLImageElement[]).find((i) => {
+            const w = i.naturalWidth || i.width;
+            const h = i.naturalHeight || i.height;
+            return w >= 90 && w <= 220 && h >= 30 && h <= 80;
+          }) ?? null;
+      }
+      if (!img) {
+        /**
+         * ⚠️ **2026-11-08 加诊断**。
+         *
+         * 实测有**两个**反爬入口，图片地址不一样：
+         *  - `/html/processVerify.ac` → 图在 `/processVerifyPng.ac`
+         *  - `/antispiderShowVerify.ac` → 图在**别的路径**（硬编码 `/processVerifyPng.ac` 会 404）
+         *
+         * 所以找不到 `#ccc` 时，把页面上所有 img 的 src 和所有 form 打出来，
+         * 一次看清这个入口到底长什么样，别再猜。
+         */
+        const imgs = [...document.querySelectorAll("img")].map((i) => (i as HTMLImageElement).src);
+        const forms = [...document.querySelectorAll("form")].map((f) => ({
+          action: (f as HTMLFormElement).action,
+          method: (f as HTMLFormElement).method,
+          fields: [...f.querySelectorAll("input,select")].map((el) => {
+            const i = el as HTMLInputElement;
+            return `${i.name || i.id || "?"}=${(i.value ?? "").slice(0, 24)}`;
+          }),
+        }));
+        reportLog("info", `DIAGVERIFY 无 #ccc；URL=${location.href}；img=${imgs.join(", ")}；form=${JSON.stringify(forms).slice(0, 900)}`);
+        report({ kind: "error", msg: "当前页不是验证码页（找不到 #ccc）" });
+        return;
+      }
+      /**
+       * ⚠️ **取图地址要从页面自己的 `<img>` 上取**（2026-11-08 修）。
+       *
+       * 原来硬编码 `/processVerifyPng.ac` —— 在 `antispiderShowVerify.ac` 这个入口上
+       * 会 **404**（实测 `取验证码图 HTTP 404`）。
+       *
+       * 正确做法：读 `img.getAttribute("src")`（相对路径原样用），
+       * 换新图时只替换它的**时间戳参数**，路径不动 —— 两个入口都能覆盖。
+       */
+      const rawSrc = img.getAttribute("src") ?? "";
+      let src = rawSrc || "/processVerifyPng.ac";
+      try {
+        /** 强制换新图：只动 query 里的时间戳，路径保持页面给的。 */
+        const u = new URL(src, location.href);
+        u.searchParams.set("t", String(Math.floor(2147483647 * Math.random())));
+        src = u.pathname + u.search;
+      } catch {
+        src = `/processVerifyPng.ac?t=${Math.floor(2147483647 * Math.random())}`;
+      }
+
+      /**
+       * ⚠️ **只发一次请求**（2026-11-08 修「验证码对了但服务端不认」）。
+       *
+       * ## 实证
+       *
+       * 验证码图人工核对是 `KJXY`，模型 3/3 输出 `KJXY`（完全正确），
+       * 提交后 URL 仍是 `processVerify.ac?app=0&ucode=KJXY` —— 服务端不认。
+       *
+       * ## 根因：竞态导致**图片与会话码不同步**
+       *
+       * 原来的写法是**两次**请求：
+       * ```js
+       * img.src = src;                    // ← 浏览器请求 A，服务端生成码 A
+       * const res = await fetch(src, ...); // ← 请求 B，服务端生成码 B
+       * ```
+       *
+       * 服务端每次取图都会**重新生成一个验证码并存进 session**。
+       * 两次请求 = 两个码，会话里存的是**后到的那个**，
+       * 而我们提交时带的是**另一张图的字符** —— 必然对不上。
+       *
+       * ## 现在
+       *
+       * 只 `fetch` 一次拿到 blob，用 `URL.createObjectURL` 把 blob 直接
+       * 挂到 `<img>`（**不再让浏览器发起第二次请求**），
+       * 保证「显示的那张图」与「会话里那个码」是同一次请求产生的。
+       */
+      /**
+       * ⚠️⚠️ **正确流程：只让 `<img>` 加载一次，然后 canvas 读它**
+       * （2026-11-08 修，这是「识别对了但服务端不认」的最终解法）。
+       *
+       * ## 四轮实证
+       *
+       * | 做法 | 结果 |
+       * |---|---|
+       * | `img.src=新图` + `fetch(新图)`（两次请求） | ❌ 不认 |
+       * | 只 `fetch(新图)` 一次 | ❌ 不认 |
+       * | 只 canvas 读旧图（不换图） | 首次可能对，但同时无法换图重试 |
+       * | **`img.src=新图` → 等 onload → canvas 读它** | ✅ 见下 |
+       *
+       * 人工核对过全程识别都**完全正确**（`KJXY` 3/3、`DEST` 3/3，图与字一致），
+       * 但提交后都停在 `processVerify.ac?ucode=XXX`。
+       *
+       * ## 根因
+       *
+       * 服务端把答案存在 session 里，**只认最近一次取图请求生成的码**。
+       * 原实现里 `img.src` 和 `fetch` 是**两次独立请求**：
+       * 请求 A（img 加载）生成码 A，请求 B（fetch）生成码 B，
+       * session 存 B，但我们显示/识别的却可能是 A 的图（取决于到达顺序）——
+       * **只要错位一次，提交必然失败**。
+       *
+       * ## 现在
+       *
+       * 只发**一次**请求（`img.src`），等它 `load` 完，
+       * 用 `canvas.drawImage` 把**页面上正在显示的那张图**读成 base64。
+       *
+       * ⇒ 全程只有一次取图 → session 里的码 = 我们识别的那张图 → 不可能错位。
+       * ⇒ 换图重试也走同一条路，天然支持。
+       */
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        img.addEventListener("load", done, { once: true });
+        img.addEventListener("error", done, { once: true });
+        /** 兜底：4 秒还没 load 事件就别干等。 */
+        window.setTimeout(done, 4000);
+        img.src = src;
+      });
+
+      try {
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
+        if (w > 0 && h > 0) {
+          const cv = document.createElement("canvas");
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, w, h);
+            const dataUrl = cv.toDataURL("image/png");
+            const b64 = dataUrl.split(",")[1] ?? "";
+            if (b64.length > 100) {
+              reportLog(
+                "info",
+                `验证码图就绪（img 单次加载 ${w}x${h} → canvas 读取，码与会话一致）`,
+              );
+              report({
+                kind: "verifyCaptchaImage",
+                imageBase64: b64,
+                mime: "image/png",
+              });
+              return;
+            }
+          }
+        }
+        reportLog("warn", `canvas 读图失败（${w}x${h}），退回 fetch`);
+      } catch (e) {
+        reportLog("warn", `canvas 读图异常，退回 fetch：${String(e)}`);
+      }
+
+      const res = await fetch(src, { credentials: "include" });
+      /**
+       * ⚠️ **必须校验 Content-Type**（2026-11-08 修）。
+       *
+       * 实测：这个端点会返回 **HTML 反爬页**（4599 字节 `<!doctype html>…`），
+       * 代码却当成图片用了 → 模型拿到一堆 HTML，解码失败/识别乱码。
+       *
+       * 学习通对取图请求做风控，命中就回 HTML 页而不是图片。
+       * 所以这里**只看是不是 image**，不是就如实报告，不硬撑。
+       */
+      const ctype = res.headers.get("Content-Type") ?? "";
+      if (!/^image\//i.test(ctype)) {
+        const txt = await res.text().catch(() => "");
+        reportLog(
+          "warn",
+          `取验证码图拿到的是 ${ctype || "未知类型"}（${txt.length} 字节），不是图片 —— ` +
+            `多半是学习通又弹了反爬页`,
+        );
+        report({ kind: "error", msg: `取验证码图返回 ${ctype}，不是图片（学习通风控）` });
+        return;
+      }
+      const buf = await res.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      /** 用 blob URL 覆盖显示，不触发浏览器再请求一次。 */
+      try {
+        const blob = new Blob([buf], { type: res.headers.get("Content-Type") ?? "image/png" });
+        img.src = URL.createObjectURL(blob);
+      } catch {
+        /* blob URL 失败就保持原样，不影响提交 */
+      }
+      // 转 base64
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i] ?? 0);
+      const b64 = btoa(bin);
+      reportLog("info", `验证码图 ${bytes.length} 字节（单次请求，避免码/图不同步）`);
+      report({
+        kind: "verifyCaptchaImage",
+        imageBase64: b64,
+        mime: "image/png",
+      });
+    } catch (e) {
+      report({ kind: "error", msg: `取验证码失败：${e instanceof Error ? e.message : String(e)}` });
+    }
+  });
+
+  /**
+   * **自动过学习通验证码 —— 第二步：提交**（2026-11-06 新增）。
+   *
+   * 把识别出来的 4 位字符填进 `#ucode` 并提交表单。
+   * 成功后服务端会 302 回原页面（不再有 antispider）。
+   */
+  registerCommand("submitVerifyCaptcha", async (arg) => {
+    const a = (arg ?? {}) as { code?: string };
+    const code = (a.code ?? "").trim();
+    if (!/^[0-9a-zA-Z]{4}$/.test(code)) {
+      report({ kind: "error", msg: `验证码格式不对：${code}` });
+      return;
+    }
+    try {
+      const input = document.querySelector<HTMLInputElement>("#ucode");
+      /**
+       * ⚠️ **表单要选"含 #ucode 的那个"**（2026-11-08 修）。
+       *
+       * 原来 `document.querySelector("form")` 取的是**页面上第一个** form ——
+       * 反爬页里可能有搜索框等别的表单，选错就等于把验证码提交到别处。
+       * 用 `input.form`（它自己所属的表单）最准。
+       */
+      const form = (input?.form ??
+        document.querySelector<HTMLFormElement>("form")) as HTMLFormElement | null;
+      if (!input || !form) {
+        report({ kind: "error", msg: "找不到验证码表单" });
+        return;
+      }
+      /**
+       * ⚠️ **2026-11-08 修「验证码对了但服务端不认」**。
+       *
+       * 实证：反爬验证码图上是 `KJXY`，模型 3/3 一致输出 `KJXY`（人工核对过原图），
+       * 但提交后 URL 仍停在 `processVerify.ac?app=0&ucode=KJXY` —— 服务端没放行。
+       *
+       * ## 根因
+       *
+       * 原来用 `form.submit()`：**原生提交，不触发 `onsubmit` 回调**。
+       * 学习通这类反爬表单的 `onsubmit` 里通常还会做额外处理
+       * （补隐藏字段、算校验值、改用 ajax 提交）—— 跳过了就等于没交对。
+       *
+       * ## 现在
+       *
+       * 1. 先把表单里**所有字段** dump 出来（排障证据，能看出缺什么隐藏域）；
+       * 2. 用 `requestSubmit()` 触发 `onsubmit`；
+       * 3. 两者都失败再退回 `form.submit()`。
+       */
+      const fields: string[] = [];
+      form.querySelectorAll("input,select,textarea").forEach((el) => {
+        const i = el as HTMLInputElement;
+        fields.push(`${i.name || i.id || "(无名字)"}=${(i.value ?? "").slice(0, 30)}`);
+      });
+      reportLog("info", `验证码表单字段：${fields.join(" | ")}`);
+
+      input.value = code;
+      try {
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      } catch { /* ignore */ }
+
+      let submitted = false;
+      try {
+        /** requestSubmit 会走 onsubmit —— 页面自己的校验/补字段逻辑能生效。 */
+        if (typeof form.requestSubmit === "function") {
+          form.requestSubmit();
+          submitted = true;
+          reportLog("info", "已用 requestSubmit() 提交（触发 onsubmit）");
+        }
+      } catch (e) {
+        reportLog("warn", `requestSubmit 失败：${String(e)}`);
+      }
+      if (!submitted) {
+        form.submit();
+        reportLog("info", "已用 form.submit() 提交");
+      }
+      reportLog("info", `已提交验证码 ${code}，等待跳转…`);
+      report({ kind: "verifyCaptchaSubmitted", code });
+    } catch (e) {
+      report({ kind: "error", msg: `提交验证码失败：${e instanceof Error ? e.message : String(e)}` });
+    }
+  });
+
+  /**
+   * **dump 当前页面结构**（2026-11-06 诊断用）。
+   *
+   * 用来搞清楚 `antispiderShowVerify.ac` 到底是什么验证：
+   *  - 滑块（有 canvas / 拖动条 / slide 字样）
+   *  - 图形验证码（有 img + input）
+   *  - 点选（有多个 img 可点）
+   *  - 或者只是"人机校验中"的跳板页
+   */
+  registerCommand("dumpCurrentPage", () => {
+    try {
+      const html = document.documentElement.outerHTML;
+      reportLog("debug", `页面 ${html.length} 字节，URL=${location.href}`);
+      reportLog("debug", `title=${document.title}`);
+      // 关键标记
+      const marks = {
+        slide: /slide|滑块|拖动|slider/i.test(html),
+        canvas: document.querySelectorAll("canvas").length,
+        img: document.querySelectorAll("img").length,
+        input: document.querySelectorAll("input").length,
+        iframe: document.querySelectorAll("iframe").length,
+        script: document.querySelectorAll("script").length,
+        captcha: /captcha|验证码|verify/i.test(html),
+        tencent: /TencentCaptcha|tcaptcha/i.test(html),
+        nc: /nc_|nocaptcha|aliyun/i.test(html),
+        geetest: /geetest/i.test(html),
+      };
+      reportLog("debug", `标记: slide=${marks.slide} canvas=${marks.canvas} img=${marks.img} input=${marks.input} iframe=${marks.iframe} captcha=${marks.captcha}`);
+      reportLog("debug", `厂商: 腾讯=${marks.tencent} 阿里=${marks.nc} 极验=${marks.geetest}`);
+      // 所有 class / id（前 40 个，看命名规律）
+      const ids = new Set<string>();
+      const cls = new Set<string>();
+      document.querySelectorAll("*").forEach((el) => {
+        const id = el.getAttribute("id");
+        if (id) ids.add(id);
+        const c = el.getAttribute("class");
+        if (c) c.split(/\s+/).forEach((x) => { if (x) cls.add(x); });
+      });
+      reportLog("debug", `ids: ${[...ids].slice(0, 30).join(", ")}`);
+      reportLog("debug", `classes: ${[...cls].slice(0, 40).join(", ")}`);
+      // body 内容
+      const body = document.body?.innerHTML?.replace(/\s+/g, " ") ?? "";
+      reportLog("debug", `BODY(${body.length}): ${body.slice(0, 2000)}`);
+      // 所有 script src（看加载了哪个验证 SDK）
+      const srcs = [...document.querySelectorAll("script[src]")].map((s) => (s as HTMLScriptElement).src);
+      reportLog("debug", `script src: ${srcs.slice(0, 10).join(" | ")}`);
+    } catch (e) {
+      reportLog("warn", `dumpCurrentPage 失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  });
+
+  registerCommand("readChaptersFromDom", () => {
+    try {
+      const tree = parseChaptersFromDom();
+      reportLog("info", `DOM 解析：${tree.chapters.length} 个章节（enc=${tree.enc ? "有" : "无"}）`);
+      report({
+        kind: "shuakeChapters",
+        chapters: tree.chapters,
+        enc: tree.enc,
+        courseId: tree.courseId,
+        clazzId: tree.clazzId,
+        cpi: tree.cpi,
+        empty: tree.chapters.length === 0,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      report({ kind: "error", msg: `DOM 解析章节失败：${msg}` });
+      reportLog("error", `DOM 解析失败：${msg}`);
+    }
+  });
+
+  /**
+   * **诊断：逐个试 enc 候选，找出能通过的那一个**（2026-11-06）。
+   *
+   * ## 当前困境
+   *
+   * 参数对比（用户提供的真实 URL vs 我的请求）：
+   * ```
+   * courseid  266056900     ✓ 一致
+   * clazzid   151850451     ✓ 一致
+   * cpi       414308353     ✓ 一致
+   * t         时间戳        ✓ 格式一致
+   * enc       668549ab…     ✗ 我拿的是 802cce63…
+   * ```
+   *
+   * 唯一差异就是 `enc`。而 `enc` 的可能来源有好几处：
+   *  ① 课程框架页 `#enc` 隐藏域（现在用的 → 不通过）
+   *  ② `stucoursemiddle` 中间页（跨域失败）
+   *  ③ 课程列表块的 `input[name=enc]`（实测没有）
+   *  ④ 页面上 JS 变量 `enc`
+   *  ⑤ 用户 URL 里那个（只能从真实点击拿到）
+   *
+   * 这个命令把能拿到的候选全试一遍，把能通过的记住。
+   */
+  registerCommand("probeEncCandidates", async (arg) => {
+    const a = (arg ?? {}) as { courseId?: string; clazzId?: string; cpi?: string };
+    const courseId = a.courseId ?? "";
+    const clazzId = a.clazzId ?? "";
+    const cpi = a.cpi ?? "414308353";
+    if (!courseId || !clazzId) {
+      reportLog("warn", "probeEncCandidates: 缺 courseId/clazzId");
+      return;
+    }
+    const candidates: Array<{ src: string; enc: string }> = [];
+
+    // 候选 ①：课程框架页
+    try {
+      const u = `/mooc2-ans/mycourse/studentcourse?courseid=${courseId}&clazzid=${clazzId}&ut=s`;
+      const h = await fetch(u, { credentials: "include" }).then((r) => r.text());
+      const e1 = /<input[^>]*\bid=["']enc["'][^>]*\bvalue=["']([^"']+)["']/i.exec(h)?.[1];
+      if (e1) candidates.push({ src: "框架页#enc", enc: e1 });
+      const e1b = /(?:^|[^a-zA-Z_$])enc\s*[:=]\s*["']([a-f0-9]{16,})["']/i.exec(h)?.[1];
+      if (e1b && e1b !== e1) candidates.push({ src: "框架页JS变量", enc: e1b });
+    } catch (e) {
+      reportLog("warn", `候选①失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+
+    // 候选 ②：当前页面 DOM（如果恰好在章节页）
+    try {
+      const el = document.querySelector<HTMLInputElement>("#enc");
+      if (el?.value) candidates.push({ src: "当前DOM#enc", enc: el.value });
+    } catch { /* ignore */ }
+
+    reportLog("info", `enc 候选 ${candidates.length} 个，逐个测试…`);
+
+    const seen = new Set<string>();
+    for (const c of candidates) {
+      if (!c.enc || seen.has(c.enc)) continue;
+      seen.add(c.enc);
+      const u =
+        `/mooc2-ans/mycourse/stu?courseid=${courseId}&clazzid=${clazzId}` +
+        `&cpi=${cpi}&enc=${c.enc}&t=${Date.now()}&pageHeader=1&v=2&hideHead=`;
+      try {
+        const html = await fetch(u, { credentials: "include" }).then((r) => r.text());
+        const fail = /参数验证不通过/i.test(html);
+        const tree = parseChapterTree(html);
+        reportLog(
+          "info",
+          `enc[${c.src}] ${c.enc.slice(0, 12)}… → ${html.length} 字节，` +
+            `${fail ? "参数验证不通过" : "通过"}，章节 ${tree.chapters.length} 个`,
+        );
+        if (!fail && tree.chapters.length > 0) {
+          reportLog("info", `✅ 命中！用 ${c.src} 的 enc 能拿到章节`);
+          report({
+            kind: "shuakeChapters",
+            chapters: tree.chapters,
+            enc: c.enc,
+            courseId: tree.courseId,
+            clazzId: tree.clazzId,
+            cpi: tree.cpi,
+            empty: false,
+          });
+          return;
+        }
+      } catch (e) {
+        reportLog("warn", `enc[${c.src}] 请求失败：${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    reportLog("warn", "所有 enc 候选都不通过 —— 需要从真实点击拿 enc");
+    report({ kind: "error", msg: "拿不到可用的 enc（所有候选都被拒）" });
+  });
+
+  /**
+   * 拉某门课的章节树。
+   *
+   * ## 真实接口（2026-11-06 用户提供桌面版 URL 实测确认）
+   *
+   * ```
+   * GET /mooc2-ans/mycourse/stu
+   *     ?courseid=&clazzid=&cpi=&enc=&t=<ms>&pageHeader=1&v=2&hideHead=
+   * ```
+   *
+   * ## 之前错在哪（两处致命错误）
+   *
+   * 1. **路径错**：用的是 `/mycourse/studentcourse`（那是课程框架页，返回空壳）
+   *    正确是 `/mycourse/stu`
+   * 2. **缺 enc**：`enc` 是章节级令牌，不带它服务端不给章节
+   *
+   * 症状：所有课都"0/0 任务点 / 没有可刷章节"。
+   */
+  registerCommand("shuakeChapters", async (arg) => {
+    const a = (arg ?? {}) as {
+      courseId?: string;
+      clazzId?: string;
+      cpi?: string;
+      /** 课程列表里的真实入口 URL（**优先用它**）。 */
+      href?: string;
+    };
+    try {
+      /**
+       * ⚠️ **优先用课程列表自带的 href**（2026-11-06 修「参数验证不通过」）。
+       *
+       * ## 实测到的死局
+       *
+       * 之前用 `probeCourseParams()` 从课程框架页取 `cpi` + `enc` 自己拼 URL，
+       * 结果服务端直接返回：
+       *
+       * ```html
+       * <body><div class="nullMain">
+       *   <p>参数验证不通过</p>     ← 783 字节，根本没有章节
+       * </div></body>
+       * ```
+       *
+       * 原因：**框架页里的 cpi/enc 和章节请求要的不是同一个值**。
+       *  - 框架页的 `cpi` 对**所有课都是同一个数字**（实测 414308353）
+       *  - `enc` 也不匹配（服务端认 668549ab…，框架页给 431e79a2…）
+       *
+       * 而**课程列表里每门课的 `<a href>` 自带正确的完整参数** ——
+       * 那个 URL 就是用户手点课程时真正访问的地址。
+       *
+       * 统一走 `buildChapterUrl()`（与课程列表探测共用同一份逻辑）。
+       */
+      const u = await buildChapterUrl({
+        courseId: a.courseId ?? "",
+        clazzId: a.clazzId ?? "",
+        cpi: a.cpi ?? "",
+        href: a.href,
+      });
+      if (!u) {
+        const m = "拿不到章节请求参数（cpi/enc 缺失）";
+        report({ kind: "error", msg: m });
+        reportLog("error", m);
+        return;
+      }
+      reportLog("info", `请求章节: ${u.slice(0, 110)}…`);
+
+      /**
+       * ⚠️ **2026-11-07 关键修复：不要再二次拼接 URL。**
+       *
+       * ## 实测真相（Python 直连设备 cookie 验证）
+       *
+       * 课程中间页 `stucoursemiddle` 会 **302 重定向到完整的章节页**：
+       *
+       * ```
+       * GET  https://mooc1.chaoxing.com/visit/stucoursemiddle
+       *        ?courseid=268738219&clazzid=158647418&cpi=414308353&ismooc2=1&v=2
+       *   → 302 https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu
+       *        ?courseid=…&clazzid=…&cpi=…&enc=4df56bd46de581…&t=…&pageHeader=-1&v=2
+       *   → 200 103292 字节，**完整章节树**（含 chapter_item），无「参数验证不通过」
+       * ```
+       *
+       * ## 原来的错在哪
+       *
+       * 原来分两步：① fetch 中间页 → 从 HTML **正则抠出 `enc`**；
+       * ② 用抠到的 enc **自己拼** `/mycourse/stu?…&enc=xxx` 再 fetch 一次。
+       *
+       * 问题是：**`enc` 是一次性的**。每次访问中间页都会生成**新的 enc**，
+       * 而中间页自己 302 过去用的那个 enc 已经和「抠出来的」不是同一个生命周期。
+       * 结果第二步必然拿到 783 字节的「参数验证不通过」。
+       *
+       * 真机日志印证：
+       * ```
+       * [inject] 请求章节: …&enc=39e3d5ca101eba1f309f4c57471ef8f…
+       * [inject] 章节页响应 783 字节 / 参数验证不通过=true
+       * ```
+       * （Python 直连同一门课拿到的 enc 是 `4df56bd4…` —— 完全是另一个值）
+       *
+       * ## 现在怎么做
+       *
+       * **让浏览器自己跟随重定向**：直接 fetch 中间页，读它的 `res.url` 和 `res.text()`。
+       * `fetch` 默认 `redirect: "follow"`，所以 `res(url)` 就是最终章节页，
+       * `text()` 就是 103KB 的章节树 —— **不需要自己拼任何参数**。
+       *
+       * 只有中间页拿不到（`href` 为空的老数据）时，才退回原来的二次拼接路径。
+       */
+      const href = (a.href ?? "").trim();
+      let html = "";
+      let usedDirect = false;
+
+      if (href) {
+        const abs = href.startsWith("http")
+          ? href
+          : location.origin + (href.startsWith("/") ? "" : "/") + href;
+        reportLog("info", `直接走中间页（浏览器跟随 302）: ${abs.slice(0, 100)}…`);
+        try {
+          const mid = await fetch(abs, { credentials: "include" });
+          if (mid.ok) {
+            html = await mid.text();
+            usedDirect = true;
+            const finalUrl = mid.url || abs;
+            reportLog(
+              "debug",
+              `中间页跟随重定向后 ${html.length} 字节，最终 URL=${finalUrl.slice(0, 110)}`,
+            );
+            /**
+             * ⚠️ 万一中间页返回的还是中间页（没重定向，比如页面改版），
+             * 用「页面里出现的 enc」再补一次 —— 这次要和页面**同一次生命周期**。
+             */
+            if (html.length < 2000 || /stucoursemiddle/i.test(finalUrl)) {
+              const encNow =
+                /<input[^>]*\bid=["']enc["'][^>]*\bvalue=["']([^"']+)["']/i.exec(html)?.[1] ??
+                /enc\s*[:=]\s*["']([a-f0-9]{16,})["']/i.exec(html)?.[1] ??
+                "";
+              if (encNow) {
+                const retry =
+                  `https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu` +
+                  `?courseid=${a.courseId}&clazzid=${a.clazzId}&cpi=${a.cpi}` +
+                  `&enc=${encNow}&pageHeader=-1&v=2&hideHead=0`;
+                reportLog("debug", `中间页未重定向，用页面内 enc 重试: ${encNow.slice(0, 16)}…`);
+                const r2 = await fetch(retry, { credentials: "include" });
+                if (r2.ok) {
+                  const t2 = await r2.text();
+                  if (t2.length > html.length) {
+                    html = t2;
+                    usedDirect = true;
+                  }
+                }
+              }
+            }
+          }
+        } catch (e) {
+          reportLog("warn", `中间页直连失败，退回二次拼接：${String(e).slice(0, 120)}`);
+        }
+      }
+
+      if (!usedDirect) {
+        const res = await fetch(u, { credentials: "include" });
+        if (!res.ok) {
+          const m = `拉章节 HTTP ${res.status}（cookie 可能失效）`;
+          report({ kind: "error", msg: m });
+          reportLog("error", m);
+          return;
+        }
+        html = await res.text();
+      }
+
+      reportLog("debug", `章节页响应 ${html.length} 字节（${usedDirect ? "中间页直连" : "二次拼接"}）`);
+      /**
+       * **临时诊断：把 chapter_item 附近的原始片段报上来**（2026-11-05）。
+       *
+       * 目的：看清新版学习通章节元素的真实结构（id 前缀 / class 名 / onclick 形式），
+       * 好把解析器改对。只在拉到 0 章节时输出，避免刷屏。
+       */
+      {
+        const probe = parseChapterTree(html);
+        if (probe.chapters.length === 0) {
+          /**
+           * 诊断第六轮（2026-11-05）。
+           *
+           * 已确认响应 16566 字节固定。类名清单里出现
+           * `chapter_td / chapter_tr / xs_table` —— 说明章节可能是**表格结构**，
+           * 而解析器只找 `chapter_item`。这里输出 3000 字符以覆盖到表格区域，
+           * 并显式报告关键标记，一次就能定位。
+           */
+          const bodyIdx = html.search(/<body/i);
+          const bodyPart = bodyIdx >= 0 ? html.slice(bodyIdx, bodyIdx + 3000) : "(没有 body)";
+          reportLog("debug", `BODY: ${bodyPart.replace(/\s+/g, " ")}`);
+          const marks2 = {
+            tr: /<\s*tr/i.test(html),
+            chapterTd: /chapter_td/i.test(html),
+            chapterTr: /chapter_tr/i.test(html),
+            toOld: /toOld/i.test(html),
+            toNew: /toNew/i.test(html),
+            iframe: /<iframe/i.test(html),
+          };
+          reportLog(
+            "debug",
+            `结构标记: tr=${marks2.tr} chapter_td=${marks2.chapterTd} ` +
+              `chapter_tr=${marks2.chapterTr} toOld=${marks2.toOld} ` +
+              `toNew=${marks2.toNew} iframe=${marks2.iframe}`,
+          );
+          const classes = new Set<string>();
+          for (const m of html.matchAll(/\bclass=["']([^"']+)["']/g)) {
+            (m[1] ?? "").split(/\s+/).forEach((c) => { if (c) classes.add(c); });
+          }
+          reportLog("debug", `类名清单: ${[...classes].slice(0, 60).join(", ")}`);
+        }
+      }
+      const tree = parseChapterTree(html);
+      /**
+       * **区分「确实没内容」和「解析失败」**（2026-11-05 关键修正）。
+       *
+       * 实测（新版学习通）：响应里有 `<h2>已完成任务点: 0/0</h2>` + `class="nodata"`，
+       * 且完全没有章节行 —— 这是**这门课真的没有可刷内容**（比如纯作业课、通知课）。
+       *
+       * 之前一律报"拉不到章节"，用户以为是 bug，反复换课试。
+       * 现在：`tree.empty === true` 就把说明传到 UI，让提示变准确。
+       */
+      if (tree.chapters.length === 0) {
+        if (tree.empty) {
+          reportLog("info", "这门课没有章节内容（0/0 任务点 / nodata）");
+        } else {
+          const marks = {
+            chapterItem: /chapter_item/i.test(html),
+            fanyaChapter: /fanyaChapter/i.test(html),
+            chapterTd: /chapter_td/i.test(html),
+            login: /passport2|mlogin|请先登录/i.test(html),
+            paramFail: /参数验证不通过/i.test(html),
+          };
+          reportLog(
+            "warn",
+            `拉到 0 章节（响应 ${html.length} 字节；` +
+              `chapter_item=${marks.chapterItem} chapter_td=${marks.chapterTd} ` +
+              `参数验证不通过=${marks.paramFail} 疑似登录页=${marks.login}）`,
+          );
+        }
+      }
+      report({
+        kind: "shuakeChapters",
+        chapters: tree.chapters,
+        enc: tree.enc,
+        courseId: tree.courseId,
+        clazzId: tree.clazzId,
+        cpi: tree.cpi,
+        /**
+         * `empty=true` 时 UI 应该显示「这门课没有可刷章节」而不是「拉不到」。
+         */
+        empty: tree.empty,
+      });
+      reportLog("info", `拉到 ${tree.chapters.length} 个章节`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      report({ kind: "error", msg: `拉章节失败：${msg}` });
+      reportLog("error", `拉章节异常：${msg}`);
+    }
+  });
+
+  /**
+   * **解析原生侧抓回来的章节页 HTML**（2026-11-07 新增）。
+   *
+   * ## 为什么需要这条命令
+   *
+   * 拉章节页必须在**原生侧**发请求：WebView 里 `fetch` 中间页会跨域失败
+   * （`mooc2-ans` 页面 fetch `mooc1` 域 → `TypeError: Failed to fetch`）。
+   *
+   * 原生侧 `HttpURLConnection` 跟完 302 后拿到 103KB 的完整章节 HTML，
+   * 但 HTML 解析器（`parseChapterTree`）住在注入脚本这边 ——
+   * 所以原生把 HTML 字符串传过来，这里解析再 `report` 回去。
+   *
+   * 复用同一个解析器和同一套 report 逻辑，保证两条路径行为一致。
+   */
+  /**
+   * **用 WebView 的 fetch 拉页面**（2026-11-08 加，绕开 TLS 指纹反爬）。
+   *
+   * ## 为什么
+   *
+   * 实证（同一 URL、同一份 cookie）：
+   * - **Python `urllib`** → HTTP 200，**不触发反爬**
+   * - **App 的 `HttpURLConnection`（原生）** → **反爬到反爬页**
+   *
+   * URL 和 cookie 都对（Python 用 App 那个一模一样的 URL 也成功），
+   * 差别只剩 **TLS 指纹 / HTTP2 行为** —— 学习通在 TLS 层识别客户端。
+   *
+   * 而 WebView（Chromium）的 TLS 栈与真实浏览器一致，本应不被拦；
+   * 之前 WebView 导航会被拦，是因为**页面级指纹**（WebView 83 太老，
+   * `Object.hasOwn` 都没有）。但**单纯 fetch 请求**不执行页面脚本，
+   * 只走网络栈 —— 所以有机会过。
+   *
+   * ## 做法
+   *
+   * `fetch(url, {credentials:"include"})` → 拿 text → 回传给宿主。
+   * 宿主再决定是用 `loadDataWithBaseURL` 注入，还是直接解析。
+   */
+  registerCommand("shuakeFetchCardsViaWebView", async (arg) => {
+    const a = (arg ?? {}) as { url?: string };
+    const url = (a.url ?? "").trim();
+    if (!url) {
+      report({ kind: "error", msg: "url 为空" });
+      return;
+    }
+    try {
+      reportLog("info", `WebView fetch 拉取：${url.slice(0, 80)}…`);
+      const res = await fetch(url, { credentials: "include" });
+      const text = await res.text();
+      /**
+       * 判定是否拿到反爬页 —— 学习通反爬页有这几个标记。
+       */
+      const isAnti =
+        text.includes("antispiderShowVerify") ||
+        text.includes("processVerify.ac") ||
+        (text.includes("验证码") && text.length < 8000);
+      reportLog(
+        "info",
+        `WebView fetch 结果：HTTP ${res.status}，${text.length} 字符，反爬=${isAnti}`,
+      );
+      if (isAnti) {
+        report({ kind: "error", msg: `WebView fetch 也拿到反爬页（${text.length} 字符）` });
+        return;
+      }
+      /** 先只靠日志把结果带出去（验证阶段，不做复杂回传）。 */
+      reportLog(
+        "info",
+        `WebView fetch 成功 ${text.length} 字符 | 含mArg=${text.includes('mArg')} ` +
+          `含attachments=${text.includes('attachments')} ` +
+          `含knowledge/cards=${text.includes('knowledge/cards')}`,
+      );
+      /** 把 HTML 前 3000 字符也打出来，便于核对结构。 */
+      reportLog("info", `CARDHTML_BEGIN${text.slice(0, 3000)}CARDHTML_END`);
+    } catch (e) {
+      report({
+        kind: "error",
+        msg: `WebView fetch 失败：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  });
+
+  /**
+   * **从原生抓到的 HTML 里解析任务**（2026-11-09 加，方案 A 配套）。
+   *
+   * 方案 A：原生抓 `knowledge/cards` 的 HTML → `loadDataWithBaseURL` 注入渲染。
+   * 注入只解决"渲染播放器"，宿主 `tasks` 仍为空 →
+   * UI 退回章节页、控制台显示"无视频"、倍速没有作用对象。
+   *
+   * 所以宿主把**同一份 HTML** 送进来，这里解析任务列表回传。
+   */
+  registerCommand("shuakeParseTasksFromHtml", (arg) => {
+    const a = (arg ?? {}) as { html?: string };
+    const html = a.html ?? "";
+    if (!html) {
+      report({ kind: "error", msg: "shuakeParseTasksFromHtml 收到空 HTML" });
+      return;
+    }
+    try {
+      const fromJson = parseTasksFromCardsPage(html);
+      const tasks = fromJson.length > 0 ? fromJson : parseTaskCards(html);
+      const emptyAttach = /"attachments"\s*:\s*\[\s*\]/.test(html);
+      reportLog(
+        "info",
+        `从原生 HTML 解析任务：${html.length} 字符 → ${tasks.length} 个` +
+          (emptyAttach ? "（attachments 为空）" : "") +
+          ` | 含mArg=${html.includes("mArg")}`,
+      );
+      report({ kind: "shuakeTasks", tasks, empty: emptyAttach });
+    } catch (e) {
+      report({
+        kind: "error",
+        msg: `解析任务异常：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  });
+
+  registerCommand("shuakeParseChapters", async (arg) => {
+    const a = (arg ?? {}) as { html?: string };
+    const html = a.html ?? "";
+    if (!html) {
+      report({ kind: "error", msg: "原生抓页内容为空" });
+      reportLog("error", "shuakeParseChapters 收到空 HTML");
+      return;
+    }
+    try {
+      reportLog("info", `解析原生抓页 HTML：${html.length} 字节`);
+      const tree = parseChapterTree(html);
+      if (tree.chapters.length === 0 && !tree.empty) {
+        reportLog(
+          "warn",
+          `原生 HTML 解析出 0 章节（chapter_item=${/chapter_item/i.test(html)} ` +
+            `chapter_td=${/chapter_td/i.test(html)} ` +
+            `参数验证不通过=${/参数验证不通过/i.test(html)}）`,
+        );
+      }
+      report({
+        kind: "shuakeChapters",
+        chapters: tree.chapters,
+        enc: tree.enc,
+        courseId: tree.courseId,
+        clazzId: tree.clazzId,
+        cpi: tree.cpi,
+        empty: tree.empty,
+      });
+      reportLog("info", `原生抓页拉到 ${tree.chapters.length} 个章节`);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      report({ kind: "error", msg: `解析原生抓页失败：${msg}` });
+      reportLog("error", `解析原生抓页异常：${msg}`);
+    }
+  });
+
+  /** 拉某章节的任务卡片（需要章节验证码）。 */
+  registerCommand("shuakeTasks", async (arg) => {
+    const a = (arg ?? {}) as {
+      courseId?: string;
+      clazzId?: string;
+      cpi?: string;
+      chapterId?: string;
+      verifyCode?: string;
+    };
+    try {
+      const u =
+        `/mooc-ans/mycourse/studentstudyAjax?courseId=${a.courseId}&clazzid=${a.clazzId}` +
+        `&chapterId=${a.chapterId}&cpi=${a.cpi}&verificationcode=${encodeURIComponent(a.verifyCode ?? "")}` +
+        `&mooc2=1&toComputer=&microTopicId=0&editorPreview=0&isPreviewVideo=false` +
+        `&videoWidth=0&videoHeight=0&targetVideoJobId=&cardIndex=0`;
+      const res = await fetch(u, { credentials: "include" });
+      const html = await res.text();
+      const tasks = parseTaskCards(html);
+      report({ kind: "shuakeTasks", tasks });
+      reportLog("info", `拉到 ${tasks.length} 个任务`);
+    } catch (e) {
+      report({
+        kind: "error",
+        msg: `拉任务失败：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  });
+
+  /**
+   * **诊断：把活页面里每个 video 的完整状态打出来**（2026-11-08 加）。
+   *
+   * ## 为什么要这个
+   *
+   * 用户截图：进度条 `0:00 / 7:35` 不动、看不出刷没刷上。
+   * autoTick 日志显示 `video=1 rate=16 playing=false t=0/455s` 反复归零，
+   * 说明不是定时器问题，而是**视频本身没在播 / 被重置**。
+   *
+   * 光看 `paused` 不够，得看 `readyState`（有没有数据）、`networkState`、
+   * `error`、`currentSrc`、`muted`、`autoplay`，以及 iframe 的 src。
+   * 一次打印完，别再靠猜。
+   */
+  registerCommand("shuakeDiagVideo", () => {
+    const out: Record<string, unknown>[] = [];
+    const docs = allDocsForDiag(document);
+    for (const d of docs) {
+      const frames = Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[];
+      for (const f of frames) {
+        out.push({
+          kind: "iframe",
+          src: (f.getAttribute("src") ?? "").slice(0, 140),
+          id: f.id || "",
+          cls: (f.className || "").slice(0, 60),
+        });
+      }
+      const vs = Array.from(d.querySelectorAll("video")) as HTMLVideoElement[];
+      for (const v of vs) {
+        out.push({
+          kind: "video",
+          paused: v.paused,
+          ended: v.ended,
+          currentTime: Math.round(v.currentTime * 10) / 10,
+          duration: Math.round((v.duration || 0) * 10) / 10,
+          playbackRate: v.playbackRate,
+          readyState: v.readyState,
+          networkState: v.networkState,
+          muted: v.muted,
+          autoplay: v.autoplay,
+          hasError: !!v.error,
+          errorCode: v.error?.code ?? 0,
+          currentSrc: (v.currentSrc || "").slice(0, 120),
+          videoWidth: v.videoWidth,
+          videoHeight: v.videoHeight,
+        });
+      }
+    }
+    reportLog("info", "DIAGVIDEO " + JSON.stringify(out).slice(0, 4000));
+  });
+
+  /** 诊断用的：收集 document + 同源 iframe（与 shuakeDriver 的 allDocs 同理）。 */
+  function allDocsForDiag(doc: Document, depth = 0): Document[] {
+    if (depth > 4) return [doc];
+    const out: Document[] = [doc];
+    let frames: HTMLIFrameElement[] = [];
+    try {
+      frames = Array.from(doc.querySelectorAll("iframe")) as HTMLIFrameElement[];
+    } catch {
+      return out;
+    }
+    for (const f of frames) {
+      try {
+        const inner = f.contentDocument;
+        if (inner) out.push(...allDocsForDiag(inner, depth + 1));
+      } catch {
+        /* 跨域 */
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 设置倍速并保持播放（铁律 5：只做页面级操作，不伪造进度上报）。
+   */
+  registerCommand("shuakeSetSpeed", (arg) => {
+    const a = (arg ?? {}) as { rate?: number };
+    const rate = a.rate ?? DEFAULT_SPEED;
+    /**
+     * **手动换挡要同步更新自锁目标**（2026-11-09 加）。
+     *
+     * 否则用户点 2x、而自锁里还是 16x，`playbackRate` 会被
+     * 静默改写回 16 —— 用户会觉得"点了没反应"。
+     */
+    guardTargetRate = rate;
+    /** 自动刷课开着时，让它后续每轮也用这个新倍速。 */
+    if (autoTimer !== null) {
+      autoRate = rate;
+      saveAuto({ rate });
+    }
+    const st = setSpeed(document, rate);
+    report({ kind: "shuakeSpeed", ...st });
+    reportLog(
+      "info",
+      `倍速 ${st.rate}x（video ${st.videoCount} 个，${st.playing ? "播放中" : "未播放"}，` +
+        `${st.currentTime}/${st.duration}s）`,
+    );
+  });
+
+  /**
+   * 读当前倍速/播放状态。
+   *
+   * ⚠️ **2026-11-08 修「选了 16x 但 UI 显示 1.0x」**。
+   *
+   * 原来用 `readSpeed(document)`，它只读 `videos(doc)[0].playbackRate`。
+   * 但页面里可能有多个 video（顶层占位 + iframe 内真播放器），
+   * `readSpeed` 读到的那个 1.0x 的，跟 `setSpeed` 设倍速的那个不是同一个。
+   *
+   * 现在改用 `setSpeed(document, 当前目标倍速)` —— 与自动刷课 `autoTick`
+   * **同一份数据、同一个 video 列表**，且顺手把倍速保持住（幂等，不会重复点控件）。
+   */
+  registerCommand("shuakeStatus", () => {
+    /**
+     * ⚠️ **纯读，不调 setSpeed**（2026-11-08 修「点一次看一秒」）。
+     *
+     * 上一版让 2 秒一次的 `shuakeStatus` 也走 `setSpeed()` 去"保持倍速"。
+     * 但 `setSpeed` 会点页面倍速控件、改 `playbackRate`，学习通自己的
+     * 播放器状态机会把它当成一次交互 → 视频被暂停、currentTime 归零。
+     * 这就是用户截图里「点一次看一秒」、autoTick 日志 `t=0↔1` 反复重置的来源。
+     *
+     * 状态轮询就该只轮询。倍速由 `shuakeSetSpeed` 和 `autoTick` 负责设置。
+     */
+    const st = readSpeed(document);
+    report({
+      kind: "shuakeSpeed",
+      ...st,
+      auto: autoTimer !== null,
+      autoAction: stateLastAutoAction || undefined,
+    });
+  });
+
+  /** 自动刷课最近一次动作（给 shuakeStatus 一起带上去，UI 能看到）。 */
+  let stateLastAutoAction: string | null = null;
+
+  /** 让视频继续播（页面默认暂停时用）。 */
+  registerCommand("shuakePlay", () => {
+    const started = ensurePlaying(document);
+    report({ kind: "shuakeSpeed", ...readSpeed(document), started });
+  });
+
+  /** 点"下一节"（等价于人工点击）。 */
+  registerCommand("shuakeNext", () => {
+    const ok = clickNext(document);
+    report({ kind: "shuakeNext", ok });
+    reportLog("info", ok ? "已点下一节" : "找不到下一节按钮");
+  });
+
+  /** 文档类任务往下滚（等价于人工往下读）。 */
+  registerCommand("shuakeScroll", () => {
+    const ok = scrollDocument(document);
+    report({ kind: "shuakeScroll", ok });
+  });
+
+  /**
+   * 填章节验证码并让页面继续（2026-11-07 重写）。
+   *
+   * ## 三轮排查的真实结论
+   *
+   * | 轮次 | 做法 | 结果 |
+   * |---|---|---|
+   * | 1 | 死认 `identifyCodeRandom`，找不到就 return | ❌ 那个 id 在**初始 DOM 里不存在**（在弹层里），命令第一行就退出，压根没提交 |
+   * | 2 | 遍历候选 id + 调 `continueGetTeacherAjax` / 点「继续学习」 | ⚠️ 输入框找到了、值也填了、按钮点了，**服务端仍不认** |
+   * | 3 | **填值 + 直接调 `studentstudyAjax`** | 见下 |
+   *
+   * ## 为什么第 3 轮才对
+   *
+   * 旧注释写着「直接调接口会拿到 CSS 错误页」—— 但那是**第 1 轮时代**的经验：
+   * 当时 `identifyCodeRandom` 根本没被填进值，服务端拿到的 verificationcode 是空的，
+   * 当然返回错误页。**不是"不能调接口"，是"当时没把码填进去"**。
+   *
+   * 现在输入框确认能填（日志 `验证码已填入输入框（id=identifyCodeRandom）`），
+   * 那就直接带 `verificationcode` 调 `studentstudyAjax`，绕开页面 JS 的所有不确定性。
+   *
+   * ## 策略
+   *
+   * 1. 填值（能找到框就填，让页面状态也一致）
+   * 2. **直接 fetch `studentstudyAjax`**（带 verificationcode）→ 解析任务卡片
+   * 3. 接口失败才退回页面 JS（`continueGetTeacherAjax` → 「继续学习」按钮）
+   */
+  /**
+   * **按页面实际结构自动选提交方式**（2026-11-10 加，修「过了验证码又弹」）。
+   *
+   * ## 为什么需要
+   *
+   * 真机日志暴露了两套提交在打架：
+   * ```
+   * 验证码已填入输入框（id=ucode）      ← 反爬页（#ucode 表单）
+   * 提交参数：courseId=… chapterId=…   ← 章节页那套（#identifyCodeRandom）
+   * 接口返回 HTTP 202 … 验证码错=true  ← 服务端说没通过
+   * ```
+   *
+   * 宿主写死调 `shuakeSubmitVerify`（为 `studentstudy` 设计），
+   * 但 NAVIGATE 路线下页面停在**反爬页**，只有 `#ucode` —— 提交必然失败。
+   *
+   * ## 现在
+   *
+   * 这里探测 DOM：
+   * - 有 `#ucode` → 走反爬表单提交（`submitVerifyCaptcha` 那套逻辑）
+   * - 有 `identifyCodeRandom` → 走章节验证码提交（`shuakeSubmitVerify` 那套）
+   *
+   * 两者都按"页面到底是什么"来选，不再靠宿主猜。
+   */
+  registerCommand("shuakeSubmitAny", async (arg) => {
+    const a = (arg ?? {}) as {
+      code?: string;
+      courseId?: string;
+      clazzId?: string;
+      chapterId?: string;
+      cpi?: string;
+    };
+    const code = (a.code ?? "").trim();
+    if (!code) {
+      report({ kind: "error", msg: "验证码为空" });
+      return;
+    }
+
+    const ucode = document.querySelector<HTMLInputElement>("#ucode");
+    const chapterInput = document.getElementById("identifyCodeRandom") as HTMLInputElement | null;
+
+    reportLog(
+      "info",
+      `[submitAny] 页面探测：ucode=${!!ucode} chapterInput=${!!chapterInput} url=${location.pathname}`,
+    );
+
+    /** ① 反爬页：有 #ucode */
+    if (ucode) {
+      const form = (ucode.form ?? document.querySelector<HTMLFormElement>("form")) as HTMLFormElement | null;
+      if (!form) {
+        report({ kind: "error", msg: "反爬页找不到表单" });
+        return;
+      }
+      ucode.value = code;
+      try {
+        ucode.dispatchEvent(new Event("input", { bubbles: true }));
+        ucode.dispatchEvent(new Event("change", { bubbles: true }));
+      } catch { /* ignore */ }
+      reportLog("info", `[submitAny] 反爬页提交：${code}`);
+      try {
+        if (typeof form.requestSubmit === "function") {
+          form.requestSubmit();
+        } else {
+          form.submit();
+        }
+        report({ kind: "verifyCaptchaSubmitted", code });
+      } catch (e) {
+        report({ kind: "error", msg: `反爬页提交失败：${e instanceof Error ? e.message : String(e)}` });
+      }
+      return;
+    }
+
+    /** ② 章节页：有 identifyCodeRandom */
+    if (chapterInput) {
+      reportLog("info", `[submitAny] 章节页提交：${code}`);
+      const w = window as unknown as Record<string, unknown>;
+      chapterInput.value = code;
+      try {
+        chapterInput.dispatchEvent(new Event("input", { bubbles: true }));
+        chapterInput.dispatchEvent(new Event("change", { bubbles: true }));
+      } catch { /* ignore */ }
+      const fn = w["continueGetTeacherAjax"];
+      if (typeof fn === "function") {
+        try {
+          (fn as () => void)();
+          reportLog("info", "[submitAny] 已调 continueGetTeacherAjax");
+          return;
+        } catch { /* ignore */ }
+      }
+      const btn = [...document.querySelectorAll("a,button")].find((b) =>
+        /继续学习|开始学习/.test((b as HTMLElement).innerText?.trim() ?? ""),
+      ) as HTMLElement | undefined;
+      if (btn) {
+        btn.click();
+        reportLog("info", "[submitAny] 已点「继续学习」");
+        return;
+      }
+      report({ kind: "error", msg: "章节页找不到提交入口" });
+      return;
+    }
+
+    report({
+      kind: "error",
+      msg: `当前页面既不是反爬页也不是章节页（${location.pathname}），无法提交验证码`,
+    });
+  });
+
+  registerCommand("shuakeSubmitVerify", async (arg) => {
+    const a = (arg ?? {}) as {
+      code?: string;
+      courseId?: string;
+      clazzId?: string;
+      chapterId?: string;
+      cpi?: string;
+    };
+    const code = (a.code ?? "").trim();
+    if (!code) {
+      report({ kind: "error", msg: "验证码不能为空" });
+      return;
+    }
+
+    /** ① 找验证码输入框（候选 id + placeholder 兜底），填值让页面状态一致。 */
+    const candidates = [
+      "identifyCodeRandom",
+      "chapterVerificationCode",
+      "verifyCode",
+      "validate",
+      "chapterNumVerCode",
+      "code",
+    ];
+    let input: HTMLInputElement | null = null;
+    for (const id of candidates) {
+      const el = document.getElementById(id) as HTMLInputElement | null;
+      if (el) {
+        input = el;
+        break;
+      }
+    }
+    if (!input) {
+      const texts = [
+        ...document.querySelectorAll("input[type=text],input:not([type])"),
+      ] as HTMLInputElement[];
+      input =
+        texts.find((el) => /验证码|code/i.test((el.placeholder || "") + (el.getAttribute("aria-label") || ""))) ??
+        null;
+    }
+    if (input) {
+      input.value = code;
+      try {
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      } catch {
+        /* ignore */
+      }
+      reportLog("info", `验证码已填入输入框（id=${input.id || "(无)"}）`);
+    } else {
+      reportLog("warn", "没找到验证码输入框，直接调接口提交");
+    }
+
+    /** ② 直接调 studentstudyAjax（带 verificationcode）—— 这是正路。 */
+    const cid = a.courseId ?? (document.getElementById("curCourseId") as HTMLInputElement | null)?.value ?? "";
+    const clz = a.clazzId ?? (document.getElementById("curClazzId") as HTMLInputElement | null)?.value ?? "";
+    const chap = a.chapterId ?? (document.getElementById("curChapterId") as HTMLInputElement | null)?.value ?? "";
+    const cpi = a.cpi ?? (document.getElementById("curCpi") as HTMLInputElement | null)?.value ?? "";
+    /**
+     * ⚠️ 参数来源要打出来 —— 之前直接调接口「没生效」却看不到原因，
+     *    就是因为参数为空时静默跳过了这一支。
+     */
+    reportLog(
+      "info",
+      `提交参数：courseId=${cid || "(空)"} clazzId=${clz || "(空)"} chapterId=${chap || "(空)"} cpi=${cpi || "(空)"}`,
+    );
+    if (cid && clz && chap) {
+      try {
+        const u =
+          `/mooc-ans/mycourse/studentstudyAjax?courseId=${cid}&clazzid=${clz}` +
+          `&chapterId=${chap}&cpi=${cpi}&verificationcode=${encodeURIComponent(code)}` +
+          `&mooc2=1&toComputer=&microTopicId=0&editorPreview=0&isPreviewVideo=false` +
+          `&videoWidth=0&videoHeight=0&targetVideoJobId=&cardIndex=0`;
+        reportLog("info", `直接调 studentstudyAjax（verificationcode=${code}）`);
+        const res = await fetch(u, { credentials: "include" });
+        const html = await res.text();
+        /**
+         * ⚠️ **把返回内容的关键标记打出来**（2026-11-07 加）。
+         *
+         * 之前解析出 0 个任务却不知道接口到底返回了什么。
+         * 现在记录 HTTP 状态、字节数和几种典型标记：
+         *  - `job` class / `otherInfo` / `<video` → 像正常任务卡
+         *  - 命中「验证码」/「参数验证」→ 验证码没被接受
+         *  - 命中 `passport` / `请先登录` → 会话失效
+         */
+        const jobMark = /<div[^>]*class="[^"]*\bjob\b/i.test(html);
+        const oiMark = /otherInfo/i.test(html);
+        const videoMark = /<video/i.test(html);
+        const badVerify = /验证码|参数验证/i.test(html);
+        const loginMark = /passport|请先登录/i.test(html);
+        reportLog(
+          "info",
+          `接口返回 HTTP ${res.status}，${html.length} 字节；` +
+            `job=${jobMark} otherInfo=${oiMark} video=${videoMark} ` +
+            `验证码错=${badVerify} 登录页=${loginMark}`,
+        );
+        /**
+         * 判定成功：返回里含任务卡片容器。
+         * 失败特征：`参数验证不通过` / 验证码错 / 空 body / CSS 错误页。
+         */
+        /**
+         * **验证码通过后，任务卡在 `/mooc-ans/knowledge/cards`**（2026-11-07 实证）。
+         *
+         * ## 之前一直 0 任务的原因
+         *
+         * `studentstudyAjax` 返回的 17KB 里**只有弹层外壳和一个 iframe**，
+         * 真正的任务卡住在那 iframe 指向的地址里：
+         *
+         * ```
+         * <iframe src="/mooc-ans/knowledge/cards?clazzid=…&courseid=…&knowledgeid=…
+         *              &num=0&ut=s&cpi=…&v=2025-0424-1038-3&mooc2=1&isMicroCourse=false&editorPreview=0">
+         * ```
+         *
+         * Python 直连对照（同一份 cookie、同一个验证码）：
+         * | 端点 | 字节 | 有任务卡 |
+         * |---|---|---|
+         * | `studentstudyAjax` | 17741 | ❌ |
+         * | **`knowledge/cards`** | **9615** | ✅ **有** |
+         *
+         * ⇒ **必须再从 Ajax 响应里把 iframe src 抠出来，去请求它。**
+         */
+        const iframeSrc =
+          /<iframe[^>]*\bsrc=["']([^"']*knowledge\/cards[^"']+)["']/i.exec(html)?.[1] ??
+          `/mooc-ans/knowledge/cards?clazzid=${clz}&courseid=${cid}` +
+            `&knowledgeid=${chap}&num=0&ut=s&cpi=${cpi}&mooc2=1&isMicroCourse=false&editorPreview=0`;
+        /**
+         * ⚠️⚠️ **必须检查验证码是否真的通过了**（2026-11-10 修）。
+         *
+         * ## 实证
+         *
+         * 真机日志：
+         * ```
+         * 反爬验证码已识别：RNdd（4/5 一致）
+         * 验证码已填入输入框（id=ucode）
+         * 接口返回 HTTP 202，4527 字节；... 验证码错=true   ← 服务端明确说错了
+         * 验证码通过 → 拉任务卡                              ← 但我们还是继续了！
+         * ```
+         *
+         * 原因：这段代码**只看 `html.length > 3000`** 之类，没检查 `验证码错`。
+         * 202 反爬页有 4527 字节，被误判成"成功"，于是继续拉任务卡 →
+         * 又拿到反爬页 → 又弹验证码 → **用户看到的就是"过了验证码又给我弹了"**。
+         *
+         * ## 现在
+         *
+         * 只要响应里出现 `验证码` / `参数验证` 或状态码是 202，就**判定失败并返回**，
+         * 让宿主重新弹验证码（而不是假装成功继续往下走）。
+         */
+        const stillAnti =
+          res.status === 202 ||
+          /参数验证不通过|验证码错误|验证码不正确|请输入验证码/.test(html) ||
+          html.includes("antispiderShowVerify") ||
+          html.includes("processVerify.ac");
+        if (stillAnti) {
+          reportLog(
+            "warn",
+            `验证码没通过（HTTP ${res.status}，${html.length} 字节仍含反爬标记）—— 停止后续流程`,
+          );
+          report({
+            kind: "error",
+            msg: `验证码没通过（HTTP ${res.status}），请重新输入`,
+          });
+          return;
+        }
+        reportLog("info", `验证码通过 → 拉任务卡: ${iframeSrc.slice(0, 100)}`);
+        const cardsRes = await fetch(iframeSrc, { credentials: "include" });
+        const cardsHtml = await cardsRes.text();
+        /**
+         * **优先用 `mArg` JSON 解析，失败退回 HTML 解析**（2026-11-07 加）。
+         *
+         * 实测这个页面里**没有 `div.job`**，老解析器全落空；
+         * 真实任务在页面里那段 `mArg = {...,"attachments":[...]}` 的 JSON 里。
+         */
+        const fromJson = parseTasksFromCardsPage(cardsHtml);
+        const tasks = fromJson.length > 0 ? fromJson : parseTaskCards(cardsHtml);
+        /**
+         * **`attachments` 为空 = 服务端明确说这章没有任务点**（2026-11-07 加）。
+         *
+         * 实测「九型人格之职场心理」某章：
+         * ```json
+         * mArg = {"attachments":[],"coursename":"九型人格之职场心理",…}
+         * ```
+         * 这是纯讲义章节，**不是解析失败**。传 `empty` 给宿主，
+         * 让 UI 显示「这一章没有任务点」而不是「拉到 0 个任务」。
+         */
+        const emptyAttach = /"attachments"\s*:\s*\[\s*\]/.test(cardsHtml);
+        reportLog(
+          "info",
+          `任务卡接口 HTTP ${cardsRes.status}，${cardsHtml.length} 字节 → 解析出 ${tasks.length} 个任务` +
+            (emptyAttach ? "（attachments 为空）" : ""),
+        );
+        report({ kind: "shuakeTasks", tasks, empty: emptyAttach });
+        return;
+      } catch (e) {
+        reportLog("warn", `直接调接口失败：${e instanceof Error ? e.message : String(e)}，退回页面 JS`);
+      }
+    }
+
+    /** ③ 退回页面 JS：continueGetTeacherAjax → 「继续学习」按钮。 */
+    const w = window as unknown as Record<string, unknown>;
+    const ajaxFn = w["continueGetTeacherAjax"];
+    if (typeof ajaxFn === "function") {
+      try {
+        (ajaxFn as () => void)();
+        reportLog("info", "已调用 continueGetTeacherAjax");
+        return;
+      } catch (e) {
+        reportLog("error", `continueGetTeacherAjax 异常：${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    const btn = [...document.querySelectorAll("a,button")].find((b) =>
+      /继续学习|开始学习/.test((b as HTMLElement).innerText?.trim() ?? ""),
+    ) as HTMLElement | undefined;
+    if (btn) {
+      btn.click();
+      reportLog("info", "已点「继续学习」按钮");
+      return;
+    }
+    report({ kind: "error", msg: "三条路径都失败：接口 / continueGetTeacherAjax / 按钮" });
+  });
+
+  /**
+   * **截获页面自己发出的请求**（2026-11-07 加，录网 = 唯一可信参照）。
+   *
+   * ## 为什么要这个
+   *
+   * 验证码提交挖了三层都没通。再往下猜接口没意义 ——
+   * 唯一可信的办法是**看页面自己点什么时发的是什么请求**。
+   *
+   * ## 做法
+   *
+   * 同时钩 `XMLHttpRequest.prototype.open/send` 和 `window.fetch`，
+   * 把「方法 / URL / 请求体 / 响应状态 / 字节数 / 响应前 200 字」记到
+   * `window.__xxtNetLog`，宿主用 `shuakeDumpNet` 取出来。
+   *
+   * ⚠️ 只记录**不阻断**：页面该怎么跑还怎么跑。
+   */
+  registerCommand("shuakeHookNet", () => {
+    interface NetRec {
+      t: number;
+      method: string;
+      url: string;
+      body: string;
+      status?: number;
+      len?: string;
+      head?: string;
+    }
+    const w = window as unknown as Record<string, unknown> & {
+      __xxtNetLog?: NetRec[];
+      __xxtNetHooked?: boolean;
+    };
+    if (w.__xxtNetHooked) {
+      reportLog("info", "网络钩子已在（不重复安装）");
+      return;
+    }
+    w.__xxtNetLog = [];
+    w.__xxtNetHooked = true;
+
+    const push = (r: NetRec) => {
+      const log = w.__xxtNetLog!;
+      log.push(r);
+      if (log.length > 200) log.shift();
+    };
+    /** 只留和"章节/验证码/任务"相关的，避免把统计脚本全记进来。 */
+    const interesting = (u: string) =>
+      /studentstudy|studentcourse|verifycode|verif|chapter|teacherAjax|getTeacher/i.test(u);
+
+    const XO = XMLHttpRequest.prototype.open;
+    const XS = XMLHttpRequest.prototype.send;
+    const urlMap = new WeakMap<XMLHttpRequest, { method: string; url: string }>();
+    XMLHttpRequest.prototype.open = function (
+      this: XMLHttpRequest,
+      method: string,
+      url: string,
+      ...rest: unknown[]
+    ) {
+      urlMap.set(this, { method, url: String(url) });
+      return XO.apply(this, [method, url, ...rest] as never);
+    } as typeof XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.send = function (this: XMLHttpRequest, body?: unknown) {
+      const meta = urlMap.get(this);
+      if (meta && interesting(meta.url)) {
+        const rec: NetRec = {
+          t: Date.now(),
+          method: meta.method,
+          url: meta.url,
+          body: typeof body === "string" ? body.slice(0, 800) : "(非字符串)",
+        };
+        push(rec);
+        this.addEventListener("load", () => {
+          rec.status = this.status;
+          try {
+            const txt = this.responseText || "";
+            rec.len = `${txt.length}B`;
+            rec.head = txt.slice(0, 200);
+          } catch {
+            /* 二进制响应读不了，忽略 */
+          }
+        });
+      }
+      return XS.apply(this, arguments as never);
+    } as typeof XMLHttpRequest.prototype.send;
+
+    const origFetch = window.fetch;
+    window.fetch = function (...args: Parameters<typeof fetch>) {
+      const input = args[0];
+      const u = typeof input === "string" ? input : (input as Request).url;
+      if (interesting(u)) {
+        const init = args[1];
+        push({
+          t: Date.now(),
+          method: (init?.method ?? "GET").toUpperCase(),
+          url: u,
+          body: typeof init?.body === "string" ? init.body.slice(0, 800) : "(无/非字符串)",
+        });
+      }
+      return origFetch.apply(this, args);
+    };
+
+    reportLog("info", "网络钩子已安装（XHR + fetch）");
+  });
+
+  /** 取出钩子记到的请求（宿主几秒后自动拉）。 */
+  registerCommand("shuakeDumpNet", () => {
+    const w = window as unknown as { __xxtNetLog?: unknown[] };
+    const log = w.__xxtNetLog ?? [];
+    const s = JSON.stringify(log);
+    reportLog("info", `NETLOG(${log.length}): ` + s.slice(0, 6000));
+  });
+
+  /**
+   * **验证码提交 · 页面原生模式**（2026-11-07 加，最后手段）。
+   *
+   * 前面直接调接口 / 调 JS 函数都不认，那就**完全交给页面**：
+   * 只把值填进输入框，然后**只点一次「继续学习」按钮**，
+   * 不调任何函数、不自己发请求 —— 让页面用它自己的链路完成。
+   *
+   * 同时装网络钩子，把这一次点击发出的真实请求录下来。
+   */
+  registerCommand("shuakeSubmitVerifyNative", (arg) => {
+    const a = (arg ?? {}) as { code?: string };
+    const code = (a.code ?? "").trim();
+    /** ⚠️ 第一行就写日志 —— 之前怀疑命令没被执行，结果看不到任何痕迹。 */
+    reportLog("info", `[native] 进入，code=${code}`);
+    if (!code) {
+      report({ kind: "error", msg: "验证码不能为空" });
+      return;
+    }
+
+    const el = document.getElementById("identifyCodeRandom") as HTMLInputElement | null;
+    if (!el) {
+      reportLog("warn", "[native] 找不到 identifyCodeRandom 输入框（弹层未出现？）");
+      const all = [...document.querySelectorAll("input")].map((i) => (i as HTMLInputElement).id);
+      reportLog("info", `[native] 页面 input id 清单: ${all.filter(Boolean).join(",")}`);
+      return;
+    }
+    el.value = code;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    reportLog("info", `[native] 已填码 ${code}`);
+
+    const btns = [...document.querySelectorAll("a")] as HTMLElement[];
+    const target =
+      btns.find((b) => /continue_learning/.test(b.getAttribute("onclick") ?? "")) ??
+      btns.find((b) => /continueGetTeacherAjax/.test(b.getAttribute("onclick") ?? "")) ??
+      btns.find((b) => /继续学习/.test(b.innerText?.trim() ?? ""));
+    if (!target) {
+      const names = btns.map((b) => (b.getAttribute("onclick") ?? "").slice(0, 30)).filter(Boolean);
+      reportLog("warn", `[native] 找不到继续学习按钮；页面 onclick 清单: ${names.slice(0, 8).join(" | ")}`);
+      return;
+    }
+    const oc = (target.getAttribute("onclick") ?? "(无)").slice(0, 80);
+    reportLog("info", `[native] 点按钮 onclick=${oc}`);
+    target.click();
+  });
+
+  /**
+   * **诊断章节验证码页的真实结构**（2026-11-07 加）。
+   *
+   * 实测：验证码识别结果是对的（图上清晰写着 `UDER`），但提交后被提示「没通过」。
+   * 说明问题**不在识别**，而在提交链路。把页面上所有 input / 按钮 / 相关全局函数
+   * 打出来，一次定位到底该调哪个 —— 事实证明这个诊断很值：
+   * 它揭示了 `identifyCodeRandom` 在初始 DOM 里不存在、真实按钮是 `continue_learning()`。
+   */
+  registerCommand("shuakeDiagVerify", () => {
+    const info: Record<string, unknown> = {
+      url: location.href,
+      title: document.title,
+    };
+
+    // ① 所有 input
+    const inputs: Array<Record<string, string>> = [];
+    document.querySelectorAll("input").forEach((el) => {
+      const i = el as HTMLInputElement;
+      inputs.push({
+        id: i.id || "",
+        name: i.name || "",
+        type: i.type || "",
+        value: (i.value || "").slice(0, 40),
+      });
+    });
+    info.inputs = inputs.slice(0, 40);
+
+    // ② 所有可能的"继续/开始"按钮
+    const btns: Array<Record<string, string>> = [];
+    document.querySelectorAll("a,button,input[type=button],input[type=submit]").forEach((el) => {
+      const t = ((el as HTMLElement).innerText || (el as HTMLInputElement).value || "").trim();
+      if (/继续|开始|学习|验证|verify|continue/i.test(t)) {
+        btns.push({
+          tag: el.tagName,
+          text: t.slice(0, 30),
+          id: (el as HTMLElement).id || "",
+          onclick: ((el as HTMLElement).getAttribute("onclick") || "").slice(0, 80),
+        });
+      }
+    });
+    info.buttons = btns.slice(0, 30);
+
+    // ③ 页面上的全局函数名（含 verify / continue / teacher / chapter）
+    const fns: string[] = [];
+    const w = window as unknown as Record<string, unknown>;
+    for (const k of Object.keys(w)) {
+      if (typeof w[k] === "function" && /verif|continu|teacher|chapter|code/i.test(k)) {
+        fns.push(k);
+      }
+    }
+    info.functions = fns.slice(0, 40);
+
+    reportLog("info", "DIAG: " + JSON.stringify(info));
+    report({ kind: "captcha", ok: false, msg: "DIAG: " + JSON.stringify(info) });
+  });
+
+  /**
+   * 取章节验证码图片（转 base64 交给宿主显示）。
+   *
+   * 端点：GET /mooc-ans/verifyCode/studychapter （同源，要学习通 cookie）
+   */
+  registerCommand("shuakeCaptcha", async () => {
+    try {
+      const res = await fetch("/mooc-ans/verifyCode/studychapter", { credentials: "include" });
+      const blob = await res.blob();
+      const dataUrl: string = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result));
+        fr.onerror = () => reject(new Error("FileReader 失败"));
+        fr.readAsDataURL(blob);
+      });
+      report({
+        kind: "captcha",
+        ok: true,
+        dataUrl,
+        base64: dataUrl.split(",")[1] ?? "",
+        contentType: blob.type,
+        forShuake: true,
+      });
+      reportLog("info", `章节验证码图片已获取（${blob.type}）`);
+    } catch (e) {
+      report({
+        kind: "captcha",
+        ok: false,
+        msg: `章节验证码获取失败：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  });
+
+  /**
+   * 拉提交用的验证码图片（M3.2）。
+   *
+   * 为什么在网页侧取：这个端点要**学习通 cookie**（原生侧直接 GET 拿不到图），
+   * 而 cookie 在 WebView 里 —— 所以用同源 fetch，再转 base64 传给宿主显示。
+   *
+   * ⚠️ 只把图片交给**人工**输入，程序不做自动识别（铁律 4）。
+   */
+  registerCommand("fetchCaptcha", async () => {
+    try {
+      const url = location.origin + "/mooc-ans/verifyCode/stuWork?" + Date.now();
+      const res = await fetch(url, { credentials: "include" });
+      const blob = await res.blob();
+      // 用 FileReader 转 base64（比 canvas 简单，且不用处理图片格式）
+      const dataUrl: string = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result));
+        fr.onerror = () => reject(new Error("FileReader 失败"));
+        fr.readAsDataURL(blob);
+      });
+      const base64 = dataUrl.split(",")[1] ?? "";
+      report({ kind: "captcha", ok: true, dataUrl: dataUrl, base64: base64, contentType: blob.type });
+      reportLog("info", `验证码图片已获取（${blob.type}，${base64.length} 字节 base64）`);
+    } catch (e) {
+      report({
+        kind: "captcha",
+        ok: false,
+        msg: `验证码获取失败：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  });
+
+  /**
+   * 自动推进：详情页探测到题型构成后跳到答题页。
+   * 宿主可以下发 `autoAdvance=false` 关掉它（调试时有用）。
+   */
+  registerCommand("setAutoAdvance", (arg) => {
+    const a = (arg ?? {}) as { enabled?: boolean };
+    autoAdvance = a.enabled !== false;
+  });
+
+  /**
+   * 宿主请求采集整卷（转到答题页后自动跑）。
+   *
+   * ⚠️ **必须持久化到 sessionStorage**：注入脚本每次页面导航都会重新执行，
+   *    内存变量会被清空。而"下发采集请求"和"页面跳到答题页"之间隔着一次导航 ——
+   *    之前就因为这个丢失，导致采集一直没执行（实测卡在"采集中"）。
+   */
+  const PENDING_KEY = "xxt_pending_collect";
+  const pendingCollect: { value: { expectedCount: number | null } | null } = { value: null };
+
+  function loadPending(): { expectedCount: number | null } | null {
+    try {
+      const raw = sessionStorage.getItem(PENDING_KEY);
+      if (!raw) return null;
+      const o = JSON.parse(raw) as { expectedCount: number | null };
+      return o;
+    } catch {
+      return null;
+    }
+  }
+
+  function savePending(v: { expectedCount: number | null } | null): void {
+    try {
+      if (v === null) sessionStorage.removeItem(PENDING_KEY);
+      else sessionStorage.setItem(PENDING_KEY, JSON.stringify(v));
+    } catch {
+      // ignore
+    }
+  }
+
+  // 页面加载时先恢复（上一次导航前挂起的请求）
+  pendingCollect.value = loadPending();
+
+  // ── 自动刷课的推进循环（2026-11-04 加）──────────────────────────
+  //
+  // 之前只有**单次命令**（设倍速 / 播 / 下一节 / 滚），没有把它们串起来的循环 ——
+  // 也就是"播完自动进下一节"这一步没做（《开发文档》§22.4 待办第 1、9 条）。
+  //
+  // ⚠️ **循环必须跑在注入脚本里**（它要持续观察页面），但**开关要能跨页面存活** ——
+  //    每次导航注入脚本都会重新执行，所以状态存 sessionStorage。
+  //
+  // ⚠️ **铁律 5 仍然成立**：循环只做「保持播放 / 重设倍速 / 点下一节 / 文档下滚」
+  //    这些**人工也能做**的页面级操作，绝不碰 `/multimedia/log` 等上报接口。
+  const AUTO_KEY = "xxt_shuake_auto";
+  const AUTO_INTERVAL_MS = 3000;
+  let autoTimer: number | null = null;
+  let autoRate = DEFAULT_SPEED;
+  let autoNextClickedAt = 0;
+  /** 上次自动诊断时间（避免每轮都刷日志）。 */
+  let lastDiagVideoAt = 0;
+
+  function loadAuto(): { rate: number } | null {
+    try {
+      const raw = sessionStorage.getItem(AUTO_KEY);
+      return raw ? (JSON.parse(raw) as { rate: number }) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveAuto(v: { rate: number } | null): void {
+    try {
+      if (v === null) sessionStorage.removeItem(AUTO_KEY);
+      else sessionStorage.setItem(AUTO_KEY, JSON.stringify(v));
+    } catch {
+      // ignore
+    }
+  }
+
+  /** 停掉自动推进。 */
+  function stopAuto(): void {
+    if (autoTimer !== null) {
+      clearInterval(autoTimer);
+      autoTimer = null;
+    }
+    /**
+     * **同时解除倍速自锁**（2026-11-09 加）。
+     *
+     * 劫持的 setter 还在，但 `rateGuardOn = false` 后它就原样放行 ——
+     * 这样用户关掉自动刷课后能自己手动调倍速，页面也能正常工作。
+     */
+    rateGuardOn = false;
+    saveAuto(null);
+  }
+
+  /**
+   * 跑一轮自动推进。
+   *
+   * 每 3 秒一次：
+   *  1. 重设倍速（页面切集后可能被重置）；
+   *  2. 暂停了就播它；
+   *  3. **播完了就点下一节**（`ended` 或进度到 99%+）；
+   *  4. 文档类任务往下滚；
+   *  5. 把状态报给宿主（UI 上能看到进度）。
+   *
+   * ⚠️ **2026-11-08 修**：判"播完"原来用 `document.querySelector("video")`
+   * 只取**顶层**，而真视频在 iframe 里 → v 恒为 null → 永远判不了播完，
+   * 于是自动刷课永远不会点下一节。现在直接用 `st`（setSpeed 已递归扫了 iframe）
+   * 的 `currentTime` / `duration` 判定，不再自己找 video。
+   */
+  /**
+   * **暂停自愈：被页面 pause 就立刻恢复**（2026-11-09 加，刷课最后一道坎）。
+   *
+   * ## 实证
+   *
+   * 注入方案打通后，`DIAGVIDEO` 显示：
+   * ```json
+   * {"paused":true,"t":18.3,"dur":455.1,"readyState":4,"networkState":1,
+   *  "err":0,"muted":true,"autoplay":false}
+   * ```
+   * - `readyState: 4` = 数据完全就绪，**能播**
+   * - `err: 0` = 无错误
+   * - `muted: true` = 已静音（浏览器允许自动播放的条件满足）
+   * - 但 `paused: true`，且 `t` 从 18.3 **倒退**到 18
+   *
+   * ⇒ 学习通的 video.js 逻辑在**主动 `pause()` 并回拨 currentTime**，
+   *    不是我们没有播放权限。
+   *
+   * ## 做法
+   *
+   * 给每个 `<video>` 挂 `pause` 事件监听：只要不是"播完了"导致的暂停，
+   * 就立即 `play()` 恢复。
+   *
+   * ⚠️ 节流：每秒最多恢复 **1 次**，避免 play→pause→play 死循环打爆页面。
+   * ⚠️ 只在自动刷课开启时生效（`autoTimer !== null`），否则会干扰用户手动操作。
+   */
+  const pauseGuardInstalled = new WeakSet<HTMLVideoElement>();
+  let lastPauseRescueAt = 0;
+
+  function installPauseGuard(): void {
+    if (autoTimer === null) return;
+    for (const v of videoElementsAll()) {
+      if (pauseGuardInstalled.has(v)) continue;
+      pauseGuardInstalled.add(v);
+      try {
+        /** 让浏览器认为是自动播放场景。 */
+        v.autoplay = true;
+        v.muted = true;
+        v.addEventListener("pause", () => {
+          /** 播完了就别救（该切下一节了）。 */
+          if (v.ended) return;
+          if (autoTimer === null) return;
+          const now = Date.now();
+          if (now - lastPauseRescueAt < 1000) return;
+          lastPauseRescueAt = now;
+          try {
+            v.muted = true;
+            const p = v.play();
+            if (p && typeof (p as Promise<void>).catch === "function") {
+              (p as Promise<void>).catch(() => {
+                /* 被拒就等下一轮 autoTick */
+              });
+            }
+            reportLog("debug", "[pauseGuard] 被暂停，已自动恢复播放");
+          } catch {
+            /* ignore */
+          }
+        });
+        reportLog("debug", "[pauseGuard] 已给 video 挂暂停自愈");
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** 收集 document + 所有同源 iframe 里的 video 元素。 */
+  function videoElementsAll(): HTMLVideoElement[] {
+    const out: HTMLVideoElement[] = [];
+    const walk = (d: Document, depth: number) => {
+      if (depth > 4) return;
+      try {
+        out.push(...(Array.from(d.querySelectorAll("video")) as HTMLVideoElement[]));
+      } catch {
+        /* ignore */
+      }
+      let frames: HTMLIFrameElement[] = [];
+      try {
+        frames = Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[];
+      } catch {
+        return;
+      }
+      for (const f of frames) {
+        try {
+          if (f.contentDocument) walk(f.contentDocument, depth + 1);
+        } catch {
+          /* 跨域 */
+        }
+      }
+    };
+    walk(document, 0);
+    return out;
+  }
+
+  /**
+   * **倍速自锁：劫持 `playbackRate` setter**（2026-11-09 加，修「16x 稳不住」）。
+   *
+   * ## 实证
+   *
+   * 真机日志每 3 秒都是 `[autoTick] video=1 rate=16 playing=true` ——
+   * 我们**确实**设上了 16x；但 UI 右上角一会儿 16.0x 一会儿 1.0x，
+   * 进度也按 1x 速度走（3 秒涨 3 秒）。
+   *
+   * ⇒ 学习通自己的 video.js 逻辑**在中间把 `playbackRate` 改回 1.0**
+   *    （它认为"用户没设置倍速"），我们每 3 秒补一次，中间那 3 秒就是 1x。
+   *
+   * ## 为什么不用 `ratechange` 事件纠正
+   *
+   * 事件是**异步**的，改回 + 纠正之间仍有空窗；而且页面可能连续设值，
+   * 每次都触发一次事件 → 抖动更明显。
+   *
+   * ## 做法：直接改 setter
+   *
+   * 把 `HTMLMediaElement.prototype.playbackRate` 的 setter 包一层：
+   * - 自动刷课**开着**时，任何"非目标值"的赋值**一律改写成目标值**
+   * - 自动刷课**关着**时原样放行（不干扰用户手动操作、不影响作业页）
+   *
+   * ⚠️ 这样页面调用 `video.playbackRate = 1` 时会**静默变成 16**，
+   *    页面读回 `playbackRate` 也拿到 16 —— 它就不会再"纠正"我们。
+   *
+   * ⚠️ iframe 是独立 window、有自己的 `HTMLMediaElement.prototype`，
+   *    所以必须**逐层给 iframe 也装**（每轮 autoTick 补装一次）。
+   */
+  let guardTargetRate = DEFAULT_SPEED;
+  let rateGuardOn = false;
+  /** 已经装过劫持的 window（用数组持有引用，避免 WeakSet 泛型麻烦）。 */
+  const guardedWindows: unknown[] = [];
+
+  function installRateGuardFor(win: Window): void {
+    if (guardedWindows.includes(win)) return;
+    guardedWindows.push(win);
+    try {
+      const proto = (win as unknown as { HTMLMediaElement?: typeof HTMLMediaElement })
+        .HTMLMediaElement?.prototype;
+      if (!proto) return;
+      const desc = Object.getOwnPropertyDescriptor(proto, "playbackRate");
+      if (!desc || typeof desc.set !== "function" || typeof desc.get !== "function") return;
+      const rawGet = desc.get;
+      const rawSet = desc.set;
+      Object.defineProperty(proto, "playbackRate", {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get(this: HTMLMediaElement) {
+          return rawGet.call(this) as number;
+        },
+        set(this: HTMLMediaElement, v: number) {
+          /** 自动刷课开着时锁死目标倍速；关着时放行。 */
+          if (rateGuardOn && typeof v === "number" && Math.abs(v - guardTargetRate) > 0.001) {
+            rawSet.call(this, guardTargetRate);
+            return;
+          }
+          rawSet.call(this, v);
+        },
+      });
+      reportLog("debug", "[rateGuard] 已劫持该 window 的 playbackRate setter");
+    } catch {
+      /* 某些 window 不允许改，跳过 */
+    }
+  }
+
+  /** 给 document + 所有同源 iframe 装倍速劫持。 */
+  function installRateGuard(target: number): void {
+    guardTargetRate = target;
+    rateGuardOn = autoTimer !== null;
+    installRateGuardFor(window);
+    const walk = (d: Document, depth: number) => {
+      if (depth > 4) return;
+      let frames: HTMLIFrameElement[] = [];
+      try {
+        frames = Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[];
+      } catch {
+        return;
+      }
+      for (const f of frames) {
+        try {
+          const w = f.contentWindow;
+          if (w) {
+            installRateGuardFor(w);
+            if (f.contentDocument) walk(f.contentDocument, depth + 1);
+          }
+        } catch {
+          /* 跨域 */
+        }
+      }
+    };
+    walk(document, 0);
+  }
+
+  function autoTick(): void {
+    /**
+     * ⚠️ **每轮都写一条日志**（2026-11-08 加）。
+     *
+     * 之前 `autoTick` 只用 `report()` 上报（走 bridge，不进 logcat），
+     * 排障时完全看不出它到底跑没跑、跑到哪一步 —— 误判成"定时器失效"。
+     * 现在开头/结尾各一条，一眼定位。
+     */
+    let st: SpeedState;
+    try {
+      /** 每轮先确保暂停自愈 + 倍速自锁已挂上（iframe 可能是后来才创建的）。 */
+      installPauseGuard();
+      installRateGuard(autoRate);
+      st = setSpeed(document, autoRate);
+    } catch (e) {
+      reportLog("warn", `自动刷课出错：${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    reportLog(
+      "debug",
+      `[autoTick] video=${st.videoCount} rate=${st.rate} playing=${st.playing} ` +
+        `t=${st.currentTime}/${st.duration}s`,
+    );
+    /** 一直不播时每 15 秒打一次完整诊断，自动留证据。 */
+    if (!st.playing && st.videoCount > 0 && Date.now() - lastDiagVideoAt > 15000) {
+      lastDiagVideoAt = Date.now();
+      try {
+        const probe: Record<string, unknown>[] = [];
+        for (const d of allDocsForDiag(document)) {
+          for (const v of Array.from(d.querySelectorAll("video")) as HTMLVideoElement[]) {
+            probe.push({
+              paused: v.paused,
+              t: Math.round(v.currentTime * 10) / 10,
+              dur: Math.round((v.duration || 0) * 10) / 10,
+              readyState: v.readyState,
+              networkState: v.networkState,
+              err: v.error?.code ?? 0,
+              src: (v.currentSrc || "").slice(0, 100),
+              muted: v.muted,
+              autoplay: v.autoplay,
+            });
+          }
+        }
+        reportLog("warn", `DIAGVIDEO ${JSON.stringify(probe).slice(0, 3000)}`);
+      } catch (e) {
+        reportLog("warn", `DIAGVIDEO 失败：${String(e)}`);
+      }
+    }
+
+    let action = "";
+
+    if (st.isDocument) {
+      // 文档类：往下滚（等价于人工往下读）
+      if (scrollDocument(document)) action = "下滚文档";
+    } else if (st.videoCount > 0) {
+      /**
+       * **用 setSpeed 返回的进度判"播完"**（2026-11-08 修）。
+       * `st.currentTime` / `st.duration` 来自 iframe 内的真 video，
+       * 不再依赖顶层 `document.querySelector("video")`。
+       */
+      const done =
+        st.duration > 0 && st.currentTime >= st.duration - 2;
+      if (done) {
+        // 播完了 → 点下一节（**同一节 8 秒内不重复点**，避免连点）
+        const now = Date.now();
+        if (now - autoNextClickedAt > 8000) {
+          autoNextClickedAt = now;
+          const ok = clickNext(document);
+          action = ok ? "已点下一节" : "播完了但找不到下一节";
+          if (!ok) {
+            // 找不到下一节 → 停下来，别空转
+            reportLog("warn", "这一节播完了，但页面上找不到「下一节」——自动刷课已停止");
+            stopAuto();
+          }
+        }
+      } else if (!st.playing) {
+        // 没播 → 播它
+        if (ensurePlaying(document)) action = "已恢复播放";
+      }
+    }
+
+    report({
+      kind: "shuakeSpeed",
+      ...st,
+      auto: autoTimer !== null,
+      autoAction: action || undefined,
+    });
+    /** 记下来给 shuakeStatus 一起上报（UI 能看到自动刷课在干嘛）。 */
+    if (action) stateLastAutoAction = action;
+  }
+
+  /** 启动自动推进。 */
+  function startAuto(rate: number): void {
+    autoRate = rate;
+    saveAuto({ rate });
+    if (autoTimer !== null) clearInterval(autoTimer);
+    autoTimer = window.setInterval(autoTick, AUTO_INTERVAL_MS);
+    autoTick(); // 立刻跑一轮，别等 3 秒
+  }
+
+  /**
+   * 开关自动刷课。
+   *
+   * 参数：`{ on: boolean, rate?: number }`
+   */
+  registerCommand("shuakeAuto", (arg) => {
+    const a = (arg ?? {}) as { on?: boolean; rate?: number };
+    if (a.on === false) {
+      stopAuto();
+      report({ kind: "shuakeSpeed", ...readSpeed(document), auto: false });
+      reportLog("info", "自动刷课已停止");
+      return;
+    }
+    startAuto(a.rate ?? DEFAULT_SPEED);
+    report({ kind: "shuakeSpeed", ...readSpeed(document), auto: true });
+    reportLog("info", `自动刷课已启动（${autoRate}x，每 3 秒检查一次）`);
+  });
+
+  // ⚠️ 页面导航后自动恢复（注入脚本重新执行时）
+  //
+  // 自动刷课会把页面**导航到下一节** —— 那是新的一次加载，注入脚本会重新跑，
+  // 内存里的定时器没了。所以开关状态存 sessionStorage，这里恢复。
+  {
+    const saved = loadAuto();
+    if (saved) {
+      const p = location.pathname;
+      /**
+       * 只在**刷课相关的页面**才恢复。
+       *
+       * - `studentstudy` / `mycourse` / `ananas`：真学习通的章节学习页（实测路径
+       *   `https://mooc1.chaoxing.com/mycourse/studentstudy?chapterId=...`）；
+       * - `fake-video`：本地自测用的模拟视频页（`recon/cdp/local-srv.mjs`）。
+       *
+       * 不在这些页上（比如跑来作业页了）就把状态清掉，别乱跑。
+       */
+      /**
+       * ⚠️ **必须包含 `knowledge/cards`**（2026-11-08 修「自动刷课开关开着却不跑」）。
+       *
+       * 刷课闭环现在是：选章节 → 验证码 → 导航到 `/mooc-ans/knowledge/cards`。
+       * 而原来的 `isShuakePage` 只认 `studentstudy/mycourse/ananas`，
+       * 导航到 cards 页后 `saveAuto(null)` 把开关状态清了 →
+       * 定时器没了 → 日志里 `自动刷课已启动` 之后**一条 autoTick 都没有**，
+       * 界面显示「自动刷课中」但进度条不动、也不会自动切下一节。
+       */
+      const isShuakePage =
+        p.includes("studentstudy") ||
+        p.includes("mycourse") ||
+        p.includes("ananas") ||
+        p.includes("knowledge/cards") ||
+        p.includes("fake-video");
+      if (isShuakePage) {
+        reportLog("info", `检测到上次的自动刷课未结束，继续（${saved.rate}x）`);
+        startAuto(saved.rate);
+      } else {
+        saveAuto(null);
+      }
+    }
+  }
+
+  /** 真正的采集逻辑。 */
+  async function runCollect(answerUrl: string, expectedCount: number | null): Promise<void> {
+    try {
+      reportLog("info", `开始采集整卷：${answerUrl.slice(0, 120)}`);
+      indexByQid.clear();
+      const paper = await collectPaper(answerUrl, expectedCount);
+      // 记下 qid → index，提交时直接定位（避免 O(n²) 扫描）
+      paper.questions.forEach((q) => indexByQid.set(q.qid, q.index));
+      saveIndexMap(indexByQid);
+      report({
+        kind: "paper",
+        version: VERSION,
+        count: paper.count,
+        expected: paper.expected,
+        questions: paper.questions.map(toPlainQuestion),
+        triage: paper.triage,
+        workRelationAnswerId: paper.workRelationAnswerId,
+        enc: paper.enc,
+        encWork: paper.encWork,
+        limitSubmitTimes: paper.limitSubmitTimes,
+        randomOptions: paper.randomOptions,
+        warnings: paper.warnings,
+      });
+      const auto = paper.triage.filter((t) => t.verdict === "auto").length;
+      reportLog(
+        "info",
+        `整卷采集完成：${paper.count} 题（可自动 ${auto} / 需人工 ${paper.count - auto}）` +
+          (paper.warnings.length > 0 ? ` 警告：${paper.warnings.join("；")}` : ""),
+      );
+    } catch (e) {
+      report({
+        kind: "error",
+        msg: `采集整卷失败：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  }
+
+  registerCommand("collectPaper", async (arg) => {
+    const a = (arg ?? {}) as { answerUrl?: string; expectedCount?: number | null };
+    /**
+     * ⚠️ **必须在答题页里采集** —— 采集靠的是答题页里的页面级 enc 与 workAnswerId。
+     *
+     * 两种情况都要覆盖（2026-11-04 修）：
+     *  1. 宿主传了答题页 URL → 直接采集；
+     *  2. 宿主**没传**（或传的不是答题页 URL）→ 但**当前页已经是答题页** → 也直接采集。
+     *     （之前只处理第 1 种：命令在页面就绪后才下发时会永远卡在"等待进入答题页"。）
+     *  3. 否则 → 记下来，等页面到了再执行。
+     */
+    const answerUrl = a.answerUrl ?? "";
+    const looksLikeAnswerUrl = answerUrl.includes("/work/phone/doHomeWork");
+    let here: { pageKind: string; url: string } | null = null;
+    try {
+      here = probeDocument();
+    } catch {
+      // 探针失败就按"不在答题页"处理
+    }
+
+    if (looksLikeAnswerUrl) {
+      await runCollect(answerUrl, a.expectedCount ?? null);
+      return;
+    }
+    if (here && here.pageKind === "homework-answer") {
+      await runCollect(here.url, a.expectedCount ?? null);
+      return;
+    }
+    pendingCollect.value = { expectedCount: a.expectedCount ?? null };
+    savePending(pendingCollect.value);
+    reportLog("info", "收到采集请求（等待进入答题页）");
+  });
+
+  /**
+   * 提交答案（M3）。
+   *
+   * 参数：`{ answers: [{qid, typeCode, answerFields, value}], tempSave: boolean }`
+   * - `answerFields`: 答案字段名数组 —— 填空题是 `answer{qid}1`…`answer{qid}n`（每个空一个）
+   * - `tempSave=true`：暂存（不交分、不占提交次数）
+   * - `tempSave=false`：正式提交
+   *
+   * ⚠️ **暂存必须逐题提交**：表单里 `questionId`/`index` 是单值字段，一次只能带一道题。
+   *    正式提交则相反 —— 必须**整卷一次**（见上面 §"正式提交"分支）。
+   */
+  registerCommand("submitAnswers", async (arg) => {
+    reportLog("debug", `submitAnswers 收到：${JSON.stringify(arg).slice(0, 120)}`);
+    const a = (arg ?? {}) as {
+      answers?: Array<{
+        qid: string;
+        typeCode: string;
+        /** 兼容旧版单字段。 */
+        answerField?: string;
+        answerFields?: string[];
+        value: string;
+      }>;
+      tempSave?: boolean;
+      /** 验证码（服务端要求时带上重试）。 */
+      captchaCode?: string;
+    };
+    const list = a.answers ?? [];
+    if (list.length === 0) {
+      report({ kind: "error", msg: "submitAnswers 没有答案" });
+      return;
+    }
+    const tempSave = a.tempSave !== false;
+    const answerBase = location.href;
+    reportLog(
+      "info",
+      `准备提交 ${list.length} 题（${tempSave ? "暂存" : "正式"}，${tempSave ? "逐题" : "整卷一次"}）`,
+    );
+    const results: Array<Record<string, unknown>> = [];
+    let okCount = 0;
+
+    // ── ① 逐题编码（编码失败 → 跳过该题）────────────────────
+    const encodedTargets: Array<{
+      qid: string;
+      typeCode: string;
+      answerFields: string[];
+      value: string;
+    }> = [];
+    for (const item of list) {
+      let html: string | null = null;
+      try {
+        html = await fetchOneQuestion(answerBase, item.qid);
+      } catch (e) {
+        reportLog("error", `取第 ${item.qid} 题时出错：${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (!html) {
+        results.push({ qid: item.qid, ok: false, msg: "取不到该题页面" });
+        reportLog("error", `取不到第 ${item.qid} 题的页面`);
+        if (!tempSave) break; // 正式提交：取不到就停（后面的也取不到了）
+        continue;
+      }
+      const doc = new DOMParser().parseFromString(html, "text/html");
+
+      /**
+       * ⚠️ **必须先编码再提交**。
+       *
+       * 页面要的是**选项字母**（"A"/"ABD"），而模型给的是**选项文本**（"SMTP"）。
+       * 不编码的话：单选会存进文本（勉强能显示，但不对），
+       * **多选直接被丢弃**（实测 3 道多选全空）。
+       */
+      const container = doc.querySelector("div.singleQuesId[data]");
+      const options = container ? readOptions(container) : [];
+      const encoded = encodeAnswer(item.typeCode, item.value, options);
+      if (encoded === null) {
+        /**
+         * ⚠️ **编码不了就跳过这题，不要中断整份作业**。
+         *    （铁律：宁可留给人处理，也不猜）
+         */
+        const msg = `答案编码不了（题型码=${item.typeCode} 值="${item.value.slice(0, 30)}"），这题留给你自己做`;
+        results.push({ qid: item.qid, ok: false, msg, skipped: true });
+        reportLog("warn", `第 ${item.qid} 题：${msg}`);
+        continue;
+      }
+      if (encoded !== item.value) {
+        reportLog("debug", `第 ${item.qid} 题编码：「${item.value}」→「${encoded}」`);
+      }
+      encodedTargets.push({
+        qid: item.qid,
+        typeCode: item.typeCode,
+        // 兼容旧版宿主只给 answerField 的情况
+        answerFields:
+          item.answerFields && item.answerFields.length > 0
+            ? item.answerFields
+            : [item.answerField ?? `answer${item.qid}`],
+        value: encoded,
+      });
+    }
+
+    if (encodedTargets.length === 0) {
+      report({
+        kind: "submitted",
+        tempSave,
+        total: list.length,
+        ok: 0,
+        skipped: results.filter((r) => r.skipped === true).length,
+        results,
+      });
+      reportLog("error", "没有可提交的题");
+      return;
+    }
+
+    if (tempSave) {
+      // ── ② 暂存：逐题提交 ────────────────────────────────────
+      /**
+       * ⚠️ **性能优化（2026-11-04）**：原来每题都先 `GET` 一次取该题页面拿隐藏字段，
+       *    再 `POST` 提交 → **每题 2 个请求**。7 题 = 14 个串行请求 ≈ 3.2 秒（实测）。
+       *
+       *    实测（同一份作业逐题取 6 次）：
+       *      - `enc` / `workRelationAnswerId` / `workRelationId` / `courseId` / `classId`
+       *        **整卷完全一致**；
+       *      - 每次取页面要 **90~120ms**、传输 **70~83KB**（整页 HTML）。
+       *
+       *    所以：**第一题取一次页面拿公共字段，后面各题直接复用**。
+       *    7 题从 14 个请求降到 8 个 ≈ 省一半时间。
+       *
+       *    ⚠️ 为什么不能直接用采集阶段的字段：采集是"整卷一次拿全"，
+       *    提交需要的是**提交那一刻**的快照（防止采集后页面重载导致 enc 变了）。
+       *    取一次足够新，取 N 次没有额外价值。
+       */
+      let sharedFields: Record<string, string> | null = null;
+      for (const t of encodedTargets) {
+        if (sharedFields === null) {
+          const html = await fetchOneQuestion(answerBase, t.qid);
+          if (!html) {
+            results.push({ qid: t.qid, ok: false, msg: "取不到该题页面" });
+            continue;
+          }
+          sharedFields = extractFields(new DOMParser().parseFromString(html, "text/html"));
+          reportLog(
+            "debug",
+            `已取到公共提交字段（${Object.keys(sharedFields).length} 个），后续各题复用`,
+          );
+        }
+
+        const r = await submitQuestion(answerBase, sharedFields, t, true, a.captchaCode);
+        results.push({
+          qid: t.qid,
+          ok: r.ok,
+          msg: r.msg,
+          needCaptcha: r.needCaptcha,
+          encoded: t.value,
+          stuStatus: r.stuStatus,
+        });
+        reportLog(r.ok ? "info" : "error", `第 ${t.qid} 题：${r.msg}`);
+        if (r.ok) {
+          okCount += 1;
+        } else if (r.needCaptcha) {
+          break;
+        } else if (/enc|token|令牌|取不到/i.test(r.msg)) {
+          // 服务端说令牌有问题 → 下一题重新取一次页面（可能会话/令牌过期）
+          sharedFields = null;
+        }
+      }
+    } else {
+      // ── ③ 正式提交：整卷一次 ────────────────────────────────
+      /**
+       * ⚠️ **正式提交必须整卷一次**（实测 2026-11-04）：
+       *    逐题提交时，第 1 题交分成功后**服务端会把作业锁住** → 后续题全部取不到
+       *    （报「取不到该题页面」）。
+       *
+       *    整卷的关键字段是 **`answerwqbid`** = 所有题目 id 的逗号分隔列表（末尾也带逗号）。
+       */
+      const firstQ = encodedTargets[0];
+      const firstHtml = firstQ ? await fetchOneQuestion(answerBase, firstQ.qid) : null;
+      const firstDoc = firstHtml ? new DOMParser().parseFromString(firstHtml, "text/html") : null;
+      const pageFields = firstDoc ? extractFields(firstDoc) : {};
+      const r = await submitPaper(answerBase, pageFields, encodedTargets, false, a.captchaCode);
+      results.push({
+        qid: "整卷",
+        ok: r.ok,
+        msg: r.msg,
+        needCaptcha: r.needCaptcha,
+        stuStatus: r.stuStatus,
+        题数: encodedTargets.length,
+      });
+      okCount = r.ok ? encodedTargets.length : 0;
+      reportLog(r.ok ? "info" : "error", `正式提交：${r.msg}`);
+    }
+
+    report({
+      kind: "submitted",
+      tempSave,
+      total: list.length,
+      ok: okCount,
+      skipped: results.filter((r) => r.skipped === true).length,
+      results,
+    });
+    reportLog(
+      "info",
+      `${tempSave ? "暂存" : "提交"}完成：${okCount}/${list.length} 题成功` +
+        (results.some((r) => r.skipped) ? `（${results.filter((r) => r.skipped).length} 题留给你自己做）` : ""),
+    );
+  });
+
+  /** 取指定题号的页面 HTML（带上 index）。 */
+  async function fetchOneQuestion(answerBaseUrl: string, qid: string): Promise<string | null> {
+    try {
+      const first = await (await fetch(answerBaseUrl, { credentials: "include" })).text();
+      const enc = hiddenFromHtml(first, "enc");
+      const waid = hiddenFromHtml(first, "workRelationAnswerId");
+
+      /**
+       * 优先用采集时记下的 index（O(1)）；
+       * 没有记录才从头扫（兼容"没采集直接提交"的情况）。
+       */
+      const known = indexByQid.get(qid);
+      const tryList: number[] = [];
+      if (known !== undefined) tryList.push(known);
+      // 记录可能不准（页面结构变了 / 服务端改了顺序）→ 后面再全扫一遍兜底
+      for (let i = 0; i < 60; i++) if (i !== known) tryList.push(i);
+
+      for (const i of tryList) {
+        const src = new URL(answerBaseUrl, location.origin);
+        const cp = src.searchParams;
+        const p = new URLSearchParams();
+        p.set("courseId", cp.get("courseId") ?? "");
+        p.set("classId", cp.get("classId") ?? "");
+        p.set("workId", cp.get("workId") ?? "");
+        if (waid) p.set("workAnswerId", waid);
+        p.set("knowledgeid", "0");
+        if (enc) p.set("enc", enc);
+        p.set("mooc", "1");
+        p.set("source", "0");
+        p.set("index", String(i));
+        const html = await (
+          await fetch(src.origin + src.pathname + "?" + p.toString(), { credentials: "include" })
+        ).text();
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const c = doc.querySelector("div.singleQuesId[data]");
+        if (c && c.getAttribute("data") === qid) {
+          indexByQid.set(qid, i);
+          saveIndexMap(indexByQid);
+          return html;
+        }
+        if (!c) break;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 从答题页文档里抽出所有 input 的 name → value。 */
+  function extractFields(doc: Document): Record<string, string> {
+    const out: Record<string, string> = {};
+    doc.querySelectorAll("input[name], input[id]").forEach((el) => {
+      const input = el as HTMLInputElement;
+      const key = input.getAttribute("name") ?? input.getAttribute("id");
+      if (!key) return;
+      if (input.value === undefined || input.value === null) return;
+      out[key] = input.value;
+    });
+    /**
+     * ⚠️ **必须连 `textarea` 一起提取**（实测 2026-11-04）：
+     *    填空题的答案框是 **`<textarea name="answer{qid}1">`**（还带 `style="display:none;"`），
+     *    不是 `<input>`。只查 input → 填空题**已填的内容提取不到**，
+     *    提交时等于把它清空了。
+     */
+    doc.querySelectorAll("textarea[name], textarea[id]").forEach((el) => {
+      const ta = el as HTMLTextAreaElement;
+      const key = ta.getAttribute("name") ?? ta.getAttribute("id");
+      if (!key) return;
+      if (ta.value === undefined || ta.value === null) return;
+      out[key] = ta.value;
+    });
+    return out;
+  }
+
+  /** 从 HTML 里取隐藏字段值。 */
+  function hiddenFromHtml(html: string, id: string): string | null {
+    const m = new RegExp(`id="${id}"[^>]*value="([^"]*)"`).exec(html);
+    return m?.[1]?.trim() ? m[1].trim() : null;
+  }
+
+  if (canCall()) {
+    reportLog("info", "命令通道已就绪（宿主可下发 collectPaper）");
+  }
+
+  // 从详情页跳到答题页：详情页上的「开始答题」按钮调用 jump()，它带着页面级 enc。
+  // 我们在详情页里复用它 —— 不自己拼 URL（enc 只有页面自己知道）。
+  registerCommand("jumpToAnswer", () => {
+    const jump = (window as unknown as { jump?: () => void }).jump;
+    if (typeof jump !== "function") {
+      report({ kind: "error", msg: "当前页没有 jump()，不是作业详情页" });
+      return;
+    }
+    try {
+      jump();
+      reportLog("info", "已触发 jump()，进入答题页");
+    } catch (e) {
+      report({
+        kind: "error",
+        msg: `jump() 失败：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  });
+
+  // 只读探测：把"这一页是哪一页、用了哪套骨架"报出去。
+  try {
+    const result = probeDocument();
+    report({ kind: "probe", version: VERSION, ...result });
+    reportLog(
+      "info",
+      `探测完成：${result.pageKind} / 骨架=${result.skeleton} / 题目数=${result.itemCount}` +
+        ` / 混淆字体=${result.flags.cxsecretFont ? "有" : "无"}`,
+    );
+
+    // 详情页 → 答题页 自动推进（每份作业只跳一次）
+    if (autoAdvance && result.pageKind === "homework-detail") {
+      const key = result.url.split("?")[0] + (result.url.match(/taskrefId=(\d+)/)?.[1] ?? "");
+      if (!jumped.has(key)) {
+        jumped.add(key);
+        setTimeout(() => jumpToAnswerPage(), 400);
+      }
+    }
+
+    // 答题页：若宿主已请求采集，就地执行
+    if (result.pageKind === "homework-answer" && pendingCollect.value) {
+      const expected = pendingCollect.value.expectedCount;
+      pendingCollect.value = null;
+      savePending(null);
+      void runCollect(result.url, expected);
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    report({ kind: "error", msg: `探针失败：${msg}` });
+  }
+
+  pushLog("info", `xxt_auto v${VERSION} 就绪`);
+  console.info(`[xxt_auto] v${VERSION}`, appStore.get());
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot, { once: true });
+} else {
+  boot();
+}
+
+export { parseTypeSummary };

@@ -1,0 +1,21 @@
+{
+  "name": "xxt-auto",
+  "private": true,
+  "version": "0.1.0",
+  "description": "xxt auto - chaoxing homework AI assistant (Android App)",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "watch": "vite build --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.5",
+    "vite-plugin-monkey": "^8.1.1"
+  }
+}
