@@ -18,12 +18,46 @@ import java.net.URL
  */
 object SimpleHttp {
 
-    data class Response(
-        val code: Int,
-        val body: ByteArray,
-        val contentType: String,
-    ) {
-        val isOk: Boolean get() = code in 200..299
+    /**
+     * **与 WebView 一致的 UA**（2026-11-10 改，修「session 内 UA 跳变」）。
+     *
+     * ## 原来的问题
+     *
+     * WebView 的 UA 是**动态切换**的（作业前切手机 UA、刷课切桌面 UA，
+     * 见 `WebShell.setDesktopUserAgent`），而原生请求硬编码 Windows Chrome 120
+     * —— 服务端看到**同一个 JSESSIONID 在短时间内换平台身份**，
+     * 是典型的「session 被脚本接管」特征。
+     *
+     * ## 现在
+     *
+     * 这个字段由 `WebShell` **镜像维护**：
+     * init 时捕获真实默认值，`setDesktopUserAgent` / `ensureMobileUserAgent`
+     * 切换时同步写入 —— 原生请求永远和当前 WebView 的身份一致，
+     * 不再多出第四种 UA。
+     */
+    @Volatile
+    var userAgent: String = top.xxtauto.app.web.MOBILE_UA
+
+    /**
+     * **同名 cookie 去重**（2026-11-08 发现，2026-11-10 抽成公用）。
+     *
+     * `CookieManager.getCookie(url)` 会把 `chaoxing.com` 与 `.chaoxing.com`
+     * 两个域的同名 cookie **都拼进来**，形成「同名不同值」的非法 Cookie 头
+     * → 服务端解析冲突 → **直接判风险**。
+     *
+     * 实测：32 项 → 去重后 20 项（JSESSIONID/_uid/_d/UID/vc3/uf 等
+     * 各出现两次且值不同）。
+     */
+    private fun dedupeCookies(raw: String): String {
+        val seen = LinkedHashMap<String, String>()
+        for (part in raw.split(";")) {
+            val p = part.trim()
+            if (p.isEmpty()) continue
+            val name = p.substringBefore("=").trim()
+            if (name.isEmpty()) continue
+            if (!seen.containsKey(name)) seen[name] = p
+        }
+        return seen.values.joinToString("; ")
     }
 
     /**
@@ -42,108 +76,99 @@ object SimpleHttp {
      * 原生侧 `HttpURLConnection` **没有同源策略**，只要手工把 CookieManager 里的
      * cookie 塞进请求头，就能像浏览器一样跟随整条重定向链。
      *
+     * ## 节奏闸门（2026-11-10 加）
+     *
+     * 敏感页面请求统一过 [RateGate]：全局串行 + `paceGapMs ± 40%` 抖动间隔。
+     * 实测「第 1 次成功、紧接着 2/3/4 次全拦」＝请求连发烧风控计数器。
+     *
+     * | 调用方 | paceGapMs |
+     * |---|---|
+     * | 预检（逐门 studentcourse）| 1500 |
+     * | 点课/点章节的中间页 + 章节树（默认）| 2500 |
+     * | NATIVE 任务卡抓取（WebShell.loadHtmlWithBase）| 10_000 |
+     *
      * @param url 要抓的 URL（通常是课程中间页）
      * @param referer 可选 Referer（部分接口校验）
+     * @param paceGapMs 节奏闸门基数（毫秒）；≤0 表示不过闸门
      * @return HTTP 响应；网络异常时 `code = -1`
      */
     fun fetchPageWithWebViewCookies(
         url: String,
         referer: String? = null,
         timeoutMs: Int = 20_000,
+        paceGapMs: Long = 2_500L,
     ): Response {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
-                // ⚠️ 必须 true：中间页 → 章节页 靠这一次跳转拿到带 enc 的最终 URL
-                instanceFollowRedirects = true
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                )
-                /**
-                 * ⚠️⚠️ **不再发 Accept / Accept-Language**（2026-11-08 实验）。
-                 *
-                 * ## 对照结论
-                 *
-                 * 同一份 cookie、同一 URL：
-                 * - **Python 只发 UA + Cookie + Referer** → HTTP 200，**不触发反爬**
-                 * - **App 多发 `Accept` 和 `Accept-Language`** → **反爬到反爬页**
-                 *
-                 * 学习通的反爬会看这几个"浏览器协商头"：
-                 * 真实浏览器导航时 `Accept` 带的是 `text/html,...` **但还会带
-                 * `Sec-Fetch-*` 一整组**；我们只发 `Accept` 不发 `Sec-Fetch-*`，
-                 * 反而构成"看起来像脚本"的特征组合。
-                 *
-                 * 干脆对齐 Python：**只发最小必要头**。
-                 * `HttpURLConnection` 会自动补 `Accept-Encoding` 等底层头，无需我们管。
-                 */
-                if (referer != null) setRequestProperty("Referer", referer)
-                // 把 WebView 里当前会话的 cookie 带上去（按目标 URL 取，CookieManager 会
-                // 自动筛出该域可用的那些）
-                val cookie = try {
-                    CookieManager.getInstance().getCookie(url)
-                } catch (t: Throwable) {
-                    null
-                }
-                if (!cookie.isNullOrBlank()) {
+        if (paceGapMs > 0 && !RateGate.acquire(paceGapMs)) {
+            return Response(-1, ByteArray(0), "节奏闸门被中断")
+        }
+        try {
+            var conn: HttpURLConnection? = null
+            return try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = timeoutMs
+                    readTimeout = timeoutMs
+                    // ⚠️ 必须 true：中间页 → 章节页 靠这一次跳转拿到带 enc 的最终 URL
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", userAgent)
                     /**
-                     * ⚠️⚠️ **必须给 cookie 去重**（2026-11-08 修，原生请求被反爬的真因）。
+                     * ⚠️⚠️ **不再发 Accept / Accept-Language**（2026-11-08 实验）。
                      *
-                     * 打印实际请求头发现：
-                     * ```
-                     * items=32 names=JSESSIONID,route,fid,_uid,_d,UID,vc3,uf,cx_p_token,
-                     * p_auth_token,xxtenc,DSSTASH_LOG,   ← 从这里开始重复
-                     * JSESSIONID,fid,_uid,_d,UID,vc3,uf,cx_p_token,p_auth_token,xxtenc,DSSTASH_LOG,…
-                     * ```
-                     * `JSESSIONID`/`_uid`/`_d`/`UID`/`vc3`/`uf` 等**各出现两次**且值不同。
+                     * ## 对照结论
                      *
-                     * `CookieManager.getCookie(url)` 会把 `chaoxing.com` 与 `.chaoxing.com`
-                     * 两个域的同名 cookie **都拼进来**，形成「同名不同值」的非法 Cookie 头
-                     * → 服务端解析冲突 → **直接判风险**。
+                     * 同一份 cookie、同一 URL：
+                     * - **Python 只发 UA + Cookie + Referer** → HTTP 200，**不触发反爬**
+                     * - **App 多发 `Accept` 和 `Accept-Language`** → **反爬到反爬页**
                      *
-                     * Python 侧按域优先级去重（26 项）所以不触发反爬 —— 这就是差异所在。
+                     * 学习通的反爬会看这几个"浏览器协商头"：
+                     * 真实浏览器导航时 `Accept` 带的是 `text/html,...` **但还会带
+                     * `Sec-Fetch-*` 一整组**；我们只发 `Accept` 不发 `Sec-Fetch-*`，
+                     * 反而构成"看起来像脚本"的特征组合。
+                     *
+                     * 干脆对齐 Python：**只发最小必要头**。
                      */
-                    val rawCount = cookie.split(";").count { it.isNotBlank() }
-                    val seen = LinkedHashMap<String, String>()
-                    for (part in cookie.split(";")) {
-                        val p = part.trim()
-                        if (p.isEmpty()) continue
-                        val name = p.substringBefore("=").trim()
-                        if (name.isEmpty()) continue
-                        if (!seen.containsKey(name)) seen[name] = p
+                    if (referer != null) setRequestProperty("Referer", referer)
+                    // 把 WebView 里当前会话的 cookie 带上去（按目标 URL 取，CookieManager 会
+                    // 自动筛出该域可用的那些）
+                    val cookie = try {
+                        CookieManager.getInstance().getCookie(url)
+                    } catch (t: Throwable) {
+                        null
                     }
-                    setRequestProperty("Cookie", seen.values.joinToString("; "))
-                    if (seen.size != rawCount) {
-                        android.util.Log.d(
-                            "XXT",
-                            "[cookieDedup] 原始 $rawCount 项 → 去重后 ${seen.size} 项",
-                        )
+                    if (!cookie.isNullOrBlank()) {
+                        val deduped = dedupeCookies(cookie)
+                        val rawCount = cookie.split(";").count { it.isNotBlank() }
+                        if (deduped.split(";").size != rawCount) {
+                            android.util.Log.d(
+                                "XXT",
+                                "[cookieDedup] 原始 $rawCount 项 → 去重后 ${deduped.split(";").size} 项",
+                            )
+                        }
+                        setRequestProperty("Cookie", deduped)
                     }
                 }
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.let { s ->
-                ByteArrayOutputStream().also { out ->
-                    s.use { input ->
-                        val buf = ByteArray(8192)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.let { s ->
+                    ByteArrayOutputStream().also { out ->
+                        s.use { input ->
+                            val buf = ByteArray(8192)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                            }
                         }
-                    }
-                }.toByteArray()
-            } ?: ByteArray(0)
-            Response(code, body, conn.contentType ?: "")
-        } catch (e: Exception) {
-            Response(-1, ByteArray(0), e.message ?: e.javaClass.simpleName)
+                    }.toByteArray()
+                } ?: ByteArray(0)
+                Response(code, body, conn.contentType ?: "")
+            } catch (e: Exception) {
+                Response(-1, ByteArray(0), e.message ?: e.javaClass.simpleName)
+            } finally {
+                conn?.disconnect()
+            }
         } finally {
-            conn?.disconnect()
+            if (paceGapMs > 0) RateGate.release()
         }
     }
 
@@ -171,6 +196,10 @@ object SimpleHttp {
      * **对齐 Python 的最小头集**：只发 UA + Cookie（+ 可选 Referer）。
      * 不再自己发明浏览器头。
      *
+     * 2026-11-10：UA 改用 [userAgent]（镜像 WebView），cookie **补上去重**
+     * （原来这条路径没去重，32 项同名重复可能还在发生）。
+     * 不过 RateGate —— 取图是恢复流程的一环，量极小，不能被节奏限制拖慢。
+     *
      * @param debugTag 非空时把 cookie 长度写进日志（排障用，不泄露值）
      */
     fun fetchCaptchaImage(
@@ -186,11 +215,7 @@ object SimpleHttp {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 instanceFollowRedirects = true
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                )
+                setRequestProperty("User-Agent", userAgent)
                 /** 只发 UA + Cookie（+ Referer），**不发 Sec-Fetch-\* 等嗅探头**。 */
                 if (referer != null) setRequestProperty("Referer", referer)
                 val cookie = try {
@@ -198,7 +223,7 @@ object SimpleHttp {
                 } catch (t: Throwable) {
                     null
                 }
-                if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+                if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", dedupeCookies(cookie))
                 if (debugTag != null) {
                     val names = cookie?.split(";")?.mapNotNull {
                         it.substringBefore("=").trim().ifBlank { null }

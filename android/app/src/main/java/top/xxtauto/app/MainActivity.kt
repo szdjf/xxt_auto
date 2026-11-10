@@ -739,7 +739,7 @@ eadChaptersFromDom 读活的 DOM。
             state.shuake.probeTotal = todo.size
             state.shuake.probeDone = 0
             state.shuake.probePassedIds = emptySet()
-            state.addLog("shuake", "info", "开始预检 ${todo.size} 门课（间隔 1.2s，空课自动隐藏）")
+            state.addLog("shuake", "info", "开始预检 ${todo.size} 门课（间隔 ~1.5s±40% 抖动，空课自动隐藏）")
 
             Thread {
                 var passed = emptySet<String>()
@@ -756,7 +756,7 @@ eadChaptersFromDom 读活的 DOM。
                                 "?courseid=${c.courseId}&clazzid=${c.clazzId}" +
                                 "&cpi=${c.cpi}&enc=${enc.ifBlank { "39e3d5ca101eba1f309f4c57471ef8f8" }}&ut=s"
                         val r = top.xxtauto.app.net.SimpleHttp
-                            .fetchPageWithWebViewCookies(url = url)
+                            .fetchPageWithWebViewCookies(url = url, paceGapMs = 1_500L)
                         val html = r.body.toString(Charsets.UTF_8)
                         /**
                          * ## 判定顺序很关键（2026-11-07 实测修正）
@@ -836,7 +836,8 @@ eadChaptersFromDom 读活的 DOM。
                         passed = passed + c.courseId
                         state.addLog("shuake", "warn", "预检《${c.title}》异常，先保留")
                     }
-                    Thread.sleep(1200L)
+                    // 间隔改由 RateGate 抖动控制（~1.5s ± 40%，2026-11-10），不再固定 sleep
+                    // —— 固定间隔本身就是机器人特征。
                 }
                 runOnUiThread {
                     state.shuake.probeBusy = false
@@ -1517,7 +1518,7 @@ eadChaptersFromDom 读活的 DOM。
                                  * | 情况 | 走哪条 |
                                  * |---|---|
                                  * | 现在是 NATIVE 且不在冷却期 | 原生抓 + 注入（**不需要验证码**）|
-                                 * | NATIVE 失败（拿到反爬页）| 记失败 + 转 NAVIGATE + 冷却 10 分钟 |
+                                 * | NATIVE 失败（拿到反爬页）| 记失败 + 转 NAVIGATE + 冷却 30 分钟起步翻倍 |
                                  * | 现在是 NAVIGATE | 直接普通导航（会弹验证码，手动过）|
                                  * | 冷却期过了 | 自动重试 NATIVE（风控可能已回落）|
                                  */
@@ -1548,12 +1549,21 @@ eadChaptersFromDom 读活的 DOM。
                                         } else {
                                             state.shuake.nativeFailCount += 1
                                             state.shuake.shuakeMode = ShuakeMode.NAVIGATE
+                                            /**
+                                             * **退避翻倍**（2026-11-10 改：原来固定 10 分钟）。
+                                             * 实测「第 2、3、4 次全拦」＝重试在续烧计数器。
+                                             * 30 分钟起步、每次被拦翻倍、封顶 2 小时；
+                                             * 成功一次 nativeFailCount 归零即回落（上面 success 分支）。
+                                             */
+                                            val cooldownMin =
+                                                (30L shl (state.shuake.nativeFailCount - 1))
+                                                    .coerceAtMost(120L)
                                             state.shuake.nativeRetryAfter =
-                                                System.currentTimeMillis() + 10 * 60 * 1000L
+                                                System.currentTimeMillis() + cooldownMin * 60_000L
                                             state.addLog(
                                                 "shuake", "warn",
                                                 "原生注入拿到反爬页（第 ${state.shuake.nativeFailCount} 次）→ " +
-                                                    "转「普通导航」路线；10 分钟后自动重试原生路线",
+                                                    "转「普通导航」路线；${cooldownMin} 分钟后自动重试原生路线",
                                             )
                                             shell.openTaskCards(
                                                 courseId = c.courseId,

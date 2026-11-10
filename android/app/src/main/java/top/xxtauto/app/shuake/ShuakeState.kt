@@ -177,7 +177,8 @@ class ShuakeState {
      * - 默认先走 `NATIVE`（最快的路）
      * - `NATIVE` 拿到反爬页 → **记一次失败**，立刻转 `NAVIGATE`
      * - `NAVIGATE` 也失败 → 继续留在 `NAVIGATE`
-     * - **冷却期**：NATIVE 失败后 10 分钟内不再尝试 NATIVE（避免连续撞墙）
+     * - **冷却期**：NATIVE 失败后 30 分钟内不再尝试 NATIVE，每次再被拦翻倍
+     *   （封顶 2 小时；2026-11-10 改，原来固定 10 分钟——实测重试在续烧风控计数器）
      * - 冷却期一过，**自动重试 NATIVE**（风控可能已回落）
      */
     var shuakeMode by mutableStateOf(ShuakeMode.NATIVE)
