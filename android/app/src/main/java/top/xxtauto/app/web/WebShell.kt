@@ -155,7 +155,7 @@ class WebShell(
 
         // ⚠️ 把 WebView 当前的真实 UA 镜像给原生 HTTP（2026-11-10）：
         // 原生请求永远和 WebView 同一身份，不再多出第四种 UA（修「session 内 UA 跳变」）。
-        SimpleHttp.userAgent = webView.settings.userAgentString
+        top.xxtauto.app.net.SimpleHttp.userAgent = webView.settings.userAgentString
 
         webView.addJavascriptInterface(bridge, "XXT")
         bridge.webViewRef = webView
@@ -488,7 +488,7 @@ class WebShell(
         if (webView.settings.userAgentString == MOBILE_UA) return
         webView.settings.userAgentString = MOBILE_UA
         /** 原生请求同步镜像（2026-11-10）：原生与 WebView 永远同一身份。 */
-        SimpleHttp.userAgent = MOBILE_UA
+        top.xxtauto.app.net.SimpleHttp.userAgent = MOBILE_UA
         state.addLog("shell", "info", "作业操作前切回手机 UA（避免学习通误判多端登录）")
     }
 
@@ -918,7 +918,7 @@ class WebShell(
         if (webView.settings.userAgentString == ua) return
         webView.settings.userAgentString = ua
         /** 原生请求同步镜像（2026-11-10）：原生与 WebView 永远同一身份。 */
-        SimpleHttp.userAgent = ua
+        top.xxtauto.app.net.SimpleHttp.userAgent = ua
         state.addLog(
             "shell", "info",
             if (desktop) "切到桌面 UA（刷课用，学习记录才生效）" else "切回手机 UA",
