@@ -38,6 +38,14 @@ object SimpleHttp {
     @Volatile
     var userAgent: String = top.xxtauto.app.web.MOBILE_UA
 
+    data class Response(
+        val code: Int,
+        val body: ByteArray,
+        val contentType: String,
+    ) {
+        val isOk: Boolean get() = code in 200..299
+    }
+
     /**
      * **同名 cookie 去重**（2026-11-08 发现，2026-11-10 抽成公用）。
      *
