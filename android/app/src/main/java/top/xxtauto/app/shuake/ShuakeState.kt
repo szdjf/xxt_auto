@@ -1,0 +1,327 @@
+package top.xxtauto.app.shuake
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+/** 一门课程。 */
+data class ShuakeCourse(
+    val courseId: String,
+    val clazzId: String,
+    val cpi: String,
+    val title: String,
+    /**
+     * 课程的真实入口 URL（2026-11-06 加）。
+     *
+     * 实测：只有这个 URL 里带齐了正确的 cpi + enc，
+     * 用它请求才能拿到章节；自己拼参数会被服务端拒绝（「参数验证不通过」）。
+     */
+    val href: String = "",
+)
+
+/** 一个章节。 */
+data class ShuakeChapter(
+    val chapterId: String,
+    val title: String,
+    val index: String,
+    val unit: String,
+)
+
+/** 一个任务（视频 / 文档 / 作业）。 */
+data class ShuakeTask(
+    val jobId: String,
+    val type: String,
+    val title: String,
+    val duration: Int?,
+    val finished: Boolean,
+    /** 能不能自动刷（Work 作业题不行）。 */
+    val autoable: Boolean,
+    val reason: String?,
+) {
+    /** 类型的中文短名。 */
+    val typeLabel: String
+        get() = when (type) {
+            "VIDEO" -> "视频"
+            "Audio" -> "音频"
+            "Document" -> "文档"
+            "Work" -> "作业"
+            else -> "其它"
+        }
+}
+
+/**
+ * 刷课状态（M4.5）。
+ *
+ * ⚠️ 铁律 5：只做页面级操作（设倍速、保持播放、点下一节），
+ * **不伪造任何进度上报**。
+ */
+class ShuakeState {
+
+    // ── 阶段 ────────────────────────────────────────────────
+    /** 当前阶段：空闲 / 拉课程 / 拉章节 / 等验证码 / 刷课中 / 完成 / 出错。 */
+    var phase by mutableStateOf("空闲")
+    var statusText by mutableStateOf("")
+
+    // ── 拉取进度（2026-11-05 需求3）────────────────────────────
+    /**
+     * 用户原话：「刷课拉取课程好慢好慢，能搞成多线程？或者给个进度条啥的，
+     * 不然干等很难受，跳转页面也要能做到后台一直拉取」。
+     *
+     * 这里做成**可观察的进度状态**：
+     *  - [loadBusy] 是否在拉取（UI 据此显示进度条，跟哪个 tab 无关）
+     *  - [loadStep] 当前步骤文案（"正在切到课程域…" → "解析课程列表…"）
+     *  - [loadedCount] 已解析到的课程数（边拉边涨，让用户看到动静）
+     *  - [loadStartedAt] 开始时间（用来算耗时）
+     */
+    var loadBusy by mutableStateOf(false)
+    var loadStep by mutableStateOf("")
+    var loadedCount by mutableStateOf(0)
+    var loadStartedAt by mutableStateOf(0L)
+
+    /** 拉取耗时（秒）；没在拉时为 0。 */
+    val loadSeconds: Int
+        get() = if (loadStartedAt <= 0L) 0
+        else ((System.currentTimeMillis() - loadStartedAt) / 1000L).toInt()
+
+    fun loadBegin(step: String) {
+        loadBusy = true
+        loadStep = step
+        loadedCount = 0
+        loadStartedAt = System.currentTimeMillis()
+    }
+
+    fun loadProgress(step: String, count: Int = loadedCount) {
+        loadStep = step
+        loadedCount = count
+    }
+
+    fun loadEnd() {
+        loadBusy = false
+        loadStep = ""
+        loadStartedAt = 0L
+    }
+    // ── 数据 ────────────────────────────────────────────────
+    var courses by mutableStateOf<List<ShuakeCourse>>(emptyList())
+    var chapters by mutableStateOf<List<ShuakeChapter>>(emptyList())
+    var tasks by mutableStateOf<List<ShuakeTask>>(emptyList())
+
+    var selectedCourse by mutableStateOf<ShuakeCourse?>(null)
+    var selectedChapter by mutableStateOf<ShuakeChapter?>(null)
+
+    /** 课程级 enc（章节树页面的 #enc，进章节学习页要用）。 */
+    var courseEnc by mutableStateOf<String?>(null)
+
+    // ── 章节验证码（人工输入）────────────────────────────────
+    /** 章节验证码图片字节。 */
+    var captchaBytes by mutableStateOf<ByteArray?>(null)
+    /** 用户输入的章节验证码。 */
+    var captchaInput by mutableStateOf("")
+
+    /** 章节验证码图片（base64 解码后的字节，与提交验证码分开）。 */
+    var chapterCaptchaBytes by mutableStateOf<ByteArray?>(null)
+
+    /**
+     * **是否真的弹出了验证码**（2026-11-09 加，用户要求）。
+     *
+     * ## 用户反馈
+     *
+     * 「这个验证码它网页没弹就被让我输入了」
+     *
+     * ## 原来的问题
+     *
+     * UI 里验证码输入区**无条件常驻**（只要 `tasks` 为空就显示），
+     * 于是用户刚点进章节列表、网页根本没弹验证码，就被要求输码 —— 很困惑。
+     *
+     * ## 现在
+     *
+     * 只有**真收到验证码图/真进到验证码页**时才置 `true`，
+     * UI 才显示输入区，并弹窗提醒。
+     */
+    var captchaPromptVisible by mutableStateOf(false)
+
+    /**
+     * **验证码弹窗触发器**（2026-11-09 加）。
+     *
+     * 每次收到新验证码图都自增，UI 用 `LaunchedEffect(seq)` 感知"来新验证码了"，
+     * 从而弹出对话框 —— 比布尔值可靠（连续两次弹窗不会被去重）。
+     */
+    var captchaAlertSeq by mutableStateOf(0)
+    /**
+     * **验证码弹窗是否正在显示**（2026-11-10 加，修「看着很重复、很冗余」）。
+     *
+     * 用户反馈：弹窗里有验证码图和输入框，下面的章节页**又**有一份
+     * 「章节验证码」输入区 —— 同一个码要两处显示，非常冗余。
+     *
+     * 现在弹窗打开时置 true，关闭时置 false；
+     * `ShuakeScreen` 看到它为 true 就**不再渲染页面那份输入区**。
+     */
+    var captchaDialogShowing by mutableStateOf(false)
+
+    // ── 倍速 ────────────────────────────────────────────────
+    /**
+     * **风控自适应：当前走哪条路**（2026-11-10 加）。
+     *
+     * ## 用户要求
+     *
+     * 「可以设置两条路，检测到风控不严的时候走没验证码的，严的话再换路呗」
+     *
+     * ## 两条路
+     *
+     * | 模式 | 做法 | 需要验证码 |
+     * |---|---|---|
+     * | `NATIVE`（原生注入） | 原生抓 `knowledge/cards` 的 HTML → `loadDataWithBaseURL` 注入渲染 | ❌ 不需要 |
+     * | `NAVIGATE`（普通导航） | WebView 直接 `loadUrl` navigate | ✅ 会弹反爬验证码 |
+     *
+     * ## 自适应规则
+     *
+     * - 默认先走 `NATIVE`（最快的路）
+     * - `NATIVE` 拿到反爬页 → **记一次失败**，立刻转 `NAVIGATE`
+     * - `NAVIGATE` 也失败 → 继续留在 `NAVIGATE`
+     * - **冷却期**：NATIVE 失败后 10 分钟内不再尝试 NATIVE（避免连续撞墙）
+     * - 冷却期一过，**自动重试 NATIVE**（风控可能已回落）
+     */
+    var shuakeMode by mutableStateOf(ShuakeMode.NATIVE)
+
+    /** NATIVE 模式连续失败次数（成功一次就清零）。 */
+    var nativeFailCount by mutableStateOf(0)
+
+    /** 下次允许尝试 NATIVE 的时间戳（毫秒）。 */
+    var nativeRetryAfter by mutableStateOf(0L)
+
+    /** 目标倍速（默认 16x）。 */
+    var speed by mutableStateOf(16)
+    /** 当前页面的实际倍速。 */
+    var currentRate by mutableStateOf(1.0)
+    /** 是否有 video。 */
+    var videoCount by mutableStateOf(0)
+    /** 是否在播放。 */
+    var playing by mutableStateOf(false)
+    /** 进度（秒）。 */
+    var currentTime by mutableStateOf(0)
+    var duration by mutableStateOf(0)
+
+    // ── 自动推进（2026-11-04 加）─────────────────────────────
+    /**
+     * 自动刷课是否开着。
+     *
+     * 开了之后注入脚本每 3 秒跑一轮：保持播放 → 播完自动点下一节 → 文档自动下滚。
+     * ⚠️ 只做页面级操作，不伪造进度上报（铁律 5）。
+     */
+    var autoRunning by mutableStateOf(false)
+
+    /** 上一轮自动推进做了什么（显示给用户看）。 */
+    var autoAction by mutableStateOf<String?>(null)
+
+    /** 自动推进累计点了多少次下一节。 */
+    var autoNextCount by mutableStateOf(0)
+
+    // ── 预检 / 导航 / 控制台（2026-11-07 加）────────────────────
+    /**
+     * **课程预检进度**（问题①：空课自动踢掉）。
+     *
+     * 拉完课程列表后，后台逐门打 `studentcourse` 判断有没有章节：
+     *  - 有章节 → 留在列表
+     *  - 没章节（`nodata` / `0/0 任务点`）→ 记进空课名单并**立即隐藏**
+     *
+     * 这样用户**点进去之前**就看不到空课，不用一门门试。
+     */
+    var probeBusy by mutableStateOf(false)
+    var probeDone by mutableStateOf(0)
+    var probeTotal by mutableStateOf(0)
+    var probeCurrentTitle by mutableStateOf("")
+    /** 已经确认有章节的课程 id（预检通过）。 */
+    var probePassedIds by mutableStateOf<Set<String>>(emptySet())
+
+    /**
+     * **是否已经进入章节学习页**（问题④：需要返回按钮）。
+     *
+     * true = 用户已点了某个章节，正在学习页；
+     * 此时 UI 顶部显示「‹ 返回章节列表」。
+     */
+    var inStudyPage by mutableStateOf(false)
+
+    /**
+     * **是否显示控制台**（问题⑤：课程内倍速控制台）。
+     *
+     * 独立于 SpeedPanel —— 那个只在 `tasks.isNotEmpty()` 时出现，
+     * 而用户进学习页后 tasks 可能还没拉到。这个浮层任何时候都能开。
+     */
+    var consoleVisible by mutableStateOf(false)
+
+    /** 控制台显示的最新动作（点下一节 / 设倍速等）。 */
+    var consoleLastAction by mutableStateOf<String?>(null)
+
+    /**
+     * **空章节黑名单**（2026-11-08 加，用户要求「是空的就删掉」）。
+     *
+     * ## 为什么需要
+     *
+     * 只有进了 `knowledge/cards` 才知道某章 `attachments` 是否为空，
+     * 列章节时无法预知（52 章要发 52 次请求，不现实）。
+     *
+     * 所以做法是**运行时剔除**：
+     *  1. 发现空章节 → 从 `chapters` 里移除
+     *  2. 记进这个集合（跨章节保留，避免回列表重进又冒出来）
+     *  3. 自动跳下一节，刷课连续跑不卡住
+     *
+     * key = `chapterId`（同一门课内唯一；跨课程 chapterId 也基本唯一）。
+     */
+    var emptyChapterIds by mutableStateOf<Set<String>>(emptySet())
+
+    /**
+     * **本次是否真的为某门课拉过章节**（2026-11-07 加，修"小红字误标"）。
+     *
+     * ## 为什么要这个
+     *
+     * 用户截图：课程列表里**每门课**都挂着红字「没拉到章节（可能是通知类课程）」，
+     * 可他才刚拉完课程、一门都还没点。
+     *
+     * ## 根因
+     *
+     * 判定是 `state.selectedCourse?.takeIf { state.chapters.isEmpty() }` ——
+     * 课程列表阶段 `chapters` **本来就是空的**（还没选课），
+     * 于是**每一门**都被判成"没拉到章节"。
+     *
+     * ## 修法
+     *
+     * 加这个标记：只有**用户点过某门课、并且那次拉取已经结束、结果仍是 0 章节**
+     * 才算真失败。点课开始时分设为 true、拿到结果后置 false。
+     */
+    var chapterFetchStarted by mutableStateOf(false)
+
+    val hasChapterTasks: Boolean get() = tasks.isNotEmpty()
+    val autoableCount: Int get() = tasks.count { it.autoable && !it.finished }
+
+    /** 进度百分比（0–100）。 */
+    val progressPercent: Int
+        get() = if (duration > 0) ((currentTime * 100) / duration).coerceIn(0, 100) else 0
+
+    fun reset() {
+        phase = "空闲"
+        statusText = ""
+        chapters = emptyList()
+        tasks = emptyList()
+        selectedChapter = null
+        captchaBytes = null
+        captchaInput = ""
+        currentRate = 1.0
+        videoCount = 0
+        playing = false
+        currentTime = 0
+        duration = 0
+        autoRunning = false
+        autoAction = null
+        autoNextCount = 0
+    }
+}
+
+/**
+ * 刷课走哪条路（占位流程见 [ShuakeState.shuakeMode] 的说明）。
+ */
+enum class ShuakeMode {
+    /** 原生抓 HTML + 注入渲染：不需要验证码，但风控严时拿不到 HTML。 */
+    NATIVE,
+
+    /** WebView 直接导航：能渲染，但会弹反爬验证码。 */
+    NAVIGATE,
+}

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108">
+  <!-- 双马尾（一边耷拉下来，迷糊感） -->
+  <ellipse cx="30" cy="60" rx="9" ry="13" fill="#C2185B"/>
+  <ellipse cx="78" cy="62" rx="9" ry="11" fill="#C2185B"/>
+  <!-- 问号呆毛：梗的核心，呆毛直接弯成 ? -->
+  <path d="M54 30 q0 -8 7 -8 q7 0 7 6 q0 5 -5 6 l-2 2" stroke="#C2185B" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <circle cx="60" cy="42" r="2.4" fill="#C2185B"/>
+  <!-- 脸 -->
+  <circle cx="54" cy="58" r="24" fill="#FFF7F8"/>
+  <circle cx="54" cy="58" r="24" fill="none" stroke="#E8547C" stroke-width="3"/>
+  <!-- 刘海 -->
+  <path d="M30 54 q24 -20 48 0 q-6 -14 -24 -14 q-18 0 -24 14z" fill="#E8547C"/>
+  <!-- 迷糊眼：一圆一扁 -->
+  <ellipse cx="45" cy="58" rx="3.4" ry="4.6" fill="#C2185B"/>
+  <circle cx="46.2" cy="56.4" r="1.2" fill="#FFF7F8"/>
+  <path d="M59 58 q4 -3 8 0" stroke="#C2185B" stroke-width="2.6" fill="none" stroke-linecap="round"/>
+  <!-- 腮红 + 汗滴 -->
+  <ellipse cx="38" cy="66" rx="4" ry="2.6" fill="#FFD9E2"/>
+  <path d="M74 50 q3 5 0 7 q-3 -2 0 -7z" fill="#FFD9E2"/>
+  <!-- 歪嘴迷糊笑 -->
+  <path d="M50 68 q3 3 6 1" stroke="#C2185B" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      纯 Compose 主题：不依赖 Material Components 库。
+      只负责窗口背景与系统栏，实际样式全部在 Compose 里（ui/theme）。
+      窗口背景单独定义是为了避免深色模式下启动瞬间白闪。
+    -->
+    <style name="Theme.XxtAuto" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>刷课倍速测试页</title></head>
+<body>
+<h1>倍速测试</h1>
+<!-- 模拟学习通播放器的倍速控件 -->
+<div class="speedList">
+  <span rate="1">1x</span>
+  <span rate="2">2x</span>
+  <span rate="4">4x</span>
+  <span rate="8">8x</span>
+  <span rate="16">16x</span>
+</div>
+<!-- 模拟视频元素 -->
+<video id="v" width="320" height="180" src=""></video>
+<div id="log"></div>
+<script>
+  window.__picked = null;
+  document.querySelectorAll(".speedList [rate]").forEach(function (el) {
+    el.addEventListener("click", function () {
+      window.__picked = el.getAttribute("rate");
+      // 模拟学习通：页面自己也把 video 速度改了
+      document.getElementById("v").playbackRate = Number(el.getAttribute("rate"));
+      document.getElementById("log").textContent = "picked=" + window.__picked;
+    });
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  【仅 debug 生效】覆盖主配置，允许明文 —— 用途：
+    1. 自测时用 adb reverse + 本地 mock 服务器验证整条模型调用链路（不花任何 Key）；
+    2. 调试本地 Ollama。
+  发布包仍然走 src/main/res/xml/network_security_config.xml（除 chaoxing 系外一律禁明文）。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

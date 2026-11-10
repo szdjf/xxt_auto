@@ -1,0 +1,360 @@
+package top.xxtauto.app.llm
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.UnknownHostException
+
+/**
+ * 多厂商 OpenAI 兼容客户端（M2）。
+ *
+ * **不依赖 Android API** —— 可以在纯 JVM 单元测试里对着本地 mock 服务器跑，
+ * 所以"能不能连通/出错怎么降级"这类逻辑不用真花 Key 就能自测。
+ *
+ * 能力与降级（《开发文档》§4.7）：
+ *  1. `response_format: {"type":"json_object"}` 优先；厂商不支持（400）时**自动降级**为
+ *     "提示词强约束 + 客户端抽 JSON"，不罢工。
+ *  2. 超时 / 连接失败 / 5xx / 429 → 指数退避重试（默认 2 次）；4xx 不重试。
+ *  3. 统计 token 与延迟，供上层做预算控制。
+ */
+class LlmClient(
+    /** 注入 sleep 便于单测不真的等待。 */
+    private val sleeper: (Long) -> Unit = { ms -> Thread.sleep(ms) },
+) {
+
+    companion object {
+        /**
+         * **只接受 temperature=1 的模型**（实测 2026-11-04：商汤的 `kimi-k3` 传 0.2 会 400，
+         * 报 `field Temperature invalid, only 1 is allowed for this model`）。
+         */
+        private val FIXED_TEMP_MODELS = listOf("kimi-k3")
+
+        /**
+         * **思考型模型**（默认会把答案写进 `reasoning_content`，`content` 是空的）。
+         * 实测：商汤 `glm-5.2` / `deepseek-flash` / `doubao-seed` 都属于这类。
+         */
+        private val THINKING_OFF_MODELS = listOf(
+            "deepseek-v4", "deepseek-flash", "doubao-seed", "glm-5", "kimi-k3",
+        )
+
+        /** 这些主机的**全部**模型都要关思考（商汤实测）。 */
+        private val THINKING_OFF_HOSTS = listOf("token.sensenova.cn")
+
+        /** 这些厂商的**全部**模型都要关思考（按 providerId 判断，更稳）。 */
+        private val THINKING_OFF_PROVIDERS = listOf("sensenova")
+
+        /** 百炼用 `enable_thinking`（布尔），其它厂商用 `thinking: {type: disabled}`。 */
+        private val ENABLE_THINKING_HOSTS = listOf("dashscope.aliyuncs.com", "maas.aliyuncs.com")
+    }
+
+    // ── 对外：一次对话 ────────────────────────────────────────────
+
+    fun chat(
+        cfg: LlmConfig,
+        messages: List<ChatMessage>,
+        jsonMode: Boolean = cfg.preferJsonMode,
+        maxTokens: Int? = null,
+    ): LlmResult {
+        if (cfg.normalizedBase.isBlank()) {
+            return LlmResult.Err(LlmErrorKind.BadRequest, "Base URL 还没填")
+        }
+        if (cfg.model.isBlank()) {
+            return LlmResult.Err(LlmErrorKind.BadRequest, "模型名还没填")
+        }
+
+        var useJson = jsonMode
+        var lastErr: LlmResult.Err? = null
+
+        // 第一轮：按配置的 jsonMode 尝试；400 且用了 json 模式 → 立刻降级重试一次
+        var attempt = 0
+        while (attempt <= cfg.maxRetries) {
+            val r = attemptOnce(cfg, messages, useJson, maxTokens)
+            if (r is LlmResult.Ok) return r
+
+            val err = r as LlmResult.Err
+            lastErr = err
+
+            if (err.kind == LlmErrorKind.BadRequest && useJson) {
+                // 典型原因：该厂商不认 response_format。降级，不计入重试次数。
+                useJson = false
+                continue
+            }
+            if (!err.kind.isRetryable()) return err
+
+            attempt++
+            if (attempt > cfg.maxRetries) break
+            sleeper(backoffMs(attempt))
+        }
+        return lastErr ?: LlmResult.Err(LlmErrorKind.Unknown, "未知错误")
+    }
+
+    /** 要求模型返回 JSON 并确保拿到可解析的 JSON 文本。 */
+    fun chatJson(
+        cfg: LlmConfig,
+        system: String,
+        user: String,
+    ): LlmResult {
+        val raw = chat(cfg, listOf(ChatMessage.system(system), ChatMessage.user(user)))
+        if (raw is LlmResult.Err) return raw
+        val ok = raw as LlmResult.Ok
+        val json = JsonExtract.extract(ok.content)
+            ?: return LlmResult.Err(
+                LlmErrorKind.Parse,
+                "模型返回里找不到 JSON",
+                latencyMs = ok.latencyMs,
+                bodySnippet = ok.content.take(300),
+            )
+        return ok.copy(content = json)
+    }
+
+    /** 最小请求验证 Key 与连通性，返回延迟。 */
+    fun testConnection(cfg: LlmConfig): LlmResult {
+        val r = chat(
+            cfg,
+            listOf(ChatMessage.user("ping")),
+            jsonMode = false,
+            maxTokens = 8,
+        )
+        return r
+    }
+
+    /** 拉模型列表；不支持或失败返回 null（界面退化为手填）。 */
+    fun listModels(cfg: LlmConfig): List<String>? {
+        if (cfg.normalizedBase.isBlank()) return null
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(cfg.normalizedBase + "/models").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                setRequestProperty("Accept", "application/json")
+                if (cfg.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${cfg.apiKey}")
+                }
+            }
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader().use(BufferedReader::readText)
+            val arr = JSONObject(body).optJSONArray("data") ?: return null
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.optString("id")?.takeIf { it.isNotBlank() }
+            }.ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    // ── 内部：单次请求 ───────────────────────────────────────────
+
+    /**
+     * 某些模型对参数有硬性要求（实测 2026-11-04）：
+     *
+     * | 模型 | 症状 | 处理 |
+     * |---|---|---|
+     * | `kimi-k3`（商汤） | `field Temperature invalid, only 1 is allowed` | **temperature 强制改成 1** |
+     * | `glm-5*` / `doubao-seed` / `kimi-k3` | 思考型模型，会把内容放进 `reasoning_content` | 显式关思考 |
+     * | 商汤 `token.sensenova.cn` 全部模型 | 同上 | 同上 |
+     *
+     * 不处理的话：要么直接 400，要么模型返回空内容。
+     */
+    private fun isFixedTempModel(model: String): Boolean =
+        FIXED_TEMP_MODELS.any { model.contains(it, ignoreCase = true) }
+
+    /**
+     * 是不是思考型模型。
+     *
+     * ⚠️ **用 `providerId` 判断厂商，不要用 baseUrl** —— 因为单测里 baseUrl 会被改
+     *    （改成 mock 之外的地址就收不到请求了），而 providerId 是稳定的语义标识。
+     */
+    private fun isThinkingModel(model: String, cfg: LlmConfig): Boolean =
+        THINKING_OFF_MODELS.any { model.contains(it, ignoreCase = true) } ||
+            THINKING_OFF_PROVIDERS.contains(cfg.providerId) ||
+            THINKING_OFF_HOSTS.any { cfg.baseUrl.contains(it, ignoreCase = true) }
+
+    /** 百炼的关思考参数名不一样（`enable_thinking` 而不是 `thinking.type`）。 */
+    private fun usesEnableThinking(cfg: LlmConfig): Boolean =
+        cfg.providerId == "dashscope" ||
+            ENABLE_THINKING_HOSTS.any { cfg.baseUrl.contains(it, ignoreCase = true) }
+
+    private fun attemptOnce(
+        cfg: LlmConfig,
+        messages: List<ChatMessage>,
+        jsonMode: Boolean,
+        maxTokens: Int?,
+    ): LlmResult {
+        val started = System.currentTimeMillis()
+        var conn: HttpURLConnection? = null
+        try {
+            val payload = JSONObject().apply {
+                put("model", cfg.model)
+                // 固定温度的模型（kimi-k3）只接受 1
+                put("temperature", if (isFixedTempModel(cfg.model)) 1.0 else cfg.temperature)
+                put("messages", JSONArray().apply {
+                    messages.forEach { m ->
+                        /**
+                         * **多模态消息**（2026-11-06 加）。
+                         *
+                         * 有图片时按 OpenAI 兼容格式发 content 数组：
+                         * ```json
+                         * [{"type":"text","text":"…"},
+                         *  {"type":"image_url","image_url":{"url":"data:image/png;base64,…"}}]
+                         * ```
+                         * 用于识别学习通图形验证码。
+                         */
+                        if (m.imageBase64 != null) {
+                            put(
+                                JSONObject().put("role", m.role).put(
+                                    "content",
+                                    JSONArray()
+                                        .put(
+                                            JSONObject()
+                                                .put("type", "text")
+                                                .put("text", m.content),
+                                        )
+                                        .put(
+                                            JSONObject()
+                                                .put("type", "image_url")
+                                                .put(
+                                                    "image_url",
+                                                    JSONObject().put(
+                                                        "url",
+                                                        "data:${m.imageMime};base64,${m.imageBase64}",
+                                                    ),
+                                                ),
+                                        ),
+                                ),
+                            )
+                        } else {
+                            put(JSONObject().put("role", m.role).put("content", m.content))
+                        }
+                    }
+                })
+                if (maxTokens != null) put("max_tokens", maxTokens)
+                if (jsonMode) put("response_format", JSONObject().put("type", "json_object"))
+                // 关思考：思考型模型默认会把内容写进 reasoning_content，content 就空了。
+                // ⚠️ **不同厂商的参数名不一样**（实测 2026-11-04）：
+                //   - 百炼（dashscope）：`enable_thinking: false`（顶层布尔）
+                //   - 其它（商汤/智谱等）：`thinking: {type: "disabled"}`
+                if (isThinkingModel(cfg.model, cfg)) {
+                    if (usesEnableThinking(cfg)) {
+                        put("enable_thinking", false)
+                    } else {
+                        put("thinking", JSONObject().put("type", "disabled"))
+                    }
+                }
+            }
+
+            conn = (URL(cfg.normalizedBase + "/chat/completions").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = cfg.timeoutMs.coerceAtMost(30_000)
+                readTimeout = cfg.timeoutMs
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                if (cfg.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${cfg.apiKey}")
+                }
+            }
+
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+
+            val code = conn.responseCode
+            val latency = System.currentTimeMillis() - started
+            val body = readBody(conn, code)
+
+            if (code !in 200..299) {
+                return LlmResult.Err(
+                    kind = kindOf(code),
+                    message = friendly(code, body),
+                    httpCode = code,
+                    latencyMs = latency,
+                    bodySnippet = body.take(300),
+                )
+            }
+
+            val root = runCatching { JSONObject(body) }.getOrNull()
+                ?: return LlmResult.Err(
+                    LlmErrorKind.Parse, "响应不是 JSON", code, latency, body.take(300),
+                )
+
+            val message = root.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+            val content = message?.optString("content")?.takeIf { it.isNotEmpty() }
+                // 思考型模型：内容可能落在 reasoning_content（实测商汤的 glm-5.2 会这样）
+                ?: message?.optString("reasoning_content")?.takeIf { it.isNotEmpty() }
+                ?: return LlmResult.Err(
+                    LlmErrorKind.Parse, "响应里没有 choices[0].message.content", code, latency, body.take(300),
+                )
+
+            val usage = root.optJSONObject("usage")
+            return LlmResult.Ok(
+                content = content,
+                promptTokens = usage?.optInt("prompt_tokens") ?: 0,
+                completionTokens = usage?.optInt("completion_tokens") ?: 0,
+                latencyMs = latency,
+                usedJsonMode = jsonMode,
+            )
+        } catch (e: SocketTimeoutException) {
+            return LlmResult.Err(LlmErrorKind.Timeout, "请求超时（${cfg.timeoutMs}ms）", latencyMs = elapsed(started))
+        } catch (e: UnknownHostException) {
+            return LlmResult.Err(LlmErrorKind.Network, "域名解析失败：${e.message}", latencyMs = elapsed(started))
+        } catch (e: Exception) {
+            return LlmResult.Err(
+                LlmErrorKind.Network,
+                (e.message ?: e.javaClass.simpleName).take(200),
+                latencyMs = elapsed(started),
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun readBody(conn: HttpURLConnection, code: Int): String = try {
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        stream?.bufferedReader()?.use(BufferedReader::readText) ?: ""
+    } catch (_: Exception) {
+        ""
+    }
+
+    private fun elapsed(started: Long) = System.currentTimeMillis() - started
+
+    private fun backoffMs(attempt: Int): Long = (500L shl (attempt - 1)).coerceAtMost(8_000L)
+
+    private fun kindOf(code: Int): LlmErrorKind = when (code) {
+        401, 403 -> LlmErrorKind.Unauthorized
+        429 -> LlmErrorKind.RateLimited
+        in 400..499 -> LlmErrorKind.BadRequest
+        in 500..599 -> LlmErrorKind.ServerError
+        else -> LlmErrorKind.Unknown
+    }
+
+    private fun friendly(code: Int, body: String): String {
+        // 尽量把厂商返回的 error.message 抠出来，方便用户看懂
+        val detail = runCatching {
+            JSONObject(body).optJSONObject("error")?.optString("message")
+                ?: JSONObject(body).optString("message")
+                ?: JSONObject(body).optString("msg")
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+
+        val head = when (code) {
+            401, 403 -> "Key 无效或没有权限"
+            429 -> "被限流了，歇一会儿再试"
+            in 400..499 -> "请求被拒绝"
+            in 500..599 -> "服务端错误"
+            else -> "HTTP $code"
+        }
+        return if (detail != null) "$head：$detail" else "$head（HTTP $code）"
+    }
+}
+
+/** 这些错误值得重试；4xx（除 429）重试没意义。 */
+fun LlmErrorKind.isRetryable(): Boolean = when (this) {
+    LlmErrorKind.Network, LlmErrorKind.Timeout, LlmErrorKind.ServerError, LlmErrorKind.RateLimited -> true
+    else -> false
+}

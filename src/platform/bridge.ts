@@ -1,0 +1,135 @@
+/**
+ * 平台桥：注入脚本 ↔ 宿主。
+ *
+ * 两种宿主：
+ * 1) Android 壳：WebView 通过 addJavascriptInterface 暴露 `window.XXT`；
+ *    - `report(json)`：注入脚本 → 宿主（上报）
+ *    - `call(cmd, arg)`：宿主 → 注入脚本（命令，M2.4 起需要）
+ * 2) 浏览器油猴：只打 console。
+ *
+ * 安全性：`call` 只暴露**白名单命令**，宿主不能注入任意 JS 执行。
+ */
+
+interface XxtBridge {
+  report?: (json: string) => void;
+  call?: (cmd: string, arg: string) => void;
+}
+
+function bridge(): XxtBridge | undefined {
+  const w = window as unknown as { XXT?: XxtBridge };
+  return w.XXT;
+}
+
+export function hasBridge(): boolean {
+  return typeof bridge()?.report === "function";
+}
+
+/** 宿主能不能下发命令（Android 壳支持）。 */
+export function canCall(): boolean {
+  return typeof bridge()?.call === "function";
+}
+
+export interface BridgeMessage {
+  kind:
+    | "loaded"
+    | "probe"
+    | "log"
+    | "error"
+    | "paper"
+    | "filled"
+    | "submitted"
+    | "captcha"
+    | "shuakeCourses"
+    | "shuakeChapters"
+    | "shuakeTasks"
+    | "shuakeSpeed"
+    | "shuakeNext"
+    | "shuakeScroll"
+    /** 「交完还能不能改」的探测结果（2026-11-04）。 */
+    | "modifiable"
+    /** 学习通图形验证码的图片（base64），2026-11-06 加。 */
+    | "verifyCaptchaImage"
+    /** 验证码已提交，等跳转（2026-11-06）。 */
+    | "verifyCaptchaSubmitted"
+    /** 当前页面结构 dump（2026-11-06 诊断用）。 */
+    | "pageDump";
+  [key: string]: unknown;
+}
+
+/** 发一条上报。任何异常都不允许影响页面本身。 */
+export function report(msg: BridgeMessage): void {
+  const b = bridge();
+  if (typeof b?.report !== "function") return;
+  try {
+    b.report(JSON.stringify(msg));
+  } catch {
+    // 上报失败绝不能打断页面
+  }
+}
+
+export function reportLog(level: "debug" | "info" | "warn" | "error", message: string): void {
+  if (hasBridge()) {
+    report({ kind: "log", level, msg: message });
+  } else if (level !== "debug") {
+    console.log(`[xxt_auto][${level}] ${message}`);
+  }
+}
+
+// ── 命令通道 ─────────────────────────────────────────────
+
+export type CommandHandler = (arg: unknown) => void | Promise<void>;
+
+const handlers = new Map<string, CommandHandler>();
+
+/** 注册一个命令（宿主通过 `call(cmd, argJson)` 触发）。 */
+export function registerCommand(name: string, fn: CommandHandler): void {
+  handlers.set(name, fn);
+}
+
+/**
+ * 接收宿主的命令调用。
+ *
+ * ⚠️ `addJavascriptInterface` 暴露的对象**任何页面都能调**，
+ * 所以这里必须有白名单：未知命令直接忽略，且参数当不可信输入处理。
+ */
+export function dispatchCommand(cmd: string, argJson: string): void {
+  const fn = handlers.get(cmd);
+  if (!fn) {
+    reportLog("warn", `未知命令被忽略：${cmd}`);
+    return;
+  }
+  let arg: unknown = null;
+  try {
+    // ⚠️ 去掉可能的 UTF-8 BOM（Windows 写文件常带 BOM，会让 JSON.parse 直接失败）
+    const cleaned = argJson.replace(/^\uFEFF/, "").trim();
+    arg = cleaned ? JSON.parse(cleaned) : null;
+  } catch {
+    reportLog("warn", `命令 ${cmd} 的参数不是合法 JSON`);
+    return;
+  }
+  try {
+    const r = fn(arg);
+    if (r instanceof Promise) {
+      r.catch((e: unknown) => {
+        report({ kind: "error", msg: `命令 ${cmd} 失败：${e instanceof Error ? e.message : String(e)}` });
+      });
+    }
+  } catch (e) {
+    report({ kind: "error", msg: `命令 ${cmd} 异常：${e instanceof Error ? e.message : String(e)}` });
+  }
+}
+
+/**
+ * 把命令处理器挂到 window 上。
+ *
+ * 两处都要挂：
+ *  - `XXT.call`：Android 壳的 `addJavascriptInterface` 转发到这里；
+ *  - `__xxtDispatch`：宿主直接调（也方便 CDP 调试）。
+ */
+export function installCommandBridge(): void {
+  const w = window as unknown as { XXT?: XxtBridge; __xxtDispatch?: (c: string, a: string) => void };
+  w.__xxtDispatch = (cmd: string, arg: string) => dispatchCommand(cmd, arg);
+  if (!w.XXT) return;
+  if (typeof w.XXT.call === "function") return; // 宿主已实现
+  w.XXT.call = (cmd: string, arg: string) => dispatchCommand(cmd, arg);
+}

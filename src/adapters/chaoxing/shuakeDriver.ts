@@ -1,0 +1,287 @@
+/**
+ * 刷课驱动（adapter 层）。
+ *
+ * ⚠️ **铁律 5：只做"页面内等价于人工点击"的操作。**
+ *    - 不调用 /multimedia/log 等进度上报接口；
+ *    - 不伪造播放时长；
+ *    - 只做「把倍速调到 16x」+「让它继续播」+「播完点下一节」——
+ *      这些都是人工能做到、页面自己会正常上报进度的操作。
+ *
+ * （《木金网课助手》1.15M 安装量的做法也是这样：只设倍速，不伪造上报。）
+ */
+
+import { SPEED_OPTIONS, DEFAULT_SPEED } from "./shuake";
+
+export interface SpeedState {
+  /** 当前倍速。 */
+  rate: number;
+  /** 页面上是否有倍速控件。 */
+  hasControl: boolean;
+  /** video 元素数。 */
+  videoCount: number;
+  /** 是否有正在播放的视频。 */
+  playing: boolean;
+  /** 视频当前进度（秒）。 */
+  currentTime: number;
+  /** 视频总时长（秒）。 */
+  duration: number;
+  /** 文档类任务（无 video，靠翻页）。 */
+  isDocument: boolean;
+}
+
+/**
+ * **递归收集 document + 所有同源 iframe 里的文档**（2026-11-07 加）。
+ *
+ * 学习通的视频/倍速控件**都在 iframe 里**（`ananas/modules/video/index.html`），
+ * 只扫顶层 document 会全部落空 —— 真机几十次日志都是 `video 0 个`。
+ */
+function allDocs(doc: Document, depth = 0): Document[] {
+  if (depth > 4) return [doc];
+  const out: Document[] = [doc];
+  let frames: HTMLIFrameElement[] = [];
+  try {
+    frames = Array.from(doc.querySelectorAll("iframe")) as HTMLIFrameElement[];
+  } catch {
+    return out;
+  }
+  for (const f of frames) {
+    try {
+      const inner = f.contentDocument;
+      if (inner) out.push(...allDocs(inner, depth + 1));
+    } catch {
+      /* 跨域 iframe 读不到，跳过 */
+    }
+  }
+  return out;
+}
+
+/** 在 document 及其所有同源 iframe 里查 CSS 选择器。 */
+function queryAllDeep(doc: Document, selector: string): Element[] {
+  const out: Element[] = [];
+  for (const d of allDocs(doc)) {
+    try {
+      out.push(...Array.from(d.querySelectorAll(selector)));
+    } catch {
+      /* 单个选择器坏掉不影响其它层 */
+    }
+  }
+  return out;
+}
+
+/**
+ * **页面里所有 video 元素 —— 包括 iframe 内部的**（2026-11-07 重写，刷课关键）。
+ *
+ * ## 为什么原来永远拿不到视频
+ *
+ * 学习通的视频**不在顶层 DOM 里**，而在一个 iframe 中：
+ *
+ * ```
+ * https://mooc1.chaoxing.com/ananas/modules/video/index.html   ← 视频模块
+ *   └── <video>   ← 真正的播放器住在这里
+ * ```
+ *
+ * 原来 `doc.querySelectorAll("video")` 只扫**顶层 document**，
+ * 永远返回 0 个 —— 真机日志几十次都是 `video 0 个`，
+ * 于是倍速设置、播放控制、进度读取**全部无效**。
+ */
+function videos(doc: Document): HTMLVideoElement[] {
+  return queryAllDeep(doc, "video") as HTMLVideoElement[];
+}
+
+/**
+ * 设置倍速。
+ *
+ * 两条路（和木金一样都做）：
+ *  1. 点页面自己的倍速控件（`.speedList [rate="16"]`）—— 这样页面内部状态也一致；
+ *  2. 直接设 `video.playbackRate` —— 保证真的生效。
+ */
+export function setSpeed(doc: Document, rate: number): SpeedState {
+  const target = SPEED_OPTIONS.includes(rate) ? rate : DEFAULT_SPEED;
+  const vs = videos(doc);
+
+  /**
+   * ⚠️ **只在真的需要时才点控件 / 设 playbackRate**（2026-11-04 修）。
+   *
+   * 自动推进循环每 3 秒跑一轮，如果每轮都无脑点一次倍速控件：
+   *  - 会往页面的交互日志里刷一堆无意义的点击（实测累积到 10+ 次）；
+   *  - 真学习通页面上反复点倍速可能触发它自己的状态处理（抖一下/重新缓冲）。
+   *
+   * 所以先看当前值 —— 已经对了就什么都不做。
+   */
+  let hasControl = false;
+  const first = vs[0];
+  const alreadyOk =
+    vs.length > 0 &&
+    first !== undefined &&
+    Math.abs((first.playbackRate ?? 1) - target) < 0.001;
+  /**
+   * ⚠️ 倍速控件也在 iframe 里 —— 用 `queryAllDeep` 而不是 `doc.querySelectorAll`。
+   */
+  const controlExists = queryAllDeep(doc, ".speedList [rate]").length > 0;
+
+  if (!alreadyOk || !controlExists) {
+    // 1) 点页面控件（让页面内部状态也一致）
+    const ctrls = queryAllDeep(
+      doc,
+      `.speedList [rate="${target}"], .speedList [data-rate="${target}"], [speed="${target}"]`,
+    );
+    ctrls.forEach((el) => {
+      hasControl = true;
+      try {
+        (el as HTMLElement).click();
+      } catch {
+        // ignore
+      }
+    });
+
+    // 2) 直接设 video.playbackRate（保证真的生效）
+    for (const v of vs) {
+      try {
+        v.playbackRate = target;
+        v.defaultPlaybackRate = target;
+      } catch {
+        // ignore
+      }
+    }
+  } else {
+    hasControl = controlExists;
+  }
+
+  const playing = vs.some((v) => !v.paused && !v.ended && v.readyState > 0);
+  const f = vs[0];
+  return {
+    rate: f ? f.playbackRate : target,
+    hasControl,
+    videoCount: vs.length,
+    playing,
+    currentTime: f ? Math.round(f.currentTime) : 0,
+    duration: f && Number.isFinite(f.duration) ? Math.round(f.duration) : 0,
+    isDocument: vs.length === 0,
+  };
+}
+
+/** 当前倍速状态（不改任何东西）。 */
+export function readSpeed(doc: Document): SpeedState {
+  const vs = videos(doc);
+  const first = vs[0];
+  return {
+    rate: first ? first.playbackRate : 1,
+    hasControl: queryAllDeep(doc, ".speedList [rate]").length > 0,
+    videoCount: vs.length,
+    playing: vs.some((v) => !v.paused && !v.ended && v.readyState > 0),
+    currentTime: first ? Math.round(first.currentTime) : 0,
+    duration: first && Number.isFinite(first.duration) ? Math.round(first.duration) : 0,
+    isDocument: vs.length === 0,
+  };
+}
+
+/**
+ * 让视频继续播放（有些页面默认暂停）。
+ * 只调 `play()` / 设 `muted`，不伪造任何进度。
+ *
+ * ⚠️ **2026-11-08 修「autoTick 一直 playing=false」**：
+ *  - WebView 83 里**非静音视频自动播放会被拒**（需要用户手势），
+ *    原实现直接 `v.play()` 并把 Promise 拒绝**静默吞掉**，还 `any=true` 假装成功；
+ *  - 现在先 `v.muted = true`（静音播放是浏览器允许自动播放的标准条件），
+ *    再 `play()`，并把拒绝原因打出来，不再假装成功。
+ *
+ * 边界：静音只是让视频能播，不改播放时长、不伪造上报，符合铁律 5。
+ */
+export function ensurePlaying(doc: Document): boolean {
+  const vs = videos(doc);
+  let any = false;
+  for (const v of vs) {
+    try {
+      if (v.paused) {
+        /** 静音是 WebView 允许自动播放的前提；不动 volume（用户后续可自己调）。 */
+        try { v.muted = true; } catch { /* ignore */ }
+        const p = v.play();
+        if (p && typeof (p as Promise<void>).catch === "function") {
+          (p as Promise<void>).catch((e: unknown) => {
+            try {
+              // 让宿主能看到真实拒绝原因，而不是静默失败
+              (window as unknown as { console?: { warn?: (...a: unknown[]) => void } })
+                .console?.warn?.("[xxt_auto] play() 被拒绝：", e);
+            } catch { /* ignore */ }
+          });
+        }
+        any = true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return any;
+}
+
+/**
+ * 找"下一节/下一章节"按钮并点它。
+ *
+ * 只点页面上**人能看见**的按钮（按 aria-label / 文本 / 常见 class 找）。
+ * 找不到就返回 false（交回给用户）。
+ */
+export function clickNext(doc: Document): boolean {
+  const candidates = [
+    'a[aria-label*="下一"], button[aria-label*="下一"]',
+    'a[title*="下一"], button[title*="下一"]',
+    ".nextChapter, .next_chapter, .nextLesson",
+    // ⚠️ 注意：**不要**在这里写 `a:contains("下一节")` ——
+    //    `:contains` 不是标准 CSS 选择器，querySelectorAll 会直接抛异常。
+    //    （之前有一行这种写法，靠 try-catch 兜住了，但那一路选择器等于白写。
+    //     "按文本找"在下面单独做了，见 texts 那段。）
+  ];
+  for (const sel of candidates) {
+    let els: NodeListOf<Element>;
+    try {
+      els = doc.querySelectorAll(sel);
+    } catch {
+      continue;
+    }
+    for (const el of Array.from(els)) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue; // 不可见
+      try {
+        (el as HTMLElement).click();
+        return true;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  // 退一步：按文本找
+  const texts = ["下一节", "下一章", "继续学习", "下一知识点"];
+  for (const t of texts) {
+    const all = queryAllDeep(doc, "a, button, span, div");
+    for (const el of all) {
+      const own = Array.from(el.childNodes)
+        .filter((n) => n.nodeType === 3)
+        .map((n) => n.textContent ?? "")
+        .join("")
+        .trim();
+      // 用**直接文本**匹配，避免把整个容器的拼接文本当按钮
+      const label = own || (el.children.length === 0 ? (el.textContent ?? "").trim() : "");
+      if (label !== t) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      try {
+        (el as HTMLElement).click();
+        return true;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 文档类任务：往下滚（等价于人工往下读）。
+ * 返回是否滚了。
+ */
+export function scrollDocument(doc: Document, ratio = 0.9): boolean {
+  const scroller =
+    doc.querySelector("#content, .content, .document, .doc-content") ?? doc.scrollingElement ?? doc.body;
+  const before = scroller.scrollTop;
+  scroller.scrollTop = Math.round(scroller.scrollHeight * ratio);
+  return scroller.scrollTop !== before;
+}

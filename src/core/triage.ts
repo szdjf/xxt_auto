@@ -1,0 +1,190 @@
+/**
+ * 题型分流（纯逻辑，无站点耦合）。
+ *
+ * 放在 core 层：它是**领域规则**，不属于任何站点。adapter 只负责把页面的东西
+ * 翻译成这里的 `RawQuestion`，判定逻辑在这里做（所以能单测）。
+ *
+ * 规则（对应《需求文档》FR-07）：
+ *  - 能自动完成的：单选、多选、判断、填空（纯文本填空）
+ *  - 必须人工的：简答/论述/计算（要写长文）、图片题（看不清）、未知题型
+ *
+ * 铁律：**宁可标"需人工"，也不猜**。
+ */
+
+/** 页面解析出来的原始题目（站点无关）。 */
+export interface RawQuestion {
+  qid: string;
+  /** 页面给出的题型码：0 单选 / 1 多选 / 2 填空 / 3 判断 / 4 简答（实测）。 */
+  typeCode?: string;
+  /** 页面上的题型标题文本，如「1. 单选题」。用于 typeCode 缺失时兜底。 */
+  typeText?: string;
+  stem: string;
+  /** 选项：value 是页面实际标识值（A / true），label 是给人看的文本。 */
+  options?: Array<{ value: string; label: string }>;
+  /** 填空个数。 */
+  blanks?: number;
+  /** 题干里有图片 → 需人工。 */
+  hasImage?: boolean;
+  /** 分值。 */
+  score?: number;
+}
+
+export type TriageVerdict = "auto" | "manual";
+
+export interface TriageResult {
+  qid: string;
+  type: string;
+  verdict: TriageVerdict;
+  /** 人工处理的原因（verdict=manual 时有值）。 */
+  reason?: string;
+}
+
+/** 从题型标题文本里认题型（typeCode 缺失或不可信时兜底）。 */
+export function typeFromText(text: string | undefined): string | null {
+  if (!text) return null;
+  const t = text.replace(/\s+/g, "");
+  if (t.includes("单选")) return "single";
+  if (t.includes("多选")) return "multiple";
+  if (t.includes("判断")) return "judge";
+  if (t.includes("填空")) return "blank";
+  if (t.includes("简答")) return "short";
+  if (t.includes("论述")) return "short";
+  if (t.includes("计算")) return "calc";
+  if (t.includes("材料")) return "short";
+  return null;
+}
+
+/** 题型码 → 归一化题型。实测映射见《开发文档》§6.2。 */
+export function typeFromCode(code: string | undefined): string | null {
+  switch ((code ?? "").trim()) {
+    case "0":
+      return "single";
+    case "1":
+      return "multiple";
+    case "2":
+      return "blank";
+    case "3":
+      return "judge";
+    case "4":
+      return "short";
+    default:
+      return null;
+  }
+}
+
+/**
+ * 判定一道题能不能自动作答。
+ *
+ * 关键点：
+ *  - **类型码优先，文本兜底**（实测题型码可靠，但老页面可能没有）
+ *  - **图片题一律人工**（就算它是单选题，题干是图我也读不懂 → 让模型猜没有意义）
+ *  - **填空数量不明 → 人工**（不知道有几空，写回去会错位）
+ *  - **多选/单选没有选项 → 人工**（没有选项无从下手）
+ */
+export function triage(q: RawQuestion): TriageResult {
+  const type = typeFromCode(q.typeCode) ?? typeFromText(q.typeText) ?? "unknown";
+
+  if (type === "unknown") {
+    return { qid: q.qid, type, verdict: "manual", reason: "认不出题型" };
+  }
+  if (q.hasImage) {
+    return { qid: q.qid, type, verdict: "manual", reason: "题干里有图片" };
+  }
+  // 题干读不到（纯图片题常见：题干就是一张图，文本为空）→ 人工
+  if (!q.stem || q.stem.trim().length === 0) {
+    return { qid: q.qid, type, verdict: "manual", reason: "读不到题干文字" };
+  }
+  if (type === "short" || type === "calc") {
+    return { qid: q.qid, type, verdict: "manual", reason: "要写长篇内容" };
+  }
+  if (type === "blank") {
+    if (!q.blanks || q.blanks <= 0) {
+      return { qid: q.qid, type, verdict: "manual", reason: "不清楚有几空" };
+    }
+    return { qid: q.qid, type, verdict: "auto" };
+  }
+  if (type === "single" || type === "multiple" || type === "judge") {
+    if (!q.options || q.options.length === 0) {
+      return { qid: q.qid, type, verdict: "manual", reason: "没解析到选项" };
+    }
+    return { qid: q.qid, type, verdict: "auto" };
+  }
+  return { qid: q.qid, type, verdict: "manual", reason: "未知题型" };
+}
+
+/** 一份作业的分流汇总。 */
+export interface TriageSummary {
+  total: number;
+  auto: number;
+  manual: number;
+  /** 按题型统计（题型 → 题数），只包含解析出来的。 */
+  byType: Record<string, number>;
+  results: TriageResult[];
+}
+
+export function summarize(items: TriageResult[]): TriageSummary {
+  const byType: Record<string, number> = {};
+  let auto = 0;
+  for (const r of items) {
+    byType[r.type] = (byType[r.type] ?? 0) + 1;
+    if (r.verdict === "auto") auto += 1;
+  }
+  return {
+    total: items.length,
+    auto,
+    manual: items.length - auto,
+    byType,
+    results: items,
+  };
+}
+
+/**
+ * 从作业详情页的「共包含N道题目，其中X题Y道」文本里读题型构成。
+ *
+ * 形如：`共包含9道题目，其中单选题6道，多选题3道。`
+ * → `{ single: 6, multiple: 3, __total: 9 }`
+ *
+ * 用途：**在进答题页之前就能知道这份作业能不能自动做**（FR-07）。
+ */
+export function parseTypeSummary(text: string | null | undefined): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!text) return out;
+  const m = text.match(/共包含\s*(\d+)\s*道题目[，,]\s*其中(.*)/);
+  if (!m) return out;
+  const total = Number(m[1]);
+  if (Number.isFinite(total) && total > 0) out.__total = total;
+
+  const rest = m[2] ?? "";
+  const re = /([一-龥A-Za-z]+?题)\s*(\d+)\s*道/g;
+  let hit: RegExpExecArray | null;
+  while ((hit = re.exec(rest)) !== null) {
+    const label = hit[1];
+    const n = Number(hit[2]);
+    const t = typeFromText(label);
+    if (t && Number.isFinite(n)) out[t] = (out[t] ?? 0) + n;
+  }
+  return out;
+}
+
+/**
+ * **仅凭题型构成**估算这份作业里"多少题能自动做"。
+ *
+ * 规则（与 `triage()` 一致，只是没有具体题目时按题型推）：
+ *  - 单选/多选/判断 → 能自动
+ *  - 填空 → **保守算人工**：只知道有填空题，不知道每题几空
+ *  - 简答/论述/计算 → 人工
+ *
+ * 用途：详情页阶段就能给出结论，用户不用逐题点进去。
+ * 这只是一个**估算**，具体题目进答题页后仍以 `triage()` 为准。
+ */
+export function estimateFromTypeSummary(summary: Record<string, number>): {
+  auto: number;
+  manual: number;
+  total: number;
+} {
+  const total = summary.__total ?? 0;
+  const auto =
+    (summary.single ?? 0) + (summary.multiple ?? 0) + (summary.judge ?? 0);
+  const manual = Math.max(0, total - auto);
+  return { auto, manual, total };
+}
