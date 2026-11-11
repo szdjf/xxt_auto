@@ -2758,9 +2758,23 @@ function boot(): void {
           const ok = clickNext(document);
           action = ok ? "已点下一节" : "播完了但找不到下一节";
           if (!ok) {
-            // 找不到下一节 → 停下来，别空转
-            reportLog("warn", "这一节播完了，但页面上找不到「下一节」——自动刷课已停止");
-            stopAuto();
+            /**
+             * **原生注入页没有「下一节」按钮 → 交宿主切章**（2026-11-11 加）。
+             *
+             * NATIVE 路线（loadDataWithBaseURL 注入）的页面只有任务卡本体，
+             * 没有外层章节导航，`clickNext()` 永远点不到 ——
+             * 原来这里直接 `stopAuto()`，会把 sessionStorage 里的自动开关
+             * 一并清掉，宿主切到下一章后脚本也不再恢复推进，
+             * 自动刷课就断在第一章之后。
+             *
+             * 现在改成上报 `shuakeNeedNext`，由宿主在自己维护的章节列表里
+             * 选下一章并重新走打开流程（与手点章节同一条路径；宿主侧 20s 防抖）。
+             * ⚠️ **不 stopAuto**：auto 标记留在 sessionStorage，
+             *    下一章注入后脚本自动恢复推进。
+             * ⚠️ 仍是页面级操作（真实打开下一章），不伪造进度上报（铁律 5）。
+             */
+            report({ kind: "shuakeNeedNext" });
+            reportLog("warn", "这一节播完了，页面上没有「下一节」按钮 —— 交由宿主切下一章");
           }
         }
       } else if (!st.playing) {

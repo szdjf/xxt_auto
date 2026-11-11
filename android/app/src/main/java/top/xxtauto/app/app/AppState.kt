@@ -246,6 +246,16 @@ class AppState {
      */
     var onSkipEmptyChapter: (() -> Unit)? = null
 
+    /**
+     * **播完宿主切下一章**（2026-11-11 加）。
+     *
+     * NATIVE 注入页没有「下一节」按钮，页面脚本上报 `shuakeNeedNext`（自动播完）
+     * 或 `shuakeNext ok=false`（手动按跳下一节）后，由宿主在自己维护的
+     * 章节列表里选下一章、重新走打开流程。
+     * （AppState 不该直接碰 WebView，具体打开逻辑挂在 MainActivity。）
+     */
+    var onShuakeAutoAdvance: ((top.xxtauto.app.shuake.ShuakeChapter) -> Unit)? = null
+
     /** 用户主动选择"用学习通网页登录"时置位，绕过自绘登录页。 */
     var showWebLogin by mutableStateOf(false)
 
@@ -1076,8 +1086,24 @@ class AppState {
             "shuakeTasks" -> onShuakeTasks(obj)
             "shuakeSpeed" -> onShuakeSpeed(obj)
             "shuakeNext" -> {
-                addLog("shuake", "info", if (obj.optBoolean("ok", false)) "已点下一节" else "没找到下一节按钮")
+                val ok = obj.optBoolean("ok", false)
+                addLog("shuake", "info", if (ok) "已点下一节" else "没找到下一节按钮")
+                /**
+                 * **页面点不到「下一节」→ 宿主接管**（2026-11-11 加）。
+                 *
+                 * NATIVE 注入页只有任务卡本体、没有章节导航，手动按「跳下一节」
+                 * 在那种页面上原本是静默无效的。宿主直接切下一章（3s 防抖）。
+                 */
+                if (!ok) onShuakeNeedNext(source = "manual", debounceMs = 3_000L)
             }
+            /**
+             * **播完了但页面没有「下一节」按钮**（2026-11-11 加）。
+             *
+             * NATIVE 路线注入页没有外层章节导航，自动推进播完后
+             * `clickNext()` 必然失败 —— 宿主接管切章。20s 防抖：
+             * 切章本身要过 RateGate（最多 ~14s），旧页面的 8 秒重试可能追上来。
+             */
+            "shuakeNeedNext" -> onShuakeNeedNext(source = "auto", debounceMs = 20_000L)
             "shuakeScroll" -> Unit
 
             /**
@@ -1474,6 +1500,41 @@ class AppState {
          * 交给宿主执行（`onOpenTaskCards` 钩子），因为 AppState 不该直接碰 WebView。
          */
         onOpenTaskCards?.invoke()
+    }
+
+    /** 上次宿主切章的时间戳（防抖用，auto / manual 分开计）。 */
+    private var lastAutoNextAt = 0L
+    private var lastManualNextAt = 0L
+
+    /**
+     * **宿主切下一章**（2026-11-11 加）。
+     *
+     * 在自己维护的章节列表里选当前章节的下一章，交给 [onShuakeAutoAdvance]。
+     * 最后一章 → 自动刷课收尾完成。防抖防旧页面 8 秒重试导致跳章。
+     */
+    private fun onShuakeNeedNext(source: String, debounceMs: Long) {
+        val now = System.currentTimeMillis()
+        if (source == "auto") {
+            if (now - lastAutoNextAt < debounceMs) return
+            lastAutoNextAt = now
+        } else {
+            if (now - lastManualNextAt < debounceMs) return
+            lastManualNextAt = now
+        }
+        val chapters = shuake.chapters
+        val curId = shuake.selectedChapter?.chapterId
+        val idx = chapters.indexOfFirst { it.chapterId == curId }
+        val next = chapters.getOrNull(idx + 1)
+        if (next == null) {
+            addLog("shuake", "info", "已是最后一章 —— 自动刷课完成 ✅")
+            shuake.autoRunning = false
+            shuake.phase = "完成"
+            shuake.statusText = "本课程章节全部刷完"
+            return
+        }
+        addLog("shuake", "info", "宿主切下一章（$source）：${next.index} ${next.title}")
+        if (source == "auto") shuake.autoNextCount += 1
+        onShuakeAutoAdvance?.invoke(next)
     }
 
     private fun onShuakeSpeed(obj: JSONObject) {
