@@ -17,6 +17,11 @@ data class ShuakeCourse(
      * 用它请求才能拿到章节；自己拼参数会被服务端拒绝（「参数验证不通过」）。
      */
     val href: String = "",
+    /**
+     * **学期标签**（2026-11-12 加，课程按学期分组用）。
+     * 来自课程卡片里的 `20XX-20XX-?` 文本；空串 = 未分学期（归到最后一组）。
+     */
+    val term: String = "",
 )
 
 /** 一个章节。 */
@@ -189,8 +194,8 @@ class ShuakeState {
     /** 下次允许尝试 NATIVE 的时间戳（毫秒）。 */
     var nativeRetryAfter by mutableStateOf(0L)
 
-    /** 目标倍速（默认 16x）。 */
-    var speed by mutableStateOf(16)
+    /** 目标倍速（2026-11-12 改默认 2x：媒体层实测上限，见 SpeedPanel 注释）。 */
+    var speed by mutableStateOf(2)
     /** 当前页面的实际倍速。 */
     var currentRate by mutableStateOf(1.0)
     /** 是否有 video。 */

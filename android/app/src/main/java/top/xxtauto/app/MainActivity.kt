@@ -565,6 +565,19 @@ eadChaptersFromDom 读活的 DOM。
                 }
 
                 /**
+                 * **反爬验证页：也从页面取图**（2026-11-12 修「9010 循环」）。
+                 *
+                 * WebView 被 302 到 `processVerify.ac / antispiderShowVerify.ac` 时，
+                 * 校验码属于页面 img（processVerifyPng.ac）那套 session；
+                 * `shuakeCaptcha` 现在会优先 canvas 读页面自身 img（码与会话一致），
+                 * 所以在验证页上直接下发它即可 —— 弹窗图 = 页面图 = 服务端校验的码。
+                 */
+                (url.contains("processVerify") || url.contains("antispiderShowVerify")) &&
+                    state.shuake.phase == "等验证码" -> {
+                    shell.sendCommand("shuakeCaptcha", "{}")
+                }
+
+                /**
                  * **提交验证码后的收尾**（2026-11-05 修「提交验证码慢」）。
                  *
                  * 用户反馈：「提交验证码慢的问题」。

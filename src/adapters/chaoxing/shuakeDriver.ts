@@ -95,8 +95,28 @@ function videos(doc: Document): HTMLVideoElement[] {
  *  1. 点页面自己的倍速控件（`.speedList [rate="16"]`）—— 这样页面内部状态也一致；
  *  2. 直接设 `video.playbackRate` —— 保证真的生效。
  */
+/**
+ * **媒体层实测上限**（2026-11-12，CDP 对照实验）。
+ *
+ * ## 证据（真机小米，s2.cldisk.com CDN 源，各档 8~10s 采样）
+ *
+ * | 设 playbackRate | 实际有效速度 | 现象 |
+ * |---|---|---|
+ * | 1 | ~0.75–1.0x | 稳 |
+ * | 2 | ~2.0–2.15x | **稳，真实跑满** |
+ * | 4 | 停滞（paused=true） | 播放器放弃 |
+ * | 8/16 | 0.3–0.6x | 缓冲跟不上 → video.js 重建播放器，rate 回 1 |
+ *
+ * DOM 守卫能把 `playbackRate` 锁在 16（读回 16），但**解码器/带宽跟不上**，
+ * 实际进度仍按 ~1x 走，且高倍速反复触发播放器重建。
+ * 所以 >2x 的写入一律钳到 2x —— 这是这台设备媒体层的物理上限。
+ */
+export const MAX_MEDIA_SPEED = 2;
+
 export function setSpeed(doc: Document, rate: number): SpeedState {
-  const target = SPEED_OPTIONS.includes(rate) ? rate : DEFAULT_SPEED;
+  const wanted = SPEED_OPTIONS.includes(rate) ? rate : DEFAULT_SPEED;
+  /** >2x 钳到 2x（见 MAX_MEDIA_SPEED 注释的实测证据）。 */
+  const target = Math.min(wanted, MAX_MEDIA_SPEED);
   const vs = videos(doc);
 
   /**

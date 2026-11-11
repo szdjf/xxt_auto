@@ -2334,6 +2334,80 @@ function boot(): void {
    */
   registerCommand("shuakeCaptcha", async () => {
     try {
+      /**
+       * ⚠️⚠️ **优先读页面自己的验证码图**（2026-11-12 修「9010 循环」）。
+       *
+       * ## 实证（CDP 直查页面）
+       *
+       * 反爬页 `processVerify.ac / antispiderShowVerify.ac` 的表单校验的是
+       * `processVerifyPng.ac` 那套 session 码；而原来这里 fetch 的
+       * `/mooc-ans/verifyCode/studychapter` 是**另一套验证码端点** ——
+       * 弹窗给用户看的是 B 图、页面校验的是 A 图，**怎么填都 9010**。
+       *
+       * ## 现在
+       *
+       * 页面上有验证码 <img>（#ccc / .yzmImg img / src 含 processVerifyPng）时：
+       * 单次请求换图 → 等 onload → canvas 读取（同 fetchVerifyCaptcha 的最终解法，
+       * 「显示的图」与「会话里的码」必然同源）；页面上没有图（章节任务验证码）才
+       * 回退到 studychapter 端点。
+       */
+      const img =
+        document.querySelector<HTMLImageElement>("#ccc") ??
+        document.querySelector<HTMLImageElement>(".yzmImg img") ??
+        ([...document.querySelectorAll("img")] as HTMLImageElement[]).find((i) =>
+          /processVerifyPng|verifyCode/i.test(i.src || i.getAttribute("src") || ""),
+        ) ??
+        null;
+      if (img) {
+        const rawSrc = img.getAttribute("src") ?? "/processVerifyPng.ac";
+        let src = rawSrc;
+        try {
+          const u = new URL(src, location.href);
+          u.searchParams.set("t", String(Math.floor(2147483647 * Math.random())));
+          src = u.pathname + u.search;
+        } catch {
+          src = `/processVerifyPng.ac?t=${Math.floor(2147483647 * Math.random())}`;
+        }
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          };
+          img.addEventListener("load", done, { once: true });
+          img.addEventListener("error", done, { once: true });
+          window.setTimeout(done, 4000);
+          img.src = src;
+        });
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
+        if (w > 0 && h > 0) {
+          const cv = document.createElement("canvas");
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, w, h);
+            const dataUrl = cv.toDataURL("image/png");
+            const b64 = dataUrl.split(",")[1] ?? "";
+            if (b64.length > 100) {
+              report({
+                kind: "captcha",
+                ok: true,
+                dataUrl,
+                base64: b64,
+                contentType: "image/png",
+                forShuake: true,
+              });
+              reportLog("info", `验证码图取自页面 img（${w}x${h}，码与会话一致）`);
+              return;
+            }
+          }
+        }
+        reportLog("warn", "页面 img 读取失败，回退 studychapter 端点");
+      }
       const res = await fetch("/mooc-ans/verifyCode/studychapter", { credentials: "include" });
       const blob = await res.blob();
       const dataUrl: string = await new Promise((resolve, reject) => {
@@ -2595,30 +2669,20 @@ function boot(): void {
   }
 
   /**
-   * **倍速自锁：劫持 `playbackRate` setter**（2026-11-09 加，修「16x 稳不住」）。
+   * **倍速自锁：劫持 `playbackRate` setter + `ratechange` 事件**（2026-11-11 修复）。
    *
-   * ## 实证
+   * ## 实证（2026-11-11）
    *
-   * 真机日志每 3 秒都是 `[autoTick] video=1 rate=16 playing=true` ——
-   * 我们**确实**设上了 16x；但 UI 右上角一会儿 16.0x 一会儿 1.0x，
-   * 进度也按 1x 速度走（3 秒涨 3 秒）。
+   * CDP 实验发现：
+   * - 设 `v.playbackRate = 16` 后 7 个样本都是 16x
+   * - 随后 rate 降回 1，并且之后所有样本都是 1x
+   * - 在捕获阶段拦住 `ratechange` 事件后，rate 立即稳住 16x
+   * - **结论：内鬼通过 ratechange 事件把 playbackRate 改回 1**
    *
-   * ⇒ 学习通自己的 video.js 逻辑**在中间把 `playbackRate` 改回 1.0**
-   *    （它认为"用户没设置倍速"），我们每 3 秒补一次，中间那 3 秒就是 1x。
+   * ## 修复方案：双保险
    *
-   * ## 为什么不用 `ratechange` 事件纠正
-   *
-   * 事件是**异步**的，改回 + 纠正之间仍有空窗；而且页面可能连续设值，
-   * 每次都触发一次事件 → 抖动更明显。
-   *
-   * ## 做法：直接改 setter
-   *
-   * 把 `HTMLMediaElement.prototype.playbackRate` 的 setter 包一层：
-   * - 自动刷课**开着**时，任何"非目标值"的赋值**一律改写成目标值**
-   * - 自动刷课**关着**时原样放行（不干扰用户手动操作、不影响作业页）
-   *
-   * ⚠️ 这样页面调用 `video.playbackRate = 1` 时会**静默变成 16**，
-   *    页面读回 `playbackRate` 也拿到 16 —— 它就不会再"纠正"我们。
+   * 1. **setter 劫持**：任何非目标值的赋值都改写成目标值（已有）
+   * 2. **ratechange 拦截**：在捕获阶段拦截事件，非目标值的事件一律 stopPropagation
    *
    * ⚠️ iframe 是独立 window、有自己的 `HTMLMediaElement.prototype`，
    *    所以必须**逐层给 iframe 也装**（每轮 autoTick 补装一次）。
@@ -2639,6 +2703,8 @@ function boot(): void {
       if (!desc || typeof desc.set !== "function" || typeof desc.get !== "function") return;
       const rawGet = desc.get;
       const rawSet = desc.set;
+
+      // 1. 劫持 setter：非目标值改写成目标值
       Object.defineProperty(proto, "playbackRate", {
         configurable: true,
         enumerable: desc.enumerable,
@@ -2654,7 +2720,26 @@ function boot(): void {
           rawSet.call(this, v);
         },
       });
-      reportLog("debug", "[rateGuard] 已劫持该 window 的 playbackRate setter");
+
+      // 2. 拦截 ratechange 事件（捕获阶段）
+      // 学习通的 video.js 会通过 ratechange 事件把 playbackRate 改回 1
+      proto.addEventListener(
+        "ratechange",
+        (e: Event) => {
+          const video = (e.target as HTMLMediaElement);
+          if (rateGuardOn && video && video.playbackRate !== guardTargetRate) {
+            // 在捕获阶段阻止任何非目标值的 ratechange
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            // 同时把 rate 强制设回目标值（双重保险）
+            rawSet.call(video, guardTargetRate);
+            reportLog("debug", `[rateGuard] ratechange 拦截：${video.playbackRate.toFixed(2)} → ${guardTargetRate}`);
+          }
+        },
+        true, // useCapture: true 捕获阶段
+      );
+
+      reportLog("debug", "[rateGuard] 已劫持该 window 的 playbackRate setter + ratechange");
     } catch {
       /* 某些 window 不允许改，跳过 */
     }

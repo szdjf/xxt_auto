@@ -29,6 +29,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -373,14 +374,55 @@ fun ShuakeScreen(
                      * 用下标做前缀是因为它天然唯一，且列表顺序变化时 Compose
                      * 仍能按新位置正确复用/移动条目。
                      */
-                    itemsIndexed(
-                        state.courses,
-                        key = { index, c -> "$index-${c.courseId}" },
-                    ) { _, c ->
-                        CourseRow(
-                            c = c,
-                            isFailed = failedCourse?.courseId == c.courseId,
-                        ) { onSelectCourse(c) }
+                    /**
+                     * **按学期分组**（2026-11-12 加）。
+                     *
+                     * 课程卡片里带 `20XX-20XX-?` 学期文本（ShuakeCourse.term），
+                     * 按出现顺序分组渲染；无学期标签的归「其他学期」放最后。
+                     * key 保留 "下标 + courseId" 规则，前面再拼学期避免跨组撞 key。
+                     * （LazyListScope 不是 Composable 上下文，不能 remember ——
+                     *   24 门课的分组开销可忽略，直接算。）
+                     */
+                    val termGroups = run {
+                        val ordered = LinkedHashMap<String, MutableList<ShuakeCourse>>()
+                        val noTerm = mutableListOf<ShuakeCourse>()
+                        for (c in state.courses) {
+                            val t = c.term.trim()
+                            if (t.isEmpty()) noTerm.add(c)
+                            else ordered.getOrPut(t) { mutableListOf() }.add(c)
+                        }
+                        buildList {
+                            ordered.forEach { (term, list) -> add(term to list) }
+                            if (noTerm.isNotEmpty()) add("其他学期" to noTerm)
+                        }
+                    }
+                    termGroups.forEach { (term, list) ->
+                        item(key = "termheader_$term") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(top = 4.dp),
+                            ) {
+                                Text(
+                                    "$term · ${list.size} 门",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                HorizontalDivider(
+                                    thickness = 1.dp,
+                                    color = MaterialTheme.xxt.outlinePink,
+                                )
+                            }
+                        }
+                        itemsIndexed(
+                            list,
+                            key = { index, c -> "${term}_$index-${c.courseId}" },
+                        ) { _, c ->
+                            CourseRow(
+                                c = c,
+                                isFailed = failedCourse?.courseId == c.courseId,
+                            ) { onSelectCourse(c) }
+                        }
                     }
                 }
             }
@@ -864,8 +906,10 @@ private fun SpeedPanel(
 ) {
     Column(Modifier.padding(horizontal = XxtDimens.spaceMd)) {
         // 倍速 chip
+        // ⚠️ 只留 1x/2x（2026-11-12）：CDP 实测本机媒体层 >2x 必缓冲停滞
+        //    （4x 播放器放弃、8/16x 触发重建后 rate 回 1，实际速度反而 <1x）。
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(1, 2, 4, 8, 16).forEach { s ->
+            listOf(1, 2).forEach { s ->
                 FilterChip(
                     selected = state.speed == s,
                     onClick = {
