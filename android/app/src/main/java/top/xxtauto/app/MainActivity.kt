@@ -171,6 +171,105 @@ eadChaptersFromDom 读活的 DOM。
         return base.copy(model = model, apiKey = key, baseUrl = url)
     }
 
+    /**
+     * **宿主侧打开当前章节的任务卡**（2026-11-11 加，自动切章专用）。
+     *
+     * 与 `onShuakeFetchCaptcha` 里的打开逻辑保持一致（NATIVE/NAVIGATE 自适应）：
+     * - NATIVE = 原生抓 HTML + `loadDataWithBaseURL` 注入（不弹验证码）
+     * - NAVIGATE = WebView 直接导航（会弹验证码，手动过）
+     * - NATIVE 拿到反爬页 → `onNativeFetchResult` 自动转 NAVIGATE + 冷却退避
+     *   （30 分钟起步翻倍，见成功/失败回调）
+     *
+     * 与 UI 手点路径的两处**刻意差异**：
+     * 1. 不下发 `shuakeFetchCardsViaWebView` —— 那条实验性并行 fetch 会让同一
+     *    URL 发两次请求，自动循环里没必要加重风控分；
+     * 2. 不带验证码预取（本来就停用了）。
+     *
+     * UI 手点路径**保持原样不动**（零回归风险）。
+     */
+    private fun openCurrentChapterCardsForAuto() {
+        val c = state.shuake.selectedCourse
+        val ch = state.shuake.selectedChapter
+        if (c == null || ch == null) {
+            state.shuake.statusText = "先选课程和章节"
+            return
+        }
+        val enc = state.shuake.courseEnc
+        if (enc.isNullOrBlank()) {
+            state.addLog(
+                "shuake", "warn",
+                "本课 enc 还没拿到 —— 请重新点一次课程（重新拉章节会带回 enc）",
+            )
+            state.shuake.statusText = "本课 enc 缺失，请重新点一次这门课程"
+            return
+        }
+        state.shuake.phase = "等验证码"
+        state.shuake.statusText = "正在进入「${ch.title}」…"
+        /** 每次进新章节都重置换图轮数（与手点路径一致）。 */
+        captchaRetryRound = 0
+        state.addLog("shuake", "info", "进入章节用本课 enc=${enc.take(12)}…")
+        state.addLog("shuake", "info", "直接进入任务卡页（绕开 studentstudy 验证码）")
+        val cardsUrl =
+            "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards" +
+                "?clazzid=${c.clazzId}&courseid=${c.courseId}" +
+                "&knowledgeid=${ch.chapterId}&num=0&ut=s&cpi=${c.cpi}" +
+                "&mooc2=1&isMicroCourse=false&editorPreview=0"
+        val nowMs = System.currentTimeMillis()
+        /** 冷却期过了就自动切回 NATIVE 再试一次（与手点路径一致）。 */
+        if (state.shuake.shuakeMode == ShuakeMode.NAVIGATE &&
+            nowMs >= state.shuake.nativeRetryAfter
+        ) {
+            state.shuake.shuakeMode = ShuakeMode.NATIVE
+            state.addLog(
+                "shuake", "info",
+                "冷却期已过，自动重试「原生注入」路线（不需要验证码）",
+            )
+        }
+        if (state.shuake.shuakeMode == ShuakeMode.NATIVE) {
+            state.addLog("shuake", "info", "当前路线：原生注入（期望无需验证码）")
+            shell.onNativeFetchResult = { success ->
+                if (success) {
+                    state.shuake.nativeFailCount = 0
+                } else {
+                    state.shuake.nativeFailCount += 1
+                    /** 30 分钟起步、翻倍、封顶 2 小时（2026-11-10 改）。 */
+                    val cooldownMin =
+                        (30L shl (state.shuake.nativeFailCount - 1)).coerceAtMost(120L)
+                    state.shuake.shuakeMode = ShuakeMode.NAVIGATE
+                    state.shuake.nativeRetryAfter =
+                        System.currentTimeMillis() + cooldownMin * 60_000L
+                    state.addLog(
+                        "shuake", "warn",
+                        "原生注入拿到反爬页（第 ${state.shuake.nativeFailCount} 次）→ " +
+                            "转「普通导航」路线；${cooldownMin} 分钟后自动重试原生路线",
+                    )
+                    shell.openTaskCards(
+                        courseId = c.courseId,
+                        clazzId = c.clazzId,
+                        cpi = c.cpi,
+                        chapterId = ch.chapterId,
+                    )
+                }
+            }
+            shell.loadHtmlWithBase(
+                url = cardsUrl,
+                baseUrl = "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards",
+                referer = "https://mooc1.chaoxing.com/mycourse/studentstudy",
+            )
+        } else {
+            state.addLog(
+                "shuake", "info",
+                "当前路线：普通导航（会弹验证码，请照图输入）",
+            )
+            shell.openTaskCards(
+                courseId = c.courseId,
+                clazzId = c.clazzId,
+                cpi = c.cpi,
+                chapterId = ch.chapterId,
+            )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -668,6 +767,32 @@ eadChaptersFromDom 读活的 DOM。
                 shell.sendCommand("shuakeNext", "{}")
                 state.addLog("shuake", "info", "已自动点下一节（跳过空章节）")
             }, 600L)
+        }
+
+        /**
+         * **播完宿主切下一章**（2026-11-11 加，配合 `shuakeNeedNext` / `shuakeNext ok=false` 上报）。
+         *
+         * ## 为什么需要
+         *
+         * NATIVE 注入页只有任务卡本体，没有外层章节导航 ——
+         * 页面脚本 `clickNext()` 永远点不到「下一节」，播完就停（实测：
+         * 「这一节播完了，但页面上找不到『下一节』——自动刷课已停止」）。
+         *
+         * 宿主在自己维护的章节列表里选下一章，**与手点章节走同一条状态路径**
+         * （selectedChapter → inStudyPage → 打开任务卡），打开用同样的
+         * NATIVE/NAVIGATE 自适应（见 [openCurrentChapterCardsForAuto]）。
+         * ⚠️ 仍是页面级操作（真实打开下一章），不伪造进度上报（铁律 5）。
+         */
+        state.onShuakeAutoAdvance = { next ->
+            state.shuake.selectedChapter = next
+            state.shuake.captchaInput = ""
+            state.shuake.inStudyPage = true
+            state.shuake.phase = "等验证码"
+            state.shuake.statusText = "自动切到「${next.title}」"
+            state.addLog("shuake", "info", "宿主切章 → 打开「${next.title}」任务卡")
+            shell.resetTaskCardsInjected()
+            state.shuake.captchaPromptVisible = false
+            openCurrentChapterCardsForAuto()
         }
 
         /**
