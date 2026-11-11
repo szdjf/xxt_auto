@@ -332,7 +332,10 @@ fun OverviewScreen(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        // ⚠️ 与「刷新」按钮同宽（2026-11-12 修「按钮长度不一样」）：
+                        //    刷新在带 spaceMd 边距的 Row 里，裸 fillMaxWidth 会比它宽一圈。
+                        .padding(horizontal = XxtDimens.spaceMd)
+                        .height(52.dp),
                 ) {
                     Text("批量处理这 ${selectedForQueue.size} 份（会逐份等你确认）")
                 }
@@ -352,6 +355,7 @@ fun OverviewScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = XxtDimens.spaceMd)
                     .height(52.dp),
             ) {
                 if (state.solving) {
@@ -381,6 +385,7 @@ fun OverviewScreen(
                     shape = XxtDimens.pill,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = XxtDimens.spaceMd)
                         .height(48.dp),
                 ) { Text("查看已生成的答案预览") }
             }
@@ -396,6 +401,7 @@ fun OverviewScreen(
                 shape = XxtDimens.pill,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = XxtDimens.spaceMd)
                     .height(44.dp),
             ) { Text("查看题型检测（哪题 AI 能做）") }
         }

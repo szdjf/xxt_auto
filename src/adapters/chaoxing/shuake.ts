@@ -46,6 +46,13 @@ export interface CourseItem {
    * 直接用这个 URL 请求就能拿到章节。
    */
   href: string;
+  /**
+   * **学期标签**（2026-11-12 加，课程按学期分组用）。
+   *
+   * 从课程卡片块里抓 `20XX-20XX-?`（如 `2026-2027-1`）或 `20XX-20XX`；
+   * 抓不到就空串（UI 归到「未分学期」组）。
+   */
+  term: string;
   /** 该课程在列表页的原始 HTML（诊断用：看列表页到底有没有 enc）。 */
   raw: string;
 }
@@ -204,6 +211,15 @@ export function parseCourseList(html: string): CourseItem[] {
        * （返回 783 字节的「参数验证不通过」）。
        */
       href: decodeEntities(href).trim(),
+      /**
+       * **学期标签**（2026-11-12 加）。
+       * 课程卡片里的 `20XX-20XX-?`（学年学期）优先，退而求其次取第一个 `20XX` 年份；
+       * 都没有 → 空串。
+       */
+      term: (() => {
+        const text = decodeEntities(block);
+        return /20\d{2}-20\d{2}(?:-\d)?/.exec(text)?.[0] ?? /20\d{2}/.exec(text)?.[0] ?? "";
+      })(),
       /** 列表页原始块（诊断用：看有没有 enc 之类的隐藏参数）。 */
       raw: block,
     });

@@ -1250,6 +1250,7 @@ class AppState {
                         cpi = c.optString("cpi"),
                         title = c.optString("title"),
                         href = c.optString("href"),
+                        term = c.optString("term"),
                     ),
                 )
             }
