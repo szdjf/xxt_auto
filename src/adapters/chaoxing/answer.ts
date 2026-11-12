@@ -123,19 +123,22 @@ function parseJudgeOptions(container: Element): Array<{ value: string; label: st
  */
 function parseChoiceOptions(container: Element): Array<{ value: string; label: string }> {
   const out: Array<{ value: string; label: string }> = [];
-  container
-    .querySelectorAll<HTMLElement>("span.choose[orichoice], span.dxcheck[orichoice]")
-    .forEach((el) => {
-      const value = (el.getAttribute("orichoice") ?? "").trim();
-      if (!value) return;
-      // 选项文本在相邻的 div.centerSpan（id = A/B/C/D）
-      const sibling = el.parentElement?.querySelector<HTMLElement>("div.centerSpan");
-      const aria = el.getAttribute("aria-label") ?? "";
-      // aria 形如「选项A.SMTP」→ 取点号后的文本
-      const ariaText = aria.includes(".") ? aria.slice(aria.indexOf(".") + 1) : "";
-      const label = textOf(sibling) || ariaText || value;
-      out.push({ value, label: label.replace(/已选择$/, "") });
-    });
+  /**
+   * ⚠️ **2026-11-12 放宽**：之前只认 `span.choose / span.dxcheck`，页面变体
+   *    （别的标签带 orichoice）会解析出 0 个选项 → 整题被误标"需人工"。
+   *    改成任意带 `orichoice` 属性的元素（值语义相同，是安全的超集）。
+   */
+  container.querySelectorAll<HTMLElement>("[orichoice]").forEach((el) => {
+    const value = (el.getAttribute("orichoice") ?? "").trim();
+    if (!value) return;
+    // 选项文本在相邻的 div.centerSpan（id = A/B/C/D）
+    const sibling = el.parentElement?.querySelector<HTMLElement>("div.centerSpan");
+    const aria = el.getAttribute("aria-label") ?? "";
+    // aria 形如「选项A.SMTP」→ 取点号后的文本
+    const ariaText = aria.includes(".") ? aria.slice(aria.indexOf(".") + 1) : "";
+    const label = textOf(sibling) || ariaText || value;
+    out.push({ value, label: label.replace(/已选择$/, "") });
+  });
   return out;
 }
 
@@ -164,7 +167,18 @@ function parseBlankCount(doc: Document, qid: string, container: Element): number
     const inputs = list.querySelectorAll<HTMLElement>(".blankInp, input.inp, input[type=text]");
     if (inputs.length > 0) return inputs.length;
   }
-  return 0;
+  /**
+   * 再兜底（2026-11-12 加）：数隐藏字段 `answer{qid}1..10`。
+   * 填空题每个空一个字段，这是服务端给的权威结构 —— 前两个信号都缺失时
+   * （老页面 blankNum 没渲染、DOM 输入框懒加载），按字段数出空数，
+   * 否则整题会被误标"不清楚有几空 → 人工"。
+   */
+  let counted = 0;
+  for (let n = 1; n <= 10; n++) {
+    if (fieldValue(doc, `answer${qid}${n}`) !== null) counted = n;
+    else break;
+  }
+  return counted;
 }
 
 /**
@@ -199,10 +213,26 @@ export function parseAnswerPage(doc: Document = document): AnswerPageQuestion | 
     container.querySelector<HTMLElement>(".fontLabel.workWrap");
   const stem = textOf(stemNode);
 
-  // 题干里有图片 → 需人工
-  const hasImage =
-    (stemNode?.querySelectorAll("img").length ?? 0) > 0 ||
-    (container.querySelectorAll("img.ans-ued-img").length ?? 0) > 0;
+  /**
+   * 题干里有图片 → 需人工。
+   *
+   * ⚠️ **2026-11-12 放宽**（修「分流准确率低」）：之前只要题干容器里有
+   *    任何 `<img>` 就标人工 —— 实测大量题干带小图标/表情/装饰图，
+   *    纯文本可答题被误杀成"需人工"。
+   *    现在：只有 ① 题干没文字只有图，或 ② 存在大图（宽 ≥120 且无 alt，
+   *    通常是题图/公式图）才判图片题；小图标不影响判定。
+   */
+  const imgEls = [
+    ...Array.from(stemNode?.querySelectorAll("img") ?? []),
+    ...Array.from(container.querySelectorAll("img.ans-ued-img")),
+  ];
+  const hasBigImg = imgEls.some((el) => {
+    const img = el as HTMLImageElement;
+    const w = img.naturalWidth || img.width || 0;
+    const alt = (el.getAttribute("alt") ?? "").trim();
+    return w >= 120 && alt.length === 0;
+  });
+  const hasImage = hasBigImg || (imgEls.length > 0 && stem.trim().length === 0);
 
   // 题型码
   const typeCode = fieldValue(doc, `type${qid}`) ?? "";

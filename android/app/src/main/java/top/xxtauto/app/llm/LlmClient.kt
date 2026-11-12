@@ -97,8 +97,10 @@ class LlmClient(
         cfg: LlmConfig,
         system: String,
         user: String,
+        /** 可选输出上限：按题数估好传进来，防长输出跑飞/被厂商提前截断（2026-11-12 加）。 */
+        maxTokens: Int? = null,
     ): LlmResult {
-        val raw = chat(cfg, listOf(ChatMessage.system(system), ChatMessage.user(user)))
+        val raw = chat(cfg, listOf(ChatMessage.system(system), ChatMessage.user(user)), maxTokens = maxTokens)
         if (raw is LlmResult.Err) return raw
         val ok = raw as LlmResult.Ok
         val json = JsonExtract.extract(ok.content)
