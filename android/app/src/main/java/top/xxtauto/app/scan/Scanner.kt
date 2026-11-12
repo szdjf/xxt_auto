@@ -328,6 +328,9 @@ class Scanner(
                 state.triageByType = emptyMap()
                 state.triageSource = ""
                 state.triageStable = false
+                // 记下"这份作业是谁"——总览页「让 AI 做」按钮靠它重新打开→采集→作答（2026-11-12）
+                state.triageWorkRef = hw.ref
+                state.paperWorkRef = null
                 val expected = 0  // 让脚本全采（不依赖可能串了的 paperTotal）
                 collectPaper(expected)
             }

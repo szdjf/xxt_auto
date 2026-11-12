@@ -1227,15 +1227,25 @@ eadChaptersFromDom 读活的 DOM。
                         // ② → ③ 拿到题目后调模型 → ④ 生成草稿 → ⑤ 切到预览页
                         if (!state.solving) {
                             state.solveRequested = true
-                            if (state.paperQuestions.isEmpty()) {
-                                // 还没采集整卷 → 先采集（采集完成后 onPaperReady 会接着调模型）
-                                state.solving = true
-                                state.solveError = null
-                                state.solveStatus = null
+                            state.solving = true
+                            state.solveError = null
+                            state.solveStatus = null
+                            /**
+                             * ⚠️ **先看横幅这份作业有没有真正采集过**（2026-11-12 修「0 题能做」）。
+                             *
+                             * `paperQuestions` 是全局残留（可能是上一份扫过的简答题），
+                             * 横幅显示的"16 题能做"却来自当前作业的题型估算 ——
+                             * 直接 runSolve 会对着上一份的题报「没有能自动作答的题目」。
+                             * 现在：横幅作业 ≠ 已采集作业 → 先打开它；
+                             * 到答题页自动采集，onPaperReady 里 solveRequested 接着跑模型。
+                             */
+                            val ref = state.triageWorkRef
+                            if (ref != null && state.paperWorkRef != ref) {
+                                shell.openTaskWork(ref)
+                            } else if (state.paperQuestions.isEmpty()) {
                                 val expected = state.paperTotal.takeIf { it > 0 }
                                 shell.collectPaper(expected)
                             } else {
-                                state.solving = true
                                 runSolve()
                             }
                         }

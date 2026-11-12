@@ -485,6 +485,17 @@ class AppState {
     var triageAuto by mutableStateOf(0)
     var triageManual by mutableStateOf(0)
     var triageByType by mutableStateOf<Map<String, Int>>(emptyMap())
+    /**
+     * **横幅这份作业的跳转参数**（2026-11-12 加）。
+     *
+     * 扫描器每扫完一份（或估算时），把那份作业的 WorkRef 存进来 ——
+     * 总览页「让 AI 做」按钮靠它把这份作业真正打开→采集→作答。
+     * 之前按钮只看 `paperQuestions`（全局残留，可能是上一份扫过的简答题），
+     * 用户点按钮就报"没有能自动作答的题目"，实际是要做的那份根本没打开。
+     */
+    var triageWorkRef by mutableStateOf<WorkRef?>(null)
+    /** `paperQuestions` 对应哪份作业（采集时写入，用于判断是否需要重新打开）。 */
+    var paperWorkRef by mutableStateOf<WorkRef?>(null)
     /** 当前解析的题目（详情页/答题页抓到的）。 */
     var currentQuestion by mutableStateOf<QuestionInfo?>(null)
 
@@ -1206,6 +1217,8 @@ class AppState {
         }
         paperQuestions = questions
         paperExpected = expected
+        // 记下这份整卷属于哪个作业（2026-11-12）——「让 AI 做」按钮据此判断要不要重新打开
+        paperWorkRef = triageWorkRef
         /**
          * 记下"当前在做哪份作业" —— 真提交审计要用。
          * 页面标题（state.pageTitle 由 WebShell 从 WebView 取）最接近作业名。
