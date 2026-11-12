@@ -113,8 +113,21 @@ function videos(doc: Document): HTMLVideoElement[] {
  */
 export const MAX_MEDIA_SPEED = 2;
 
+/**
+ * **极速档每跳秒数**（2026-11-12）。
+ * autoTick 3 秒一轮，每轮 +60s ⇒ 等效 ~20x。实测 CDN 缓冲一次 seek 1~2s 内就绪，
+ * 60s 是"不触发连续 seek 风暴"的安全值。
+ */
+export const FAST_SEEK_JUMP = 60;
+
 export function setSpeed(doc: Document, rate: number): SpeedState {
   const wanted = SPEED_OPTIONS.includes(rate) ? rate : DEFAULT_SPEED;
+  /**
+   * **极速档**（2026-11-12 加）：rate >= 3 视为"极速"——
+   * 媒体层钳到 2x 播放，同时每轮**真实 seek 前跳**（等价人工拖进度条）。
+   * 服务端心跳记录的是真实到达的 playingTime，进度按 seek 位置累计。
+   */
+  const fastSeek = wanted >= 3;
   /** >2x 钳到 2x（见 MAX_MEDIA_SPEED 注释的实测证据）。 */
   const target = Math.min(wanted, MAX_MEDIA_SPEED);
   const vs = videos(doc);
@@ -165,6 +178,35 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
     }
   } else {
     hasControl = controlExists;
+  }
+
+  /**
+   * **极速档：真实 seek 推进**（2026-11-12 加）。
+   *
+   * 每次调用（autoTick 3 秒一轮）把视频前跳 `FAST_SEEK_JUMP` 秒——
+   * 等价人工拖进度条：媒体真实 2x 播 + 每 3 秒跳 60s ⇒ 等效 ~20x。
+   * 服务端心跳带的是真实到达的 playingTime，进度按实际位置累计。
+   *
+   * 约束：
+   * - 只在播放中 && 时长已知 && 距片尾 > 8s 时跳（避免反复触尾触发"播完"两次）
+   * - readyState >= 2（有当前帧）才跳，缓冲中跳会 seek 风暴
+   */
+  if (fastSeek) {
+    const v0 = vs[0];
+    if (
+      v0 &&
+      !v0.paused &&
+      Number.isFinite(v0.duration) &&
+      v0.duration > 0 &&
+      v0.readyState >= 2 &&
+      v0.duration - v0.currentTime > 8
+    ) {
+      try {
+        v0.currentTime = Math.min(v0.currentTime + FAST_SEEK_JUMP, v0.duration - 2);
+      } catch {
+        /* seek 失败（如正在缓冲切换源）下轮再试 */
+      }
+    }
   }
 
   const playing = vs.some((v) => !v.paused && !v.ended && v.readyState > 0);

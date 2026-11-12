@@ -25,6 +25,7 @@ import {
   parseChaptersFromDom,
   DEFAULT_SPEED,
 } from "./adapters/chaoxing/shuake";
+import { MAX_MEDIA_SPEED } from "./adapters/chaoxing/shuakeDriver";
 
 /**
  * **探测课程的两个必需参数：cpi 和 enc**（2026-11-05 重写）。
@@ -1695,8 +1696,10 @@ function boot(): void {
      *
      * 否则用户点 2x、而自锁里还是 16x，`playbackRate` 会被
      * 静默改写回 16 —— 用户会觉得"点了没反应"。
+     * ⚠️ 自锁目标钳到媒体层上限（2026-11-12）：极速档 rate=3 时
+     *    媒体实际只能 2x，守卫目标若是 3 会把 2x 写回 3 造成拉锯。
      */
-    guardTargetRate = rate;
+    guardTargetRate = Math.min(rate, MAX_MEDIA_SPEED);
     /** 自动刷课开着时，让它后续每轮也用这个新倍速。 */
     if (autoTimer !== null) {
       autoRate = rate;
@@ -2785,7 +2788,8 @@ function boot(): void {
     try {
       /** 每轮先确保暂停自愈 + 倍速自锁已挂上（iframe 可能是后来才创建的）。 */
       installPauseGuard();
-      installRateGuard(autoRate);
+      /** 守卫目标必须钳到媒体层上限 —— 否则极速档(rate=3)时守卫会把 2x 写回 3 造成拉锯。 */
+      installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED));
       st = setSpeed(document, autoRate);
     } catch (e) {
       reportLog("warn", `自动刷课出错：${e instanceof Error ? e.message : String(e)}`);
