@@ -279,6 +279,7 @@ function toPlainQuestion(q: AnswerPageQuestion) {  return {
     typeCode: q.typeCode,
     typeText: q.typeText ?? "",
     stem: q.stem,
+    stemImages: q.stemImages ?? [],
     options: q.options,
     blanks: q.blanks ?? 0,
     hasImage: q.hasImage ?? false,
