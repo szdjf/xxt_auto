@@ -25,8 +25,45 @@ export interface SpeedState {
   currentTime: number;
   /** 视频总时长（秒）。 */
   duration: number;
+  /**
+   * **实测有效倍速**（2026-11-12 加）：进度增量 ÷ 墙钟时间，EMA 平滑。
+   * 极速档的 seek 跳变会自然算进去 —— "多少倍速就是多少"。
+   */
+  effRate?: number;
   /** 文档类任务（无 video，靠翻页）。 */
   isDocument: boolean;
+}
+
+// ── 实测有效倍速（2026-11-12）────────────────────────────────
+// 滚动采样：每次 setSpeed/readSpeed（autoTick 3s / status 2s）都会带当前进度，
+// 用「进度增量 ÷ 墙钟时间」算瞬时有效倍速，EMA 平滑后给 UI 显示"多少倍速就是多少"。
+let effLast: { t: number; at: number } | null = null;
+let effSmoothed = 0;
+
+function sampleEffectiveRate(v: HTMLVideoElement | undefined, playing: boolean): number {
+  if (!v || !playing || !Number.isFinite(v.duration) || v.duration <= 0) {
+    effLast = null;
+    return effSmoothed;
+  }
+  const now = Date.now();
+  if (effLast) {
+    const dt = (now - effLast.at) / 1000;
+    const dp = v.currentTime - effLast.t;
+    if (dt >= 0.8) {
+      if (dp < -1) {
+        // 进度大幅回退 = 换了新视频 → 重置平滑值
+        effSmoothed = 0;
+      } else if (dp >= 0) {
+        const instant = dp / dt;
+        // 极速档 seek 跳变会进来（60s/3s≈20x），上限放宽到 60；暂停/停滞=0 自然衰减
+        if (instant >= 0 && instant <= 60) {
+          effSmoothed = effSmoothed === 0 ? instant : effSmoothed * 0.5 + instant * 0.5;
+        }
+      }
+    }
+  }
+  effLast = { t: v.currentTime, at: now };
+  return effSmoothed;
 }
 
 /**
@@ -218,6 +255,7 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
     playing,
     currentTime: f ? Math.round(f.currentTime) : 0,
     duration: f && Number.isFinite(f.duration) ? Math.round(f.duration) : 0,
+    effRate: sampleEffectiveRate(f, playing),
     isDocument: vs.length === 0,
   };
 }
@@ -226,13 +264,15 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
 export function readSpeed(doc: Document): SpeedState {
   const vs = videos(doc);
   const first = vs[0];
+  const playing = vs.some((v) => !v.paused && !v.ended && v.readyState > 0);
   return {
     rate: first ? first.playbackRate : 1,
     hasControl: queryAllDeep(doc, ".speedList [rate]").length > 0,
     videoCount: vs.length,
-    playing: vs.some((v) => !v.paused && !v.ended && v.readyState > 0),
+    playing,
     currentTime: first ? Math.round(first.currentTime) : 0,
     duration: first && Number.isFinite(first.duration) ? Math.round(first.duration) : 0,
+    effRate: sampleEffectiveRate(first, playing),
     isDocument: vs.length === 0,
   };
 }

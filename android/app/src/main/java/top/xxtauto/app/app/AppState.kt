@@ -1556,6 +1556,8 @@ class AppState {
 
     private fun onShuakeSpeed(obj: JSONObject) {
         shuake.currentRate = obj.optDouble("rate", 1.0)
+        // 实测有效倍速（进度增量÷墙钟，EMA 平滑）—— 极速档跳秒也算进去
+        shuake.effRate = obj.optDouble("effRate", 0.0)
         shuake.videoCount = obj.optInt("videoCount", 0)
         shuake.playing = obj.optBoolean("playing", false)
         shuake.currentTime = obj.optInt("currentTime", 0)

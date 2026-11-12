@@ -955,10 +955,14 @@ private fun SpeedPanel(
                 modifier = Modifier.weight(1f),
             )
             Text(
-                // 极速档显示实际机制而不是倍率数字（2026-11-12 修「选极速怎么显示 2.0x」）：
-                // 极速 = 媒体 2x 播放 + 每 3 秒真实 seek 前跳 60s（实测有效 ≈9x），
-                // 右上角标 2.0x 会让用户以为极速没生效。
-                if (state.speed == 3) "极速" else "${state.currentRate}x",
+                // 2026-11-12：实测有效倍速优先（"多少倍速就是多少"）——
+                // 极速档显示"极速·实测 9.2x"，普通档显示"实测 2.0x"；没测到再回落标称值
+                when {
+                    state.speed == 3 && state.effRate >= 0.1 -> "极速·实测 %.1fx".format(state.effRate)
+                    state.speed == 3 -> "极速"
+                    state.effRate >= 0.1 -> "实测 %.1fx".format(state.effRate)
+                    else -> "${state.currentRate}x"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.primary,
             )
