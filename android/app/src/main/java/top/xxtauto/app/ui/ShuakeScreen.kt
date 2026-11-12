@@ -906,10 +906,10 @@ private fun SpeedPanel(
 ) {
     Column(Modifier.padding(horizontal = XxtDimens.spaceMd)) {
         // 倍速 chip
-        // ⚠️ 只留 1x/2x（2026-11-12）：CDP 实测本机媒体层 >2x 必缓冲停滞
-        //    （4x 播放器放弃、8/16x 触发重建后 rate 回 1，实际速度反而 <1x）。
+        // ⚠️ 本机媒体层实测 >2x 必缓冲停滞（4x 播放器放弃、8/16x 触发重建后 rate 回 1）。
+        //    极速档 = 2x 播放 + 每 3 秒真实 seek 前跳 60s（等效 ~20x，进度记真实位置）。
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(1, 2).forEach { s ->
+            listOf(1, 2, 3).forEach { s ->
                 FilterChip(
                     selected = state.speed == s,
                     onClick = {
@@ -917,7 +917,7 @@ private fun SpeedPanel(
                         onSetSpeed(s)
                     },
                     shape = XxtDimens.pill,
-                    label = { Text("${s}x") },
+                    label = { Text(if (s == 3) "极速" else "${s}x") },
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = Color.Transparent,
                         labelColor = MaterialTheme.xxt.tabInactive,
