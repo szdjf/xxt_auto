@@ -343,7 +343,10 @@ fun OverviewScreen(
         }
 
         // ── AI 作答入口 ─────────────────────────────────────────
-        if (state.triageKnown && state.triageAuto > 0) {
+        // ⚠️ **批量处理运行时隐藏**（2026-11-12 修「按钮纯冗余」）：
+        //    队列自己会逐份「打开→采集→作答」，再摆「让 AI 做」/「查看题型检测」
+        //    就是两个死按钮——用户点了只会跟队列打架。题型信息横幅里已有。
+        if (!state.queueRunning && state.triageKnown && state.triageAuto > 0) {
             Spacer(Modifier.height(XxtDimens.spaceXs))
             Button(
                 onClick = onSolve,

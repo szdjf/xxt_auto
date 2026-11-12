@@ -95,6 +95,8 @@ object Solver {
         questions: List<SolveQuestion>,
         /** 视觉模型配置（题干图题用）；空则回落到主模型（主模型得真是视觉模型才有效）。 */
         visionCfg: LlmConfig? = null,
+        /** 进度回调（已完成块数 / 总块数）——UI 据此显示"模型 2/3 块完成"。 */
+        onProgress: ((done: Int, total: Int) -> Unit)? = null,
     ): SolveOutcome {
         if (questions.isEmpty()) {
             return SolveOutcome(drafts = emptyList(), complete = true, error = "没有需要作答的题目")
@@ -110,21 +112,32 @@ object Solver {
         val imageQs = questions.filter { it.stemImageBase64 != null && it.stem.isBlank() }
         val textQs = questions.filter { it.stemImageBase64 == null || it.stem.isNotBlank() }
 
+        // 进度计数：块数 + 图片题数 = 总单元数，每完成一个单元回调一次
+        val totalUnits =
+            if (textQs.isEmpty()) imageQs.size
+            else if (imageQs.isEmpty()) ((textQs.size + CHUNK_SIZE - 1) / CHUNK_SIZE)
+            else ((textQs.size + CHUNK_SIZE - 1) / CHUNK_SIZE) + imageQs.size
+        val doneUnits = java.util.concurrent.atomic.AtomicInteger()
+        fun markDone() {
+            onProgress?.invoke(doneUnits.incrementAndGet(), totalUnits)
+        }
+
         if (imageQs.isNotEmpty() && textQs.isEmpty()) {
-            return solveImages(client, visionCfg ?: cfg, imageQs)
+            return solveImages(client, visionCfg ?: cfg, imageQs, ::markDone)
         }
         if (imageQs.isEmpty()) {
-            return solveText(client, cfg, textQs)
+            return solveText(client, cfg, textQs, ::markDone)
         }
         // 混合：两边并发跑，最后按原题序拼草稿
         var textOutcome: SolveOutcome? = null
         val imgDrafts = java.util.concurrent.ConcurrentHashMap<String, AnswerDraft>()
         val t1 = Thread {
-            textOutcome = solveText(client, cfg, textQs)
+            textOutcome = solveText(client, cfg, textQs, ::markDone)
         }
         val imgThreads = imageQs.map { q ->
             Thread {
                 imgDrafts[q.qid] = solveImageOne(client, visionCfg ?: cfg, q)
+                markDone()
             }.also { it.start() }
         }
         t1.start()
@@ -151,15 +164,20 @@ object Solver {
     /**
      * **全部是图片题**：每题一个线程并发调视觉模型，按原题序拼结果。
      */
-    private fun solveImages(client: LlmClient, cfg: LlmConfig, imageQs: List<SolveQuestion>): SolveOutcome {
+    private fun solveImages(
+        client: LlmClient,
+        cfg: LlmConfig,
+        imageQs: List<SolveQuestion>,
+        onUnitDone: () -> Unit = {},
+    ): SolveOutcome {
         val drafts = java.util.concurrent.ConcurrentHashMap<String, AnswerDraft>()
-        val tokens = java.util.concurrent.atomic.AtomicInteger()
         val errors = java.util.concurrent.ConcurrentLinkedQueue<String>()
         val threads = imageQs.map { q ->
             Thread {
                 val d = solveImageOne(client, cfg, q)
                 drafts[q.qid] = d
                 if (d.error != null) errors.add("${q.qid}: ${d.error}")
+                onUnitDone()
             }.also { it.start() }
         }
         threads.forEach { it.join() }
@@ -211,7 +229,12 @@ object Solver {
     }
 
     /** 文本题求解（并发分块）。 */
-    private fun solveText(client: LlmClient, cfg: LlmConfig, questions: List<SolveQuestion>): SolveOutcome {
+    private fun solveText(
+        client: LlmClient,
+        cfg: LlmConfig,
+        questions: List<SolveQuestion>,
+        onUnitDone: () -> Unit = {},
+    ): SolveOutcome {
         if (questions.isEmpty()) {
             return SolveOutcome(drafts = emptyList(), complete = true)
         }
@@ -225,12 +248,17 @@ object Solver {
          * 每块独立解析/校验，一块失败只作废那一块，不再整卷作废。
          */
         val chunks = questions.chunked(CHUNK_SIZE)
-        if (chunks.size == 1) return solveSingle(client, cfg, chunks[0])
+        if (chunks.size == 1) {
+            val o = solveSingle(client, cfg, chunks[0])
+            onUnitDone()
+            return o
+        }
 
         val outcomes = arrayOfNulls<SolveOutcome>(chunks.size)
         val threads = chunks.mapIndexed { idx, chunk ->
             Thread {
                 outcomes[idx] = solveSingle(client, cfg, chunk)
+                onUnitDone()
             }.also { it.start() }
         }
         threads.forEach { it.join() }
@@ -323,7 +351,8 @@ object Solver {
             sb.append("\n[").append(i + 1).append("] qid=").append(q.qid)
             sb.append("  题型=").append(q.type)
             if (q.blanks > 0) sb.append("（").append(q.blanks).append(" 空）")
-            sb.append("\n题干：").append(q.stem.ifBlank { "（无文字，图片题）" })
+            // ⚠️ 题干截断到 500 字（2026-11-12 提速）：超长题干拖慢生成且答案用不到全文
+            sb.append("\n题干：").append(q.stem.ifBlank { "（无文字，图片题）" }.take(500))
             if (q.options.isNotEmpty()) {
                 sb.append("\n选项：")
                 sb.append(q.options.joinToString("；") { "${it.value}=${it.label}" })

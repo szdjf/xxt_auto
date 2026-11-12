@@ -2562,9 +2562,28 @@ eadChaptersFromDom 读活的 DOM。
         }
         state.addLog("llm", "info", "开始调用模型：${solveQsWithImgs.size} 道题（其中图片题 ${solveQsWithImgs.count { it.stemImageBase64 != null }}）")
         state.bgTaskStart("AI 正在自动答题", AppTab.Preview)
-        state.bgTaskProgress("正在生成 ${solveQsWithImgs.size} 道题的答案…")
+        /** **已用时间 + 分块进度**（2026-11-12 加）：让"慢"看得见——用户能知道卡了多久、进行到哪。 */
+        val solveStartedAt = System.currentTimeMillis()
+        val progressHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val progressTicker = object : Runnable {
+            override fun run() {
+                if (!state.solving) return
+                val sec = (System.currentTimeMillis() - solveStartedAt) / 1000
+                state.bgTaskProgress("正在生成 ${solveQsWithImgs.size} 道题的答案…（已用 ${sec}s，模型慢时属正常）")
+                progressHandler.postDelayed(this, 3000)
+            }
+        }
+        progressHandler.postDelayed(progressTicker, 3000)
         Thread {
-            val outcome = Solver.solve(llmClient, llmConfig(), solveQsWithImgs, captchaConfig())
+            val outcome = Solver.solve(llmClient, llmConfig(), solveQsWithImgs, captchaConfig()) { done, total ->
+                val sec = (System.currentTimeMillis() - solveStartedAt) / 1000
+                runOnUiThread {
+                    if (state.solving) {
+                        state.bgTaskProgress("模型进度 $done/$total 块（已用 ${sec}s）")
+                    }
+                }
+            }
+            progressHandler.removeCallbacks(progressTicker)
             runOnUiThread {
                 state.solving = false
                 state.drafts = outcome.drafts
