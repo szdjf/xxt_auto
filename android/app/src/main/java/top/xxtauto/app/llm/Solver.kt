@@ -68,9 +68,9 @@ object Solver {
     val SYSTEM_PROMPT: String = """
 你是考试答题助手。根据给出的题目直接给出答案，只输出 JSON，不要任何解释性文字。
 输出格式（必须严格遵守）：
-{"answers":[{"qid":"题目id","answer":"答案","reason":"一句话理由","confidence":"high|medium|low"}]}
+{"answers":[{"qid":"题目id","answer":"答案","confidence":"high|medium|low"}]}
 规则：
-- answer 必须只包含答案本身，不要复述题目。
+- answer 必须只包含答案本身，不要复述题目；不要输出 reason 字段（省时间）。
 - 单选题 answer 填选项的内容文本；多选题填多个选项内容，用"、"分隔；判断题填"对"或"错"；填空题按空位顺序用"|"分隔。
 - 拿不准就把 confidence 填 low 或 medium，不要编造。
 """.trimIndent()
@@ -89,8 +89,64 @@ object Solver {
             return SolveOutcome(drafts = emptyList(), complete = true, error = "没有需要作答的题目")
         }
 
+        /**
+         * **并发分块**（2026-11-12 加，修「答题慢」）。
+         *
+         * 原来整卷一次 LLM 调用：N 题串行生成，题越多越慢（单次延迟 ≈ 每题延迟 × N）。
+         * 现在按 CHUNK_SIZE 分块、每块一个线程**并发**调模型：
+         *   9 题 → 2 块并发 → 墙钟时间约减半；20+ 题 → 3~4 块 → 3~4 倍提速。
+         * 每块独立解析/校验，一块失败只作废那一块，不再整卷作废。
+         */
+        val chunks = questions.chunked(CHUNK_SIZE)
+        if (chunks.size == 1) return solveSingle(client, cfg, chunks[0])
+
+        val outcomes = arrayOfNulls<SolveOutcome>(chunks.size)
+        val threads = chunks.mapIndexed { idx, chunk ->
+            Thread {
+                outcomes[idx] = solveSingle(client, cfg, chunk)
+            }.also { it.start() }
+        }
+        threads.forEach { it.join() }
+
+        val drafts = ArrayList<AnswerDraft>(questions.size)
+        var complete = true
+        var promptTokens = 0
+        var completionTokens = 0
+        var latency = 0L
+        var firstError: String? = null
+        for (o in outcomes) {
+            val oc = o ?: SolveOutcome(
+                drafts = emptyList(), complete = false, error = "分块调用失败（线程异常）",
+            )
+            drafts.addAll(oc.drafts)
+            if (!oc.complete) complete = false
+            promptTokens += oc.promptTokens
+            completionTokens += oc.completionTokens
+            latency = maxOf(latency, oc.latencyMs)
+            if (firstError == null && oc.error != null) firstError = oc.error
+        }
+        return SolveOutcome(
+            drafts = drafts,
+            complete = complete,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            latencyMs = latency,
+            error = firstError,
+        )
+    }
+
+    /** 每块题数：8 题/块 —— 单块不至于太大（JSON 长输出超时），并发收益又明显。 */
+    private const val CHUNK_SIZE = 8
+
+    /** 单块求解（原来 solve 的主体）。 */
+    private fun solveSingle(
+        client: LlmClient,
+        cfg: LlmConfig,
+        questions: List<SolveQuestion>,
+    ): SolveOutcome {
         val user = buildUserPrompt(questions)
-        val r = client.chatJson(cfg, SYSTEM_PROMPT, user)
+        // 输出上限按题数估：每题答案+理由 ~150 tokens，留 200 余量 —— 防止模型跑飞
+        val r = client.chatJson(cfg, SYSTEM_PROMPT, user, maxTokens = questions.size * 150 + 200)
         if (r is LlmResult.Err) {
             // 解析失败要说人话：用户看到的是"解析失败"而不是"找不到 JSON"
             val msg = if (r.kind == LlmErrorKind.Parse) {
