@@ -1211,6 +1211,9 @@ class AppState {
                         answerFields = q.optJSONArray("answerFields")?.let { arr ->
                             (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { s -> s.isNotBlank() } }
                         } ?: q.optString("answerField").takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList(),
+                        stemImages = q.optJSONArray("stemImages")?.let { arr ->
+                            (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { s -> s.isNotBlank() } }
+                        } ?: emptyList(),
                     ),
                 )
             }
@@ -2039,6 +2042,11 @@ data class QuestionInfo(
      * 导致填空题提交后**全是空**。
      */
     val answerFields: List<String>,
+    /**
+     * **题干图片 URL**（2026-11-12 加）。
+     * 题干没文字只有图（扫描卷）时非空 —— 宿主下载后交给视觉模型作答。
+     */
+    val stemImages: List<String> = emptyList(),
 ) {
     /** 题型的中文短名，UI 用。 */
     val typeLabel: String

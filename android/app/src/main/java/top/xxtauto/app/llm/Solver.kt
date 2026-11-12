@@ -30,6 +30,15 @@ data class SolveQuestion(
     val blanks: Int = 0,
     /** 分值。 */
     val score: Double? = null,
+    /**
+     * **题干图片 URL**（2026-11-12 加，扫描卷图片题用）。
+     * 题干没文字只有图时非空；宿主下载成 base64 填进 stemImageBase64。
+     */
+    val stemImages: List<String> = emptyList(),
+    /** 题干图（PNG/JPEG base64，不含 data: 前缀）——由宿主下载后填入。 */
+    val stemImageBase64: String? = null,
+    /** 题干图 MIME。 */
+    val stemImageMime: String = "image/jpeg",
 )
 
 data class SolveOption(val value: String, val label: String)
@@ -84,9 +93,127 @@ object Solver {
         client: LlmClient,
         cfg: LlmConfig,
         questions: List<SolveQuestion>,
+        /** 视觉模型配置（题干图题用）；空则回落到主模型（主模型得真是视觉模型才有效）。 */
+        visionCfg: LlmConfig? = null,
     ): SolveOutcome {
         if (questions.isEmpty()) {
             return SolveOutcome(drafts = emptyList(), complete = true, error = "没有需要作答的题目")
+        }
+
+        /**
+         * **图片题分流**（2026-11-12 加，修「扫描卷 0 题能做」）。
+         *
+         * 题干没文字、只有一张图（扫描卷）：文本模型读不了 → 走**视觉模型**
+         * （宿主已把题干图下载成 base64），每题一次调用、多线程并发。
+         * 文本题走原来的并发分块路径。
+         */
+        val imageQs = questions.filter { it.stemImageBase64 != null && it.stem.isBlank() }
+        val textQs = questions.filter { it.stemImageBase64 == null || it.stem.isNotBlank() }
+
+        if (imageQs.isNotEmpty() && textQs.isEmpty()) {
+            return solveImages(client, visionCfg ?: cfg, imageQs)
+        }
+        if (imageQs.isEmpty()) {
+            return solveText(client, cfg, textQs)
+        }
+        // 混合：两边并发跑，最后按原题序拼草稿
+        var textOutcome: SolveOutcome? = null
+        val imgDrafts = java.util.concurrent.ConcurrentHashMap<String, AnswerDraft>()
+        val t1 = Thread {
+            textOutcome = solveText(client, cfg, textQs)
+        }
+        val imgThreads = imageQs.map { q ->
+            Thread {
+                imgDrafts[q.qid] = solveImageOne(client, visionCfg ?: cfg, q)
+            }.also { it.start() }
+        }
+        t1.start()
+        imgThreads.forEach { it.join() }
+        t1.join()
+
+        val byQid = HashMap<String, AnswerDraft>()
+        textOutcome?.drafts?.forEach { byQid[it.qid] = it }
+        imgDrafts.forEach { (qid, d) -> byQid[qid] = d }
+        val drafts = questions.map { q ->
+            byQid[q.qid] ?: AnswerDraft(q.qid, "", "manual", "unknown", error = "模型没返回这题")
+        }
+        val all = SolveOutcome(
+            drafts = drafts,
+            complete = drafts.all { it.source == "ai" && it.answer.isNotBlank() },
+            promptTokens = textOutcome?.promptTokens ?: 0,
+            completionTokens = textOutcome?.completionTokens ?: 0,
+            latencyMs = textOutcome?.latencyMs ?: 0,
+            error = textOutcome?.error,
+        )
+        return all
+    }
+
+    /**
+     * **全部是图片题**：每题一个线程并发调视觉模型，按原题序拼结果。
+     */
+    private fun solveImages(client: LlmClient, cfg: LlmConfig, imageQs: List<SolveQuestion>): SolveOutcome {
+        val drafts = java.util.concurrent.ConcurrentHashMap<String, AnswerDraft>()
+        val tokens = java.util.concurrent.atomic.AtomicInteger()
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val threads = imageQs.map { q ->
+            Thread {
+                val d = solveImageOne(client, cfg, q)
+                drafts[q.qid] = d
+                if (d.error != null) errors.add("${q.qid}: ${d.error}")
+            }.also { it.start() }
+        }
+        threads.forEach { it.join() }
+        val ordered = imageQs.map { q -> drafts[q.qid] ?: AnswerDraft(q.qid, "", "manual", "unknown", error = "线程异常") }
+        return SolveOutcome(
+            drafts = ordered,
+            complete = ordered.all { it.source == "ai" && it.answer.isNotBlank() },
+            latencyMs = 0,
+            error = errors.firstOrNull(),
+        )
+    }
+
+    /** 单题视觉作答：把题干图（base64）+ 选项发给视觉模型，只拿这一题的答案。 */
+    private fun solveImageOne(client: LlmClient, cfg: LlmConfig, q: SolveQuestion): AnswerDraft {
+        val started = System.currentTimeMillis()
+        val opts = if (q.options.isEmpty()) "" else "选项：" + q.options.joinToString("；") { "${it.value}=${it.label}" }
+        val user = buildString {
+            append("题型=").append(q.type).append('\n')
+            if (q.stem.isNotBlank()) append("题干文字：").append(q.stem).append('\n')
+            else append("题干在图片里。\n")
+            if (opts.isNotEmpty()) append(opts).append('\n')
+            append("请看图作答，只输出 JSON：{\"qid\":\"").append(q.qid)
+                .append("\",\"answer\":\"…\",\"confidence\":\"high|medium|low\"}")
+        }
+        val msgs = listOf(
+            ChatMessage.system(SYSTEM_PROMPT),
+            ChatMessage("user", user, q.stemImageBase64, q.stemImageMime),
+        )
+        val r = client.chat(cfg, msgs, jsonMode = true, maxTokens = 300)
+        val latency = System.currentTimeMillis() - started
+        if (r is LlmResult.Err) {
+            return AnswerDraft(q.qid, "", "manual", "unknown", model = cfg.model, error = r.message)
+        }
+        val ok = r as LlmResult.Ok
+        val answer = try {
+            val obj = JSONObject(ok.content.let { JsonExtract.extract(it) ?: it })
+            obj.optString("answer").trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (answer.isEmpty()) {
+            return AnswerDraft(q.qid, "", "manual", "unknown", model = cfg.model, tokens = ok.completionTokens, error = "视觉模型没给出答案")
+        }
+        val bad = checkShape(q, answer)
+        if (bad != null) {
+            return AnswerDraft(q.qid, answer, "manual", "unknown", model = cfg.model, tokens = ok.completionTokens, error = bad)
+        }
+        return AnswerDraft(q.qid, answer, "ai", "medium", model = cfg.model, tokens = ok.completionTokens)
+    }
+
+    /** 文本题求解（并发分块）。 */
+    private fun solveText(client: LlmClient, cfg: LlmConfig, questions: List<SolveQuestion>): SolveOutcome {
+        if (questions.isEmpty()) {
+            return SolveOutcome(drafts = emptyList(), complete = true)
         }
 
         /**

@@ -2527,13 +2527,44 @@ eadChaptersFromDom 读活的 DOM。
                 options = it.options.map { o -> SolveOption(o.value, o.label) },
                 blanks = it.blanks,
                 score = it.score,
+                stemImages = it.stemImages,
             )
         }
-        state.addLog("llm", "info", "开始调用模型：${solveQs.size} 道题")
+        /**
+         * **下载题干图 → base64**（2026-11-12 加，扫描卷图片题）。
+         *
+         * 题干没文字只有图的题，视觉模型需要看到图 —— 在宿主侧用
+         * WebView cookie 下载（CDN 图 300ms 间隔连发，不走 API 闸门节奏）。
+         */
+        val solveQsWithImgs = solveQs.map { q ->
+            if (q.stemImages.isEmpty() || q.stem.isNotBlank()) q
+            else {
+                val url = q.stemImages.first()
+                val resp = top.xxtauto.app.net.SimpleHttp.fetchPageWithWebViewCookies(
+                    url, paceGapMs = 300,
+                )
+                val bytes = resp.body
+                if (resp.isOk && bytes.size > 1000) {
+                    val mime = when {
+                        resp.contentType.startsWith("image/") -> resp.contentType
+                        bytes.size > 4 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() -> "image/png"
+                        else -> "image/jpeg"
+                    }
+                    q.copy(
+                        stemImageBase64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
+                        stemImageMime = mime,
+                    )
+                } else {
+                    state.addLog("llm", "warn", "题干图下载失败（HTTP ${resp.code}）：$url")
+                    q
+                }
+            }
+        }
+        state.addLog("llm", "info", "开始调用模型：${solveQsWithImgs.size} 道题（其中图片题 ${solveQsWithImgs.count { it.stemImageBase64 != null }}）")
         state.bgTaskStart("AI 正在自动答题", AppTab.Preview)
-        state.bgTaskProgress("正在生成 ${solveQs.size} 道题的答案…")
+        state.bgTaskProgress("正在生成 ${solveQsWithImgs.size} 道题的答案…")
         Thread {
-            val outcome = Solver.solve(llmClient, llmConfig(), solveQs)
+            val outcome = Solver.solve(llmClient, llmConfig(), solveQsWithImgs, captchaConfig())
             runOnUiThread {
                 state.solving = false
                 state.drafts = outcome.drafts

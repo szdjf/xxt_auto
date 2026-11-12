@@ -19,11 +19,17 @@ export interface RawQuestion {
   /** 页面上的题型标题文本，如「1. 单选题」。用于 typeCode 缺失时兜底。 */
   typeText?: string;
   stem: string;
+  /**
+   * **题干图片 URL**（2026-11-12 加）。
+   * 题干没文字、只有一张图（扫描卷/公式图）时，把图 URL 带回去 ——
+   * 宿主下载后交给视觉模型作答，这类题不再一律标人工。
+   */
+  stemImages?: string[];
   /** 选项：value 是页面实际标识值（A / true），label 是给人看的文本。 */
   options?: Array<{ value: string; label: string }>;
   /** 填空个数。 */
   blanks?: number;
-  /** 题干里有图片 → 需人工。 */
+  /** 题干里有图片 → 需人工（题干有文字时）。 */
   hasImage?: boolean;
   /** 分值。 */
   score?: number;
@@ -87,15 +93,30 @@ export function triage(q: RawQuestion): TriageResult {
   if (type === "unknown") {
     return { qid: q.qid, type, verdict: "manual", reason: "认不出题型" };
   }
+  if (type === "short" || type === "calc") {
+    return { qid: q.qid, type, verdict: "manual", reason: "要写长篇内容" };
+  }
+  /**
+   * **图片题干**（2026-11-12 改，修「扫描卷 0 题能做」）。
+   *
+   * 题干没文字、只有一张图（扫描卷常见，如《非参数统计》整卷图片单选）：
+   * 之前一律标人工 —— 用户整份作业 0 题能做。
+   * 现在：题干图 URL 已带回（stemImages），宿主下载后交给**视觉模型**作答，
+   * 单选/多选/判断这类图片题算「可自动」。填空图片题仍人工（空数+写回都不可靠）。
+   */
+  const stemBlank = !q.stem || q.stem.trim().length === 0;
+  if (stemBlank && (q.stemImages?.length ?? 0) > 0) {
+    if (type === "blank") {
+      return { qid: q.qid, type, verdict: "manual", reason: "图片填空题（空数与内容都不可靠）" };
+    }
+    return { qid: q.qid, type, verdict: "auto" };
+  }
   if (q.hasImage) {
     return { qid: q.qid, type, verdict: "manual", reason: "题干里有图片" };
   }
-  // 题干读不到（纯图片题常见：题干就是一张图，文本为空）→ 人工
-  if (!q.stem || q.stem.trim().length === 0) {
+  // 题干读不到且没有图 → 人工
+  if (stemBlank) {
     return { qid: q.qid, type, verdict: "manual", reason: "读不到题干文字" };
-  }
-  if (type === "short" || type === "calc") {
-    return { qid: q.qid, type, verdict: "manual", reason: "要写长篇内容" };
   }
   if (type === "blank") {
     if (!q.blanks || q.blanks <= 0) {

@@ -234,6 +234,22 @@ export function parseAnswerPage(doc: Document = document): AnswerPageQuestion | 
   });
   const hasImage = hasBigImg || (imgEls.length > 0 && stem.trim().length === 0);
 
+  /**
+   * **题干图片 URL**（2026-11-12 加）：题干没文字只有图时，
+   * 把图的绝对 URL 带回去（宿主下载 → 视觉模型作答）。最多 3 张。
+   */
+  const stemImages = imgEls
+    .map((el) => (el as HTMLImageElement).getAttribute("src") ?? "")
+    .filter((s) => s.length > 0)
+    .slice(0, 3)
+    .map((s) => {
+      try {
+        return new URL(s, location.href).href;
+      } catch {
+        return s;
+      }
+    });
+
   // 题型码
   const typeCode = fieldValue(doc, `type${qid}`) ?? "";
 
@@ -284,6 +300,7 @@ export function parseAnswerPage(doc: Document = document): AnswerPageQuestion | 
     typeCode,
     typeText,
     stem,
+    stemImages,
     options,
     blanks: blanks > 0 ? blanks : undefined,
     hasImage,
