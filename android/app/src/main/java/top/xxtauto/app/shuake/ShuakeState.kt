@@ -198,6 +198,8 @@ class ShuakeState {
     var speed by mutableStateOf(2)
     /** 当前页面的实际倍速。 */
     var currentRate by mutableStateOf(1.0)
+    /** **实测有效倍速**（进度增量÷墙钟，EMA 平滑）—— 极速档跳秒也算进去。0 = 还没测到。 */
+    var effRate by mutableStateOf(0.0)
     /** 是否有 video。 */
     var videoCount by mutableStateOf(0)
     /** 是否在播放。 */
