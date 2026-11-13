@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug 构建专属应用名（2026-11-13 加）。
+
+  用户反馈：手机里同时装了正式包和 debug 包，两个图标都叫「小嫂嫂助手」，
+  分不清打开的是哪个 —— 结果改了正式包，实际开的却是老 debug 包。
+
+  debug sourceSet 的资源会覆盖 main 的同名资源，所以这里把 label 改成
+  带「DEBUG」后缀，桌面上就能一眼区分。
+
+  ⚠️ 两者数据完全独立（不同包名 top.xxtauto.app / top.xxtauto.app.debug），
+     cookie、设置、作业/刷课状态都不共享。
+-->
+<resources>
+    <string name="app_name">小嫂嫂助手 DEBUG 版</string>
+</resources>

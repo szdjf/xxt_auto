@@ -32,15 +32,44 @@ data class ScanResult(
     val ref: top.xxtauto.app.app.WorkRef? = null,
 ) {
     /**
-     * **空题数** —— 这是用户最关心的数字。
+     * **空题数** —— 用户最关心的数字。
      *
      * "空题" = 服务端还没记录答案的题。`total - answered`。
      * 注意这跟"AI 没给出答案"是两回事：这里只看服务端状态。
      */
     val blankCount: Int get() = (total - answered).coerceAtLeast(0)
 
-    /** 有空的题吗（决定要不要显示在"待补"列表里）。 */
-    val hasBlank: Boolean get() = blankCount > 0
+    /**
+     * ⚠️ **"有空的题"要区分两种完全不同的情况**（2026-11-13 修）。
+     *
+     * ## 用户原话
+     *
+     * > 「我意思我要未交干啥，这里面是动都没动的肯定有空题呀，
+     * >   空题的意思是做了但是没做完，懂我意思吗？」
+     *
+     * ## 之前错在哪
+     *
+     * 旧逻辑 `hasBlank = blankCount > 0` —— 只要 `total > answered` 就算。
+     * 于是**一题没动过**的作业（`answered = 0`）也全被列进"有空题"，
+     * 9 份未交作业全部命中，这个列表毫无信息量。
+     *
+     * ## 现在
+     *
+     * 「做了但没做完」= **答过一部分，还剩一部分**（`0 < answered < total`）。
+     *
+     * - `answered == 0` → **完全没动**：整份都是空的，不是一个"缺口"，
+     *   该走「未交」入口去整份做，不该混进"补空题"列表。
+     * - `answered == total` → 已答完，没有空题。
+     * - `0 < answered < total` → **真·有空题**，这才是要补的。
+     */
+    val hasBlank: Boolean get() = total > 0 && answered > 0 && answered < total
+
+    /**
+     * 是否完全没动过（`answered == 0` 且有题）。
+     *
+     * UI 用它把这类作业从"补空题"列表里排除，或单独标注「整份未做」。
+     */
+    val untouched: Boolean get() = total > 0 && answered == 0
 }
 
 /**

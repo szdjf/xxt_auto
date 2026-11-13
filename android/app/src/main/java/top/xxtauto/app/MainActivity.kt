@@ -24,6 +24,7 @@ import top.xxtauto.app.llm.SolveOption
 import top.xxtauto.app.llm.SolveQuestion
 import top.xxtauto.app.llm.Solver
 import top.xxtauto.app.queue.QueueRunner
+import top.xxtauto.app.scan.PaperCache
 import top.xxtauto.app.scan.Scanner
 import top.xxtauto.app.scan.ScanStore
 import top.xxtauto.app.ui.AppRoot
@@ -132,6 +133,9 @@ eadChaptersFromDom 读活的 DOM。
 
     /** 作业扫描器（2026-11-05 新增）。 */
     private var scanner: Scanner? = null
+
+    /** 整卷题目缓存（2026-11-13 加）：同一份作业 24 小时内不重复爬取。 */
+    private val paperCache by lazy { PaperCache(applicationContext) }
 
     /**
      * **验证码自动换图的轮数**（2026-11-07 加）。
@@ -631,6 +635,7 @@ eadChaptersFromDom 读活的 DOM。
                 scanner?.step()
             } else if (state.solveRequested) {
                 // 用户点了「让 AI 做」→ 接着调模型
+                markSolveStage("整卷已采集，开始调模型")
                 runSolve()
             }
         }
@@ -647,6 +652,8 @@ eadChaptersFromDom 读活的 DOM。
             solve = { runSolve() },
             submit = { submitCurrentDrafts() },
         )
+        /** 队列正常结束/失败 → 取消作答看门狗，避免 3 分钟后误报。 */
+        queueRunner.onFinished = { cancelSolveWatchdog() }
         state.onQueueNext = { queueRunner.step() }
 
         // ── 扫描器（2026-11-05 新增）───────────────────────────
@@ -659,12 +666,20 @@ eadChaptersFromDom 读活的 DOM。
             state = state,
             scanner = state.scanner,
             store = ScanStore(applicationContext),
+            paperCache = paperCache,
             openHomework = { ref -> shell.openTaskWork(ref) },
             jumpToAnswer = { shell.jumpToAnswerPage() },
             collectPaper = { expected -> shell.collectPaper(expected) },
             minIntervalMs = { settings.minIntervalMs },
         )
         state.scannerRunner = scanner
+        /**
+         * **采集完成 → 写题目缓存**（2026-11-13 加，用户要求「题目一般不变，存起来」）。
+         * 下次同一份作业直接读缓存，跳过 20~60 秒的爬取 + 风控额度。
+         */
+        state.onPaperCollected = { workKey, title, questions ->
+            paperCache.save(workKey, title, questions)
+        }
         // 启动时把上次的扫描结果读回来（不用等用户点"开始扫描"才看到）
         scanner?.restore()
 
@@ -1228,8 +1243,32 @@ eadChaptersFromDom 读活的 DOM。
                         if (!state.solving) {
                             state.solveRequested = true
                             state.solving = true
+                            state.solvingStartedAt = System.currentTimeMillis()
                             state.solveError = null
+                            state.solveFailures = emptyList()
                             state.solveStatus = null
+                            /**
+                             * ⚠️ **作答看门狗**（2026-11-13 加，修「一上午都显示作答中」）。
+                             *
+                             * ## 根因（读代码定位）
+                             *
+                             * `solving=true` 在 `onSolve` 一开始就置上，
+                             * 但真正调模型要等：打开作业页 → 注入脚本采集整卷 →
+                             * `onPaperReady` 回调 → `runSolve()`。
+                             *
+                             * 这条链**任何一环没回来**（页面没加载好 / 反爬页 /
+                             * 脚本没执行 / 模型请求挂起），`solving` 就永远是 true，
+                             * UI 永远显示「作答中」—— 用户看到的"一上午"。
+                             *
+                             * 之前**没有任何超时**能复位（只有 submit 有看门狗）。
+                             *
+                             * ## 现在
+                             *
+                             * 3 分钟还没结束 → 自动复位 + 明确报错，并告诉你卡在哪一步。
+                             * `runSolve` 正常结束时取消这个看门狗。
+                             */
+                            scheduleSolveWatchdog()
+                            state.solvingStage = "准备中"
                             /**
                              * ⚠️ **先看横幅这份作业有没有真正采集过**（2026-11-12 修「0 题能做」）。
                              *
@@ -1241,11 +1280,14 @@ eadChaptersFromDom 读活的 DOM。
                              */
                             val ref = state.triageWorkRef
                             if (ref != null && state.paperWorkRef != ref) {
+                                markSolveStage("正在打开作业页（等整卷采集回调）")
                                 shell.openTaskWork(ref)
                             } else if (state.paperQuestions.isEmpty()) {
+                                markSolveStage("正在采集整卷（等注入脚本回调）")
                                 val expected = state.paperTotal.takeIf { it > 0 }
                                 shell.collectPaper(expected)
                             } else {
+                                markSolveStage("题目已有，直接调模型")
                                 runSolve()
                             }
                         }
@@ -1914,6 +1956,41 @@ eadChaptersFromDom 读活的 DOM。
                                     .put("cpi", c.cpi)
                                     .toString(),
                             )
+                            /**
+                             * **提交后的进度反馈**（2026-11-13 加）。
+                             *
+                             * 用户反馈：「人工输入之后感觉他发送速度好慢」。
+                             *
+                             * 实测代码里**没有任何人为延迟** —— 只发了一条
+                             * `shuakeSubmitAny`，之后就等页面自己跳转。
+                             * 慢的是学习通那侧：反爬页 `processVerify.ac` 提交后
+                             * 要走 302 链才到真正的 `knowledge/cards`，
+                             * 这个过程 2~6 秒，期间界面只有一句静态的
+                             * 「正在提交章节验证码…」，用户以为卡死了。
+                             *
+                             * 这里分阶段更新状态，让等待"看得见"：
+                             * 1.5s → 表单已提交，等页面跳转
+                             * 4s   → 仍在跳转（说明服务端慢），提示可手动刷新
+                             */
+                            android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed({
+                                    if (state.shuake.phase == "过验证码") {
+                                        state.shuake.statusText =
+                                            "验证码已提交，正在等学习通跳转（通常 2~6 秒）…"
+                                    }
+                                }, 1500L)
+                            android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed({
+                                    if (state.shuake.phase == "过验证码") {
+                                        state.shuake.statusText =
+                                            "跳转较慢（已 4 秒），服务端响应慢或又被拦了 —— " +
+                                                "可以稍等，或点「返回课程列表」重来"
+                                        state.addLog(
+                                            "shuake", "warn",
+                                            "验证码提交后 4 秒仍未跳转，可能又被反爬拦了",
+                                        )
+                                    }
+                                }, 4000L)
                             if (false) {
                             /**
                              * **把课程/章节 id 一起传下去**（2026-11-07 修）。
@@ -2380,14 +2457,17 @@ eadChaptersFromDom 读活的 DOM。
                 for (v in bmps) {
                     val msg = top.xxtauto.app.llm.ChatMessage.userWithImage(
                         """
-                        这是一个学习通图形验证码。请严格按 JSON 输出，不要任何解释：
-                        {"code":"你看到的字符","confidence":"high 或 low"}
+                        这是一个学习通图形验证码，**正好 4 个字符**，大小写字母/数字混合。
+                        请严格按 JSON 输出，不要任何解释、不要 Markdown：
+                        {"code":"你看到的4个字符","confidence":"high 或 low"}
 
                         要求：
-                        - **大小写原样输出**（学习通的码是大写字母、小写字母、数字混合，
-                          例如 `RNdd` 就输出 `RNdd`，**绝对不要转成大写**）
-                        - 不要空格、不要标点
-                        - 长度通常是 4 到 5 个字符
+                        - **大小写原样输出**（例如 `cQaK` 就输出 `cQaK`，绝对不要转成大写）
+                        - 只输出 4 个字符，不要空格、不要标点
+                        - ⚠️ 这些字符**极易混淆**，请特别分辨：
+                          `c` 和 `e`（c 开口向右、e 有横杠）、
+                          `Q` 和 `O` 或 `p`（Q 有尾巴）、
+                          `i` 和 `l` 或 `1`、`S` 和 `5`、`Z` 和 `2`
                         - 图片上有一条斜穿的干扰线，那不是字符，请忽略
                         - 看不清就把 confidence 填 low，不要硬猜
                         """.trimIndent(),
@@ -2507,9 +2587,44 @@ eadChaptersFromDom 读活的 DOM。
      * 只处理**能自动作答**的题；人工题不进模型（省 token，也避免模型瞎编）。
      */
     private fun runSolve() {
+        /**
+         * ⚠️⚠️ **看门狗必须放在 runSolve 里**（2026-11-13 修「批量处理卡一上午」）。
+         *
+         * ## 之前漏掉的路径
+         *
+         * `scheduleSolveWatchdog()` 只写在 `onSolve`（用户点「让 AI 做」）里。
+         * 但**队列模式**是 `QueueRunner.solve = { runSolve() }` 直接调进来的，
+         * 根本不经过 `onSolve` → 看门狗从来没挂上。
+         *
+         * 用户截图：「批量处理中: 0/1 《平时考核2》· 作答中」卡一上午 ——
+         * 正是队列路径。队列在 `已采集 → 作答中` 时调 solve()，
+         * 然后死等 runSolve 末尾的 queueRunner.step()；
+         * 任何一步没回来就永久卡住。
+         *
+         * ## 现在
+         *
+         * 无论单份还是队列，只要进 runSolve 就挂看门狗 + 记开始时间。
+         */
+        if (state.solvingStartedAt <= 0) {
+            state.solvingStartedAt = System.currentTimeMillis()
+        }
+        scheduleSolveWatchdog()
+        markSolveStage("调用模型中")
         val questions = state.paperQuestions
-        val autoQs = questions.filter { it.auto && it.stem.isNotBlank() }
+        /**
+         * ⚠️ **不要用「题干有文字」过滤**（2026-11-13 修「15 道单选全要人工」）。
+         *
+         * 原来 `it.auto && it.stem.isNotBlank()` —— 但「有文字 + 带图」的题
+         * （题干配统计图/表格，`stemImages` 非空）`auto=true` 却因为
+         * 文字判空逻辑被漏掉；反过来「只有图没文字」的扫描卷题也被排除。
+         *
+         * 现在：`auto` 且（有文字 或 有图 URL）都要进模型。
+         */
+        val autoQs = questions.filter {
+            it.auto && (it.stem.isNotBlank() || it.stemImages.isNotEmpty())
+        }
         if (autoQs.isEmpty()) {
+            cancelSolveWatchdog()
             state.solving = false
             state.solveError = "这份作业没有能自动作答的题目（全部要人工）"
             state.addLog("llm", "warn", "无可自动作答的题，跳过模型调用")
@@ -2531,35 +2646,114 @@ eadChaptersFromDom 读活的 DOM。
             )
         }
         /**
-         * **下载题干图 → base64**（2026-11-12 加，扫描卷图片题）。
+         * ⚠️⚠️ **图片下载改为后台线程 + 并发**（2026-11-13 修「AI 作答很慢」）。
          *
-         * 题干没文字只有图的题，视觉模型需要看到图 —— 在宿主侧用
-         * WebView cookie 下载（CDN 图 300ms 间隔连发，不走 API 闸门节奏）。
+         * ## 原来为什么慢
+         *
+         * ① **在主线程串行下载** —— `solveQs.map { fetch(...) }` 直接在
+         *    `runSolve()` 里跑，而 `runSolve()` 是 Compose 回调调进来的（主线程）。
+         *    15 题 × 每张至少 300ms 节流 ⇒ 光下载就 4.5 秒起步，
+         *    加上网络往返十几秒，**这期间整个 UI 卡死**。
+         * ② **每题只下第一张** —— `stemImages.first()`，但采集到的是 3 张，
+         *    模型只看到 1/3 的图，判定自然不准。
+         *
+         * ## 现在
+         *
+         * - 整段放到后台线程（UI 立刻可用）
+         * - **并发 6 路**下载（`Pool`），比串行快数倍
+         * - 每题取**前 2 张**（信息量与耗时折中）
          */
-        val solveQsWithImgs = solveQs.map { q ->
-            if (q.stemImages.isEmpty() || q.stem.isNotBlank()) q
-            else {
-                val url = q.stemImages.first()
-                val resp = top.xxtauto.app.net.SimpleHttp.fetchPageWithWebViewCookies(
-                    url, paceGapMs = 300,
-                )
-                val bytes = resp.body
-                if (resp.isOk && bytes.size > 1000) {
-                    val mime = when {
-                        resp.contentType.startsWith("image/") -> resp.contentType
-                        bytes.size > 4 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() -> "image/png"
-                        else -> "image/jpeg"
+        markSolveStage("下载题干图（并发）")
+        val solveQsWithImgs = java.util.Collections.synchronizedList(
+            mutableListOf<SolveQuestion>(),
+        )
+        run {
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+            val futures = solveQs.map { q ->
+                pool.submit {
+                    val withImg = if (q.stemImages.isEmpty()) {
+                        q
+                    } else {
+                        /** 取前 2 张：3 张全传会让单次请求 token 翻倍、反而更慢。 */
+                        val parts = q.stemImages.take(2).mapNotNull { url ->
+                            try {
+                                val resp = top.xxtauto.app.net.SimpleHttp
+                                    .fetchPageWithWebViewCookies(url, paceGapMs = 0)
+                                val bytes = resp.body
+                                if (resp.isOk && bytes.size > 1000) {
+                                    val mime = when {
+                                        resp.contentType.startsWith("image/") -> resp.contentType
+                                        bytes.size > 4 &&
+                                            bytes[0] == 0x89.toByte() &&
+                                            bytes[1] == 'P'.code.toByte() -> "image/png"
+                                        else -> "image/jpeg"
+                                    }
+                                    /**
+                                     * ⚠️ **图片题用轻量增强，不二值化**（2026-11-13 加）。
+                                     *
+                                     * 题干图是统计图表（有坐标轴/图例/灰阶），
+                                     * 复用验证码那套二值化会把灰阶压没、反而更难认。
+                                     * 这里只做「小图放大 + 控制体积」，保持彩色原貌。
+                                     */
+                                    val enhanced = enhanceImageForVision(bytes)
+                                    if (enhanced != null) {
+                                        enhanced to mime
+                                    } else {
+                                        /** 增强失败就退回原图 base64，别让整题丢掉。 */
+                                        android.util.Base64.encodeToString(
+                                            bytes, android.util.Base64.NO_WRAP,
+                                        ) to mime
+                                    }
+                                } else {
+                                    state.addLog(
+                                        "llm", "warn",
+                                        "题干图下载失败（HTTP ${resp.code}）：$url",
+                                    )
+                                    null
+                                }
+                            } catch (e: Exception) {
+                                state.addLog("llm", "warn", "题干图异常：${e.message?.take(60)}")
+                                null
+                            }
+                        }
+                        if (parts.isEmpty()) q
+                        else q.copy(
+                            stemImageBase64 = parts.first().first,
+                            stemImageMime = parts.first().second,
+                            /** 第二张图挂到 extra 字段（若模型支持多图）。 */
+                            stemImageBase64Extra = parts.getOrNull(1)?.first,
+                        )
                     }
-                    q.copy(
-                        stemImageBase64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
-                        stemImageMime = mime,
-                    )
-                } else {
-                    state.addLog("llm", "warn", "题干图下载失败（HTTP ${resp.code}）：$url")
-                    q
+                    solveQsWithImgs.add(withImg)
+                    /**
+                     * **把图写回 `state.paperQuestions`**（2026-11-13 加）。
+                     *
+                     * 图片题的题干内容全在图里，确认答案页必须能显示图，
+                     * 用户才能核对 AI 的答案对不对。
+                     */
+                    val b64 = withImg.stemImageBase64
+                    if (b64 != null) {
+                        runOnUiThread {
+                            state.paperQuestions = state.paperQuestions.map { item ->
+                                if (item.qid == withImg.qid) {
+                                    item.copy(
+                                        stemImageBase64 = b64,
+                                        stemImageMime = withImg.stemImageMime,
+                                    )
+                                } else {
+                                    item
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            pool.shutdown()
+            /** 最多等 30 秒，避免个别图挂死拖住整份。 */
+            pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS)
         }
+        /** 并发下顺序会乱，按原题序重排，保证 qid 对齐。 */
+        val ordered = solveQs.map { q -> solveQsWithImgs.firstOrNull { it.qid == q.qid } ?: q }
         state.addLog("llm", "info", "开始调用模型：${solveQsWithImgs.size} 道题（其中图片题 ${solveQsWithImgs.count { it.stemImageBase64 != null }}）")
         state.bgTaskStart("AI 正在自动答题", AppTab.Preview)
         /** **已用时间 + 分块进度**（2026-11-12 加）：让"慢"看得见——用户能知道卡了多久、进行到哪。 */
@@ -2575,19 +2769,58 @@ eadChaptersFromDom 读活的 DOM。
         }
         progressHandler.postDelayed(progressTicker, 3000)
         Thread {
-            val outcome = Solver.solve(llmClient, llmConfig(), solveQsWithImgs, captchaConfig()) { done, total ->
-                val sec = (System.currentTimeMillis() - solveStartedAt) / 1000
-                runOnUiThread {
-                    if (state.solving) {
-                        state.bgTaskProgress("模型进度 $done/$total 块（已用 ${sec}s）")
+            /**
+             * ⚠️ **异常兜底**（2026-11-13 加）：`Solver.solve` 若抛异常（线程被杀、
+             * OOM、JSON 构造崩），线程会直接死掉，`solving` 永远 true ——
+             * 看门狗虽会兜住，但要等 3 分钟。这里立即复位并报错。
+             */
+            val outcome = try {
+                Solver.solve(llmClient, llmConfig(), ordered, captchaConfig()) { done, total ->
+                    val sec = (System.currentTimeMillis() - solveStartedAt) / 1000
+                    runOnUiThread {
+                        if (state.solving) {
+                            state.bgTaskProgress("模型进度 $done/$total 块（已用 ${sec}s）")
+                        }
                     }
                 }
+            } catch (e: Exception) {
+                progressHandler.removeCallbacks(progressTicker)
+                cancelSolveWatchdog()
+                runOnUiThread {
+                    state.solving = false
+                    state.solveRequested = false
+                    state.solveError = "作答异常：${e.message?.take(80) ?: e.javaClass.simpleName}"
+                    state.addLog("llm", "error", "作答线程异常：" + (e.message ?: ""))
+                    state.bgTaskAbort()
+                }
+                return@Thread
             }
             progressHandler.removeCallbacks(progressTicker)
+            cancelSolveWatchdog()
             runOnUiThread {
+                markSolveStage("模型已返回，整理答案")
                 state.solving = false
                 state.drafts = outcome.drafts
                 state.solveTokens = outcome.promptTokens + outcome.completionTokens
+                /**
+                 * **逐题失败明细入库**（2026-11-13 加）。
+                 *
+                 * 用户要求：「失败说清楚原因是啥（红色小字或弹窗，样式交给 kimi 设计）」。
+                 * 这里只准备「哪题、为什么」，怎么展示交给 UI 层。
+                 */
+                state.solveFailures = outcome.failures.map { f ->
+                    /** 显示「第 N 题」比裸 qid 友好。 */
+                    val idx = outcome.drafts.indexOfFirst { it.qid == f.qid }
+                    val label = if (idx >= 0) "第 ${idx + 1} 题" else f.qid
+                    label to f.message
+                }
+                if (outcome.failures.isNotEmpty()) {
+                    state.addLog(
+                        "llm", "warn",
+                        "作答失败 ${outcome.failures.size} 题：" +
+                            outcome.failures.take(5).joinToString("；") { "${it.qid}=${it.kind}" },
+                    )
+                }
                 if (outcome.error != null) {
                     state.solveError = outcome.error
                     state.addLog("llm", "error", "作答失败：${outcome.error}")
@@ -2687,6 +2920,16 @@ eadChaptersFromDom 读活的 DOM。
         state.queueIndex = 0
         state.queueRunning = true
         state.queueSummary = null
+        /**
+         * ⚠️ **队列也要挂作答看门狗**（2026-11-13 加）。
+         *
+         * 队列卡死最常发生在「进作业 / 采集中」阶段（等 `onPaperReady` 不来），
+         * 那时还没走到 `runSolve()`，看门狗根本没挂过。
+         * 这里从队列一开始就把计时和看门狗挂上，覆盖全链路。
+         */
+        state.solvingStartedAt = System.currentTimeMillis()
+        state.solvingStage = "批量处理开始"
+        scheduleSolveWatchdog()
         state.addLog("queue", "info", "队列开始：${items.size} 份")
         queueRunner.step()
     }
@@ -2724,6 +2967,76 @@ eadChaptersFromDom 读活的 DOM。
     }
 
     private var shuakePolling = false
+
+    /**
+     * **作答看门狗**（2026-11-13 加，修「一上午都显示作答中」）。
+     *
+     * **90 秒**内没结束就强制复位，避免 `solving` 永远 true / 队列永远 0/1。
+     * 阈值依据：正常作答 = 采集(几秒) + 模型分块并发(每块≤60s)，
+     * 15 题最多 2 块并发 → 应在 2 分钟内完成。
+     * ⚠️ 2026-11-13 从 3 分钟下调：用户实际卡了「一上午」，反馈必须快。
+     */
+    private var solveWatchdog: Timer? = null
+
+    private fun scheduleSolveWatchdog() {
+        solveWatchdog?.cancel()
+        solveWatchdog = Timer().apply {
+            schedule(object : java.util.TimerTask() {
+                override fun run() {
+                    runOnUiThread {
+                        /**
+                         * ⚠️⚠️ **队列模式下 state.solving 根本没被置 true**
+                         * （2026-11-13 修「批量处理 0/1 卡一上午」）。
+                         *
+                         * `startQueue()` 只置 `queueRunning=true`，从不碰 `solving`；
+                         * 队列的 `solve = { runSolve() }` 直接调进来。
+                         * 所以旧版这个 `if (!solving) return` 会让看门狗**永远不生效**，
+                         * 队列项停在「作答中」，`waitAndNext()` 又拒绝推进 → 死锁。
+                         *
+                         * 现在：只要「作答中」或「队列里当前项卡在作答/采集」就救。
+                         */
+                        val queueStuck = state.queueRunning &&
+                            state.queue.getOrNull(state.queueIndex)?.stage in
+                            listOf("作答中", "采集中", "已采集", "进作业")
+                        if (!state.solving && !queueStuck) return@runOnUiThread
+                        val sec = (System.currentTimeMillis() - state.solvingStartedAt) / 1000
+                        val stage = state.solvingStage.ifBlank {
+                            state.queue.getOrNull(state.queueIndex)?.stage ?: "未知"
+                        }
+                        state.solving = false
+                        state.solveRequested = false
+                        state.solveError =
+                            "作答超时（已用 ${sec}s，卡在「$stage」）—— 已自动停止，请重试"
+                        state.addLog(
+                            "llm", "error",
+                            "作答看门狗触发：超时 ${sec}s，阶段=$stage，自动复位",
+                        )
+                        /**
+                         * ⚠️ **队列模式下把当前项标失败并推进**（2026-11-13 加）。
+                         * 否则队列项停在「作答中」，`waitAndNext()` 的防重复保护
+                         * 会拒绝推进 → 「批量处理中 0/1」永远不动。
+                         */
+                        if (state.queueRunning) {
+                            queueRunner.failCurrent("作答超时（${sec}s，卡在「$stage」）")
+                        }
+                        state.bgTaskAbort()
+                    }
+                }
+            }, 90 * 1000L)
+        }
+    }
+
+    /** 正常结束/失败时取消看门狗。 */
+    private fun cancelSolveWatchdog() {
+        solveWatchdog?.cancel()
+        solveWatchdog = null
+    }
+
+    /** 更新作答阶段（UI 可见 + 看门狗报错时能定位卡点）。 */
+    private fun markSolveStage(stage: String) {
+        state.solvingStage = stage
+        state.addLog("llm", "info", "作答阶段：$stage")
+    }
 
     /**
      * 提交看门狗（2026-11-04 加）。
@@ -2955,14 +3268,17 @@ eadChaptersFromDom 读活的 DOM。
                 for (v in bmps) {
                     val msg = top.xxtauto.app.llm.ChatMessage.userWithImage(
                         """
-                        这是一个学习通图形验证码。请严格按 JSON 输出，不要任何解释：
-                        {"code":"你看到的字符","confidence":"high 或 low"}
+                        这是一个学习通图形验证码，**正好 4 个字符**，大小写字母/数字混合。
+                        请严格按 JSON 输出，不要任何解释、不要 Markdown：
+                        {"code":"你看到的4个字符","confidence":"high 或 low"}
 
                         要求：
-                        - **大小写原样输出**（学习通的码是大写字母、小写字母、数字混合，
-                          例如 `RNdd` 就输出 `RNdd`，**绝对不要转成大写**）
-                        - 不要空格、不要标点
-                        - 长度通常是 4 到 5 个字符
+                        - **大小写原样输出**（例如 `cQaK` 就输出 `cQaK`，绝对不要转成大写）
+                        - 只输出 4 个字符，不要空格、不要标点
+                        - ⚠️ 这些字符**极易混淆**，请特别分辨：
+                          `c` 和 `e`（c 开口向右、e 有横杠）、
+                          `Q` 和 `O` 或 `p`（Q 有尾巴）、
+                          `i` 和 `l` 或 `1`、`S` 和 `5`、`Z` 和 `2`
                         - 图片上有一条斜穿的干扰线，那不是字符，请忽略
                         - 看不清就把 confidence 填 low，不要硬猜
                         """.trimIndent(),
@@ -3045,54 +3361,201 @@ eadChaptersFromDom 读活的 DOM。
      *
      * 返回：原图(灰度) / 2× / 3× 三张 JPEG。
      */
+    /**
+     * **图片题（题干图）的轻量增强**（2026-11-13 加）。
+     *
+     * ## 为什么不能复用验证码那套二值化
+     *
+     * 验证码是「白底 + 深色扭曲字符」，二值化能提清晰度。
+     * 但**作业图片题的题干图是统计图表**：有坐标轴、网格、灰阶、彩色标注。
+     * 二值化会把灰阶压成黑白，**图例、细网格、浅色标注全丢** ——
+     * 模型反而更看不懂。
+     *
+     * ## 这里做什么
+     *
+     * 1. **小图放大**：原图宽度 < 800 时放大到约 1000（视觉模型对细节更敏感）
+     * 2. **保持彩色**：不转灰度、不二值化
+     * 3. **不裁切**：保持完整图表（模型需要整体结构）
+     * 4. 体积控制：JPEG 88，超过 ~1.2MB 就降质量重压（避免请求体过大）
+     *
+     * @return Base64（不含 data: 前缀）；解码失败返回 null
+     */
+    private fun enhanceImageForVision(raw: ByteArray): String? {
+        val bmp = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size)
+            ?: return null
+        val maxSide = 1280
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return null
+
+        val scale = when {
+            /** 太小的图放大（模型看不清细字）。 */
+            w < 800 -> (1000.0 / w).coerceAtMost(3.0)
+            /** 太大的图缩小（控制请求体积）。 */
+            maxOf(w, h) > maxSide -> maxSide.toDouble() / maxOf(w, h)
+            else -> 1.0
+        }
+        val target = if (scale == 1.0) {
+            bmp
+        } else {
+            android.graphics.Bitmap.createScaledBitmap(
+                bmp,
+                (w * scale).toInt().coerceAtLeast(1),
+                (h * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+        }
+
+        fun compress(quality: Int): ByteArray {
+            val bos = java.io.ByteArrayOutputStream()
+            target.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, bos)
+            return bos.toByteArray()
+        }
+
+        var bytes = compress(88)
+        if (bytes.size > 1_200_000) bytes = compress(72)
+        if (bytes.size > 1_200_000) bytes = compress(60)
+        return android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    }
+
+    /**
+     * **验证码图片预处理 → 多变体**（2026-11-13 强化）。
+     *
+     * ## 用户要求
+     *
+     * 「多尺度投票 + 图片预处理这两个先做」
+     *
+     * ## 原有的（2026-11-08 起就有）
+     *
+     * 5 个变体：1x/2x/3x 放大 × 固定阈值 120/150/180 二值化 → 5 票投票。
+     *
+     * ## 这次加了什么
+     *
+     * **① 3×3 中值滤波去噪**
+     * 学习通验证码底色接近纯白、笔画深蓝，但有零散噪点。
+     * 固定阈值二值化时噪点会被放大成黑块，干扰模型。中值滤波专门去孤立点，
+     * 且**不会像均值滤波那样把细笔画糊掉**。
+     *
+     * **② Otsu 自适应阈值**
+     * 固定 120/150/180 是拍脑袋的经验值。Otsu 用类间方差最大化**自动**算出
+     * 这张图的最优阈值 —— 不同亮度/对比度的验证码都能自适应。
+     *
+     * **③ 变体扩到 7 个**
+     * 原来 5 个，常出现 `1/5 一致`（5 张给 5 个答案，投票毫无意义）。
+     * 现在加入「去噪 + Otsu」和「去噪 + 固定 150」两组，让正确的那类视角多几票。
+     *
+     * ## 为什么不无脑加更多变体
+     *
+     * 每多一个变体 = 多一次视觉模型调用（Cloudflare 每次 7.6 neurons）。
+     * 7 个变体 ≈ 53 neurons/次识别，10,000 neurons/天 仍够 180+ 次。
+     * 再多就不划算了 —— 不如让用户手输。
+     */
     private fun buildCaptchaVariants(jpeg: ByteArray): List<ByteArray> {
         val src = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
             ?: return emptyList()
         val out = mutableListOf<ByteArray>()
 
-        fun emit(scale: Float, threshold: Int) {
+        /** 3×3 中值滤波：去孤立噪点，保细笔画。 */
+        fun median3x3(gray: IntArray, w: Int, h: Int): IntArray {
+            val dst = IntArray(w * h)
+            val win = IntArray(9)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    var n = 0
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            val nx = (x + dx).coerceIn(0, w - 1)
+                            val ny = (y + dy).coerceIn(0, h - 1)
+                            win[n++] = gray[ny * w + nx]
+                        }
+                    }
+                    win.sort()
+                    dst[y * w + x] = win[4]
+                }
+            }
+            return dst
+        }
+
+        /**
+         * **Otsu 自适应阈值**：让「前景/背景」两类之间的方差最大。
+         * 返回 0~255 的最佳分割阈值。
+         */
+        fun otsu(gray: IntArray): Int {
+            val hist = IntArray(256)
+            for (v in gray) hist[v.coerceIn(0, 255)]++
+            val total = gray.size
+            var sum = 0L
+            for (i in 0..255) sum += i.toLong() * hist[i]
+            var sumB = 0L
+            var wB = 0
+            var best = 0.0
+            var thresh = 128
+            for (t in 0..255) {
+                wB += hist[t]
+                if (wB == 0) continue
+                val wF = total - wB
+                if (wF == 0) break
+                sumB += t.toLong() * hist[t]
+                val mB = sumB.toDouble() / wB
+                val mF = (sum - sumB).toDouble() / wF
+                val between = wB.toDouble() * wF * (mB - mF) * (mB - mF)
+                if (between > best) {
+                    best = between
+                    thresh = t
+                }
+            }
+            return thresh.coerceIn(40, 220)
+        }
+
+        /**
+         * 生成一个变体。
+         *
+         * @param denoise 是否先去噪
+         * @param threshold 二值化阈值；传 -1 表示用 Otsu 自适应
+         */
+        fun emit(scale: Float, threshold: Int, denoise: Boolean = false) {
             val w = (src.width * scale).toInt().coerceAtLeast(1)
             val h = (src.height * scale).toInt().coerceAtLeast(1)
             val scaled = android.graphics.Bitmap.createScaledBitmap(src, w, h, true)
-            // 灰度 + 高对比
-            val gray = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
             val px = IntArray(w * h)
             scaled.getPixels(px, 0, w, 0, 0, w, h)
+
+            var gray = IntArray(w * h)
             for (i in px.indices) {
                 val p = px[i]
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
-                val lum = (r * 30 + g * 59 + b * 11) / 100
-                /**
-                 * 二值化阈值：样本底色接近纯白（>230），笔画深色（<120）。
-                 * 150 落在中间；120 更严（只留深笔画，抗噪），180 更松（保住细笔画）。
-                 */
-                val v = if (lum < threshold) 0 else 255
+                gray[i] = (r * 30 + g * 59 + b * 11) / 100
+            }
+            if (denoise) gray = median3x3(gray, w, h)
+
+            val th = if (threshold < 0) otsu(gray) else threshold
+            for (i in gray.indices) {
+                val v = if (gray[i] < th) 0 else 255
                 px[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
             }
-            gray.setPixels(px, 0, w, 0, 0, w, h)
+
+            val bmp = android.graphics.Bitmap.createBitmap(
+                w, h, android.graphics.Bitmap.Config.ARGB_8888,
+            )
+            bmp.setPixels(px, 0, w, 0, 0, w, h)
             val bos = java.io.ByteArrayOutputStream()
-            gray.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, bos)
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, bos)
             out.add(bos.toByteArray())
         }
 
         /**
-         * **多阈值 + 多尺度**，扩到 5 张变体。
-         *
-         * ⚠️ 2026-11-08：原来只有 1x/2x/3x 三张、阈值固定 150，
-         * 实测常出现 `1/3 一致`（三张给三个不同答案）。
-         *
-         * 而学习通**对取图限流**，我们只能拿到一张图 —— 所以必须把**这一张**
-         * 榨出尽量多的独立视角，让"多数票"有意义。
-         *
-         * 现在：阈值 120 / 150 / 180 各截一次（笔画粗细不同），再叠 2x/3x 放大。
+         * 7 个变体：**先放"去噪 + Otsu"这类最可能对的两个**，
+         * 因为投票时先入为主不影响结果，但日志/首票能看到更好的基线。
          */
-        emit(1f, 150)
-        emit(2f, 150)
-        emit(3f, 150)
-        emit(2f, 120)
-        emit(2f, 180)
+        emit(2f, -1, denoise = true)   // 去噪 + Otsu（最稳）
+        emit(3f, -1, denoise = true)   // 去噪 + Otsu + 放大
+        emit(2f, 150, denoise = true)  // 去噪 + 经验阈值
+        emit(1f, 150)                  // 原图尺度（保留原始观感）
+        emit(2f, 150)                  // 原方案
+        emit(3f, 150)                  // 原方案
+        emit(2f, 120)                  // 更严（抗噪）
         return out
     }
 

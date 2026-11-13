@@ -166,6 +166,25 @@ class QueueRunner(
     }
 
     /**
+     * **把当前队列项标失败并推进**（2026-11-13 加）。
+     *
+     * 用途：作答看门狗超时时调用。
+     * 之前队列项停在「作答中」，`waitAndNext()` 见它不是完成/失败就**拒绝推进**
+     * （第 180 行的防重复保护），于是整个批量处理永远停在 0/1。
+     *
+     * 这个方法绕过那个保护：明确标成「失败」，再走正常推进。
+     */
+    fun failCurrent(reason: String) {
+        val idx = state.queueIndex
+        if (idx < 0 || idx >= state.queue.size) return
+        val items = state.queue.toMutableList()
+        items[idx] = items[idx].copy(stage = "失败", error = reason)
+        state.queue = items
+        state.addLog("queue", "warn", "《${items[idx].homework.title}》$reason")
+        waitAndNext()
+    }
+
+    /**
      * 限速等待后进入下一份。
      *
      * ⚠️ **只有当前项真正结束（完成/失败）才推进 `queueIndex`** ——
@@ -186,11 +205,15 @@ class QueueRunner(
         }.start()
     }
 
+    /** 队列结束回调：宿主取消作答看门狗（2026-11-13 加）。 */
+    var onFinished: (() -> Unit)? = null
+
     private fun finish() {
         // ⚠️ 幂等：多个线程可能同时走到这里（页面探测 + 提交完成都会调 step）
         if (!state.queueRunning) return
         state.queueRunning = false
         state.queueIndex = -1
+        onFinished?.invoke()
         val ok = state.queue.count { it.stage == "完成" }
         val fail = state.queue.count { it.stage == "失败" }
         val skip = state.queue.count { it.error != null && it.stage == "完成" }
@@ -202,6 +225,7 @@ class QueueRunner(
     private fun fail(reason: String) {
         if (!state.queueRunning) return
         state.queueRunning = false
+        onFinished?.invoke()
         state.queueSummary = reason
         state.addLog("queue", "error", reason)
     }

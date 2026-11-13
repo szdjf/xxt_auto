@@ -10,7 +10,7 @@
  * ⚠️ 全部用**同源 fetch**（credentials: include）——不发跨域请求、不导航、不改页面。
  */
 
-import { parseAnswerPage, type AnswerPageQuestion } from "./answer";
+import { parseAnswerPage, parseAllQuestionsOnPage, type AnswerPageQuestion } from "./answer";
 import { triage, type TriageResult } from "../../core/triage";
 
 export interface PaperResult {
@@ -63,6 +63,58 @@ export async function collectPaper(
   const workRelationAnswerId = hiddenFromHtml(firstHtml, "workRelationAnswerId");
   const limitSubmitTimes = hiddenFromHtml(firstHtml, "limitWorkSubmitTimes");
   const randomOptions = (hiddenFromHtml(firstHtml, "randomOptions") ?? "false") === "true";
+
+  /**
+   * ⚠️⚠️ **优先从第一份 HTML 里一次性解析全部题目**（2026-11-13 加）。
+   *
+   * ## 修的 bug
+   *
+   * 新版测验（`div.singleQuesId[data]`）有些作业会把**整卷题目一次性渲染**在
+   * 同一个 HTML 里。而老逻辑是「按 index 翻页、每题一次请求」：
+   * 带 `index=1` 请求时服务端仍返回第 1 题 → `qid` 重复 → `break`
+   * → **整卷只采到 1 题**。
+   *
+   * 后果链：`paperQuestions` 只有 1 条 → 扫描报「没采到题目」→
+   * 题型分流算不出 → 用户看到「0 题能自动做 / 15 题要你自己做」。
+   *
+   * ## 现在
+   *
+   * 用 DOMParser 解析 firstHtml，若发现 **≥2 个题目容器**就直接全部收下
+   * （零额外请求），跳过 index 翻页。
+   */
+  try {
+    const parsedDoc = new DOMParser().parseFromString(firstHtml, "text/html");
+    const multi = parseAllQuestionsOnPage(parsedDoc);
+    if (multi.length >= 2) {
+      warnings.push(`单页内解析到 ${multi.length} 题（跳过 index 翻页）`);
+      return {
+        questions: multi,
+        triage: multi.map((q) =>
+          triage({
+            qid: q.qid,
+            typeCode: q.typeCode,
+            typeText: q.typeText,
+            stem: q.stem,
+            options: q.options,
+            blanks: q.blanks,
+            hasImage: q.hasImage,
+            stemImages: q.stemImages,
+            score: q.score,
+          }),
+        ),
+        enc: enc ?? "",
+        encWork: encWork ?? "",
+        workRelationAnswerId: workRelationAnswerId ?? "",
+        limitSubmitTimes: limitSubmitTimes ?? "",
+        randomOptions,
+        count: multi.length,
+        expected: expectedCount,
+        warnings,
+      } as PaperResult;
+    }
+  } catch (e) {
+    warnings.push(`单页多题解析失败：${e instanceof Error ? e.message : String(e)}`);
+  }
 
   /**
    * 拼出带 index 的翻页 URL。
@@ -118,8 +170,42 @@ export async function collectPaper(
       warnings.push(`第 ${i + 1} 题没解析出内容`);
       break;
     }
+    /**
+     * **诊断：每轮打印 index → qid**（2026-11-13 加）。
+     *
+     * 用于确认「翻页失效」这个假设：若 index=0/1/2 拿到的 qid 全一样，
+     * 就是服务端不认 index 参数（需要换翻页方式）。
+     * ⚠️ 这里只能用 `warnings`（adapter 层拿不到 bridge 的 reportLog），
+     *    最终会随 `整卷采集完成` 一起打到日志里。
+     */
+    warnings.push(
+      `[collect] index=${i} qid=${q.qid} type=${q.typeCode} ` +
+        `stemLen=${q.stem.length} imgs=${(q.stemImages ?? []).length} hasImage=${q.hasImage}` +
+        /**
+         * **题干/图片都为空时把「题目区域」HTML 带出来**（2026-11-13 诊断用）。
+         *
+         * 直接从 `singleQuesId` 起点截，避免 dump 全是 `<head>` 看不到题目结构。
+         */
+        (q.stem.length === 0 && (q.stemImages ?? []).length === 0
+          ? (() => {
+              const at = html.indexOf("singleQuesId");
+              const from = at >= 0 ? Math.max(0, at - 60) : 0;
+              const seg = html.slice(from, from + 3600).replace(/\s+/g, " ");
+              /**
+               * 分 3 段拼进 warnings —— 单条日志过长会被宿主截断，
+               * 分段后每段 ~1200 字符，能完整看到题目结构。
+               */
+              const parts: string[] = [];
+              for (let k = 0; k < seg.length; k += 1200) {
+                parts.push(`RAWP${Math.floor(k / 1200)}=${seg.slice(k, k + 1200)}`);
+              }
+              return " " + parts.join(" ## ");
+            })()
+          : ""),
+    );
     if (seen.has(q.qid)) {
       // 服务端开始重复最后一题 → 说明已经到卷尾
+      warnings.push(`index=${i} 返回重复 qid=${q.qid}，停止翻页`);
       break;
     }
     seen.add(q.qid);
@@ -141,6 +227,20 @@ export async function collectPaper(
         options: q.options,
         blanks: q.blanks,
         hasImage: q.hasImage,
+        /**
+         * ⚠️⚠️ **必须传 stemImages**（2026-11-13 修「15 道单选全判人工」）。
+         *
+         * 之前这里漏了这一行 —— `triage` 拿到 `stemImages=undefined`，
+         * `hasImgs` 判为 false，于是「有图的选择题 → auto」那条新规则
+         * **永远不命中**，直接跌到 `if (q.hasImage) → manual`。
+         *
+         * 真机证据：15 题全是 `type=0 stemLen=0 imgs=3 hasImage=true`，
+         * 采集层明明拿到了 3 张图，但分流结果仍是「可自动 0 / 需人工 15」。
+         *
+         * 上面「单页多题」那条路径传了 stemImages，所以只有走翻页的老路径出错
+         * —— 这正是难查的原因：两条路径行为不一致。
+         */
+        stemImages: q.stemImages,
         score: q.score,
       }),
     ),

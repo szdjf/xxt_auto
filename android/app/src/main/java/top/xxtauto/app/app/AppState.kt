@@ -573,6 +573,18 @@ class AppState {
     var solving by mutableStateOf(false)
 
     /**
+     * **作答开始时间戳**（2026-11-13 加，修「一上午都显示作答中」）。
+     *
+     * 用于：
+     *  - 看门狗判断是不是卡死了（超过阈值就复位）
+     *  - UI 显示"已用时 X"，让用户知道到底慢在哪、卡了多久
+     */
+    var solvingStartedAt by mutableStateOf(0L)
+
+    /** 当前作答卡在哪一步（采集 / 调模型 / 写回），给用户看。 */
+    var solvingStage by mutableStateOf("")
+
+    /**
      * 用户是否点了「让 AI 做」（没点就不自动调模型 —— 省 token 也避免意外）。
      *
      * 采集整卷和调模型是**两件事**：打开作业会自动采集（为了显示题型分流），
@@ -586,6 +598,14 @@ class AppState {
     /** 生成失败时的原因。 */
     var solveError by mutableStateOf<String?>(null)
 
+    /**
+     * **逐题失败明细**（2026-11-13 加）。
+     *
+     * 原来只有一句 `solveError`，用户不知道哪几题失败、为什么。
+     * 现在存 `qid → 中文原因`，UI 可以列出来（红字/弹窗，样式待定）。
+     */
+    var solveFailures by mutableStateOf<List<Pair<String, String>>>(emptyList())
+
     /** 本次生成消耗的 token。 */
     var solveTokens by mutableStateOf(0)
 
@@ -595,6 +615,29 @@ class AppState {
     // ── 整卷采集（M2.4 的输入）──────────────────────────────
     /** 采集到的整卷题目。 */
     var paperQuestions by mutableStateOf<List<QuestionInfo>>(emptyList())
+
+    /**
+     * **按作业缓存采集结果**（2026-11-13 加，修「扫描器误报没采到题目」）。
+     *
+     * ## 问题
+     *
+     * 扫描是串行的：打开作业A → 采集A → harvest A → 打开B → 采集B → …
+     * 但采集是**异步**的。实测日志时序：
+     *
+     * ```
+     * [inject] 整卷采集完成：2 题        ← A 的数据刚回来
+     * [scan] 《第二次作业20261012》扫描失败：没采到题目   ← 但 A 已被判失败
+     * ```
+     *
+     * 采集回调慢 ~200ms，扫描器已推进到下一份，`harvest` 读到的
+     * `paperQuestions` 是空的（或已串成 B 的）→ 误报「没采到题目」。
+     *
+     * ## 修法
+     *
+     * 采集完成时按 `workRef.key` 把题目存进这个表；
+     * `harvest` 先按自己那份作业的 key 查表，查不到才退回全局 `paperQuestions`。
+     */
+    val paperByWork = mutableMapOf<String, List<QuestionInfo>>()
 
     /** 期望题数（详情页给的总数）；null = 未知。 */
     var paperExpected by mutableStateOf<Int?>(null)
@@ -815,6 +858,14 @@ class AppState {
      * 不该塞进状态类里。
      */
     var onPaperReady: (() -> Unit)? = null
+
+    /**
+     * **采集完成后写题目缓存**（2026-11-13 加）。
+     *
+     * 参数：(workKey, 标题, 题目列表)。
+     * 宿主绑到 `PaperCache.save(...)` —— 下次同一份作业直接读缓存，不再爬。
+     */
+    var onPaperCollected: ((String, String, List<QuestionInfo>) -> Unit)? = null
 
     val logs = mutableStateListOf<LogItem>()
 
@@ -1211,7 +1262,9 @@ class AppState {
                         answerFields = q.optJSONArray("answerFields")?.let { arr ->
                             (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { s -> s.isNotBlank() } }
                         } ?: q.optString("answerField").takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList(),
-                        stemImages = q.optJSONArray("stemImages")?.let { arr ->
+                        stemImageBase64 = q.optString("stemImageBase64").takeIf { it.isNotBlank() },
+        stemImageMime = q.optString("stemImageMime").takeIf { it.isNotBlank() },
+        stemImages = q.optJSONArray("stemImages")?.let { arr ->
                             (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { s -> s.isNotBlank() } }
                         } ?: emptyList(),
                     ),
@@ -1222,6 +1275,21 @@ class AppState {
         paperExpected = expected
         // 记下这份整卷属于哪个作业（2026-11-12）——「让 AI 做」按钮据此判断要不要重新打开
         paperWorkRef = triageWorkRef
+        /**
+         * **按作业缓存采集结果**（2026-11-13 加，修「扫描器误报没采到题目」）。
+         *
+         * ⚠️ 必须放在 `paperWorkRef = triageWorkRef` **之后** ——
+         * 之前放在前面，那一刻 `paperWorkRef` 还是 null，缓存根本没写进去。
+         * 扫描器那边按 `hw.ref.taskrefId` 查这张表。
+         */
+        triageWorkRef?.taskrefId?.let { key ->
+            paperByWork[key] = questions
+            /**
+             * **落盘题目缓存**（2026-11-13 加）：下次同一份作业直接读，不再爬。
+             * 标题用 `pageTitle`（页面标题，最接近作业名）。
+             */
+            onPaperCollected?.invoke(key, pageTitle, questions)
+        }
         /**
          * 记下"当前在做哪份作业" —— 真提交审计要用。
          * 页面标题（state.pageTitle 由 WebShell 从 WebView 取）最接近作业名。
@@ -2049,6 +2117,22 @@ data class QuestionInfo(
      * 题干没文字只有图（扫描卷）时非空 —— 宿主下载后交给视觉模型作答。
      */
     val stemImages: List<String> = emptyList(),
+    /**
+     * **题干图 base64（预览页显示用）**（2026-11-13 加）。
+     *
+     * ## 为什么需要
+     *
+     * 图片题的题干和选项内容**全在图片里**，页面 DOM 里没有文字。
+     * 如果确认答案页只显示 `A. A / B. B` 和一个字母答案，
+     * **用户根本无法判断这个答案对不对** —— 只能盲点「保存答案」。
+     *
+     * 现在把宿主下载并增强过的图带回来，预览页直接显示 → 用户能看着题核对答案。
+     *
+     * 只存**第一张**（模型也主要看第一张），避免内存暴涨。
+     */
+    val stemImageBase64: String? = null,
+    /** 题干图 MIME。 */
+    val stemImageMime: String? = null,
 ) {
     /** 题型的中文短名，UI 用。 */
     val typeLabel: String

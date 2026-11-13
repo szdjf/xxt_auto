@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -467,12 +468,65 @@ private fun DraftCard(
                     )
                 }
                 Spacer(Modifier.width(6.dp))
+                /**
+                 * **题干文字为空时，别写「题干没抓到」**（2026-11-13 改）。
+                 *
+                 * 旧文案让用户以为**图片题没抓到图**，其实图抓到了、模型也答了
+                 * （截图里明明写着「来源：AI · llama-3.2-11b-vision-instruct」）。
+                 *
+                 * 真相是：**题干和选项内容本来就在图片里**，页面 DOM 里没有文字，
+                 * 所以 `stem` 为空是**正常**的，不是抓取失败。
+                 *
+                 * 现在明确告诉用户「题干在图里」，并说明有图可看。
+                 */
+                val stemText = question.stem.ifBlank {
+                    if (question.stemImages.isNotEmpty()) {
+                        "（题干在图片里）"
+                    } else {
+                        "（题干没抓到）"
+                    }
+                }
                 Text(
-                    question.stem.ifBlank { "（题干没抓到）" },
+                    stemText,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = if (question.stem.isBlank()) {
+                        MaterialTheme.xxt.textSecondary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
                     modifier = Modifier.weight(1f),
                 )
+            }
+
+            /**
+             * **显示题干图**（2026-11-13 加）。
+             *
+             * 图片题的题干和选项内容**全在图片里**，不显示图的话
+             * 用户只看到 `A. A / B. B` 和一个字母答案，**根本无法核对对错**。
+             */
+            val stemB64 = question.stemImageBase64
+            if (stemB64 != null) {
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                val bmp = remember(stemB64) {
+                    runCatching {
+                        val bytes = android.util.Base64.decode(
+                            stemB64, android.util.Base64.DEFAULT,
+                        )
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            ?.asImageBitmap()
+                    }.getOrNull()
+                }
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = "题干图片",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .clip(XxtDimens.shapeSm),
+                    )
+                }
             }
 
             // 选项（单选题/多选题/判断题才有）
