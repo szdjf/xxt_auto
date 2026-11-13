@@ -2824,7 +2824,18 @@ eadChaptersFromDom 读活的 DOM。
                 if (outcome.error != null) {
                     state.solveError = outcome.error
                     state.addLog("llm", "error", "作答失败：${outcome.error}")
+                    /**
+                     * ⚠️ **失败也要收尾 + 推进队列**（2026-11-13 修「批量 0/1 卡死」）。
+                     * 之前失败分支只报错，`solving` 没复位、看门狗没取消、队列没推进——
+                     * 队列项永远停在「作答中」（实测 401 后卡 6 分钟没动）。
+                     */
+                    cancelSolveWatchdog()
+                    state.solving = false
+                    state.solveRequested = false
                     state.bgTaskAbort()
+                    if (state.queueRunning) {
+                        queueRunner.failCurrent("AI 作答失败：${outcome.error}")
+                    }
                 } else {
                     val ok = outcome.drafts.count { it.source == "ai" }
                     state.solveStatus =
