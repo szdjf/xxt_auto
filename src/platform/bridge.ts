@@ -44,6 +44,11 @@ export interface BridgeMessage {
     | "shuakeTasks"
     | "shuakeSpeed"
     | "shuakeNext"
+    /**
+     * NATIVE 注入页没有「下一节」按钮时，请求宿主切章
+     * （2026-11-13 补类型：宿主 AppState 早就在处理，只是 TS 联合类型漏了）。
+     */
+    | "shuakeNeedNext"
     | "shuakeScroll"
     /** 「交完还能不能改」的探测结果（2026-11-04）。 */
     | "modifiable"

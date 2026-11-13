@@ -33,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,6 +94,20 @@ fun OverviewScreen(
     onSolve: () -> Unit,
     onStartQueue: (Set<String>) -> Unit,
 ) {
+    /** 作答中每秒刷新一次，让「已用时」真的在动（2026-11-13 加）。 */
+    var solveTick by remember { mutableStateOf(0) }
+    LaunchedEffect(state.solving) {
+        while (state.solving) {
+            kotlinx.coroutines.delay(1000)
+            solveTick++
+        }
+    }
+    @Suppress("UNUSED_VARIABLE")
+    val solvingElapsedSec = if (state.solving && state.solvingStartedAt > 0) {
+        solveTick // 触发重组用
+        (System.currentTimeMillis() - state.solvingStartedAt) / 1000
+    } else 0L
+
     var filter by remember { mutableStateOf(TaskFilter.Todo) }
     val today = remember { SimpleDateFormat("M月d日 EEEE", Locale.CHINA).format(Date()) }
 
@@ -368,7 +383,16 @@ fun OverviewScreen(
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
                     Spacer(Modifier.width(XxtDimens.spaceXs))
-                    Text("AI 正在作答…")
+                    /**
+                     * ⚠️ **显示"卡在哪 + 已用时"**（2026-11-13 加）。
+                     * 原来只有一句「AI 正在作答…」，一上午没动静用户完全不知道发生了什么。
+                     * 现在能看到是卡在"等采集回调"还是"模型调用中"，以及用了多久。
+                     */
+                    val sec = if (state.solvingStartedAt > 0) {
+                        (System.currentTimeMillis() - state.solvingStartedAt) / 1000
+                    } else 0L
+                    val stage = state.solvingStage.ifBlank { "准备中" }
+                    Text("作答中：$stage（已用 ${sec}s）")
                 } else {
                     Text("让 AI 做这 ${state.triageAuto} 道题")
                 }
@@ -380,6 +404,42 @@ fun OverviewScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.xxt.urgentFg,
                 )
+            }
+            /**
+             * **逐题失败原因**（2026-11-13 加，功能层最小实现）。
+             *
+             * 用户要求：「失败说清楚原因是啥（可以是红色小字显示在某位置
+             * 或者直接弹窗，这个可交给 kimi 设计）」。
+             *
+             * 这里先做最直接的形态：红字逐条列出「第 N 题 · 原因」，
+             * 最多 6 条 + 「还有 X 题」。
+             * ⚠️ 视觉/交互（是否折叠、是否弹窗、配色）**待 Kimi 出方案后替换**。
+             */
+            if (state.solveFailures.isNotEmpty()) {
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                Column(
+                    modifier = Modifier.padding(horizontal = XxtDimens.spaceMd),
+                ) {
+                    Text(
+                        "有 ${state.solveFailures.size} 题没做出来，原因：",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.xxt.urgentFg,
+                    )
+                    state.solveFailures.take(6).forEach { (label, reason) ->
+                        Text(
+                            "· $label：$reason",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.xxt.urgentFg,
+                        )
+                    }
+                    if (state.solveFailures.size > 6) {
+                        Text(
+                            "…还有 ${state.solveFailures.size - 6} 题",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.xxt.textSecondary,
+                        )
+                    }
+                }
             }
             if (state.hasDrafts) {
                 Spacer(Modifier.height(XxtDimens.spaceXs))

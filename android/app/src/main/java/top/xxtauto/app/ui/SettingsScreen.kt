@@ -101,6 +101,9 @@ fun SettingsScreen(
     var confirmClear by remember { mutableStateOf(false) }
     /** 恢复被隐藏空课的二次确认（2026-11-07 加）。 */
     var confirmRestoreEmpty by remember { mutableStateOf(false) }
+
+    /** 「清除题目缓存」的确认弹窗（2026-11-13 加）。 */
+    var confirmClearPaperCache by remember { mutableStateOf(false) }
     var providerMenu by remember { mutableStateOf(false) }
     var modelMenu by remember { mutableStateOf(false) }
 
@@ -600,20 +603,36 @@ fun SettingsScreen(
         HorizontalDivider(color = MaterialTheme.xxt.outlinePink)
 
         /**
-         * ── **验证码专用视觉模型**（2026-11-07 加）────────────────────
+         * ── **视觉模型（验证码 + 图片题共用）**（2026-11-07 加，2026-11-13 改说明）
          *
-         * 用户反馈：「验证码识别正确率太低了」。
+         * ## 为什么这里是两件事共用
          *
-         * 查配置发现作答模型是 `deepseek-v4.1-flash` —— **非视觉模型**，
-         * 看图只能瞎猜。这里单独给验证码配一个能看图的模型。
+         * `captchaConfig()` 同时被用在：
+         * 1. 刷课章节验证码识别（4 位图形码）
+         * 2. **作业里的图片题**（题干是图、题目在图片里）
          *
-         * 留空 = 复用作答模型；配了就优先用这个识别验证码。
+         * 两条路都需要「能看图的模型」，所以共用这一组配置。
+         * 之前文案只写"验证码识别"，用户配好了却不知道图片题也走它。
+         *
+         * ## 实测状态（2026-11-13，用真实验证码 `cQaK` 测）
+         *
+         * | 候选 | 结果 |
+         * |---|---|
+         * | 混元 hy-vision（tokenhub） | Key 已失效 |
+         * | NVIDIA llama-3.2-90b-vision | 请求超时（国内不通） |
+         * | Gemini 3.6 Flash | 能连通但不稳定，4 次里 3 次 SSL 断/超时，成功那次只输出 1 个字符 |
+         * | Cloudflare llama-3.2-11b-vision | 403，需先去控制台同意社区协议 |
+         *
+         * 留空 = 复用作答模型（多半不是视觉模型，识别率很低）。
          */
-        SectionTitle("验证码识别（可选）")
+        SectionTitle("视觉模型（验证码 + 图片题）")
         Text(
-            "刷课章节验证码识别用。留空会用上面的作答模型 —— " +
-                "但作答模型多半不是视觉模型（如 deepseek-flash），识别率会很低。\n" +
-                "下面三个预设已实测可用，点一下自动填好模型名和端点。",
+            "刷课验证码识别、作业图片题作答**都用这一组配置**。\n" +
+                "留空会用作答模型 —— 但作答模型多半不是视觉模型（如 deepseek-flash），" +
+                "看图只能瞎猜。\n" +
+                "⚠️ 2026-11-13 实测：混元 tokenhub 的 Key 已失效；" +
+                "NVIDIA 国内请求超时；Gemini 不稳定（常 SSL 断连）；" +
+                "Cloudflare llama-3.2-11b-vision 需先去控制台同意社区协议才可用。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.xxt.textSecondary,
         )
@@ -632,8 +651,12 @@ fun SettingsScreen(
         Row(horizontalArrangement = Arrangement.spacedBy(XxtDimens.spaceXs)) {
             listOf(
                 Triple("混元视觉", "hy-vision-2.0-instruct", "https://tokenhub.tencentmaas.com/v1"),
-                Triple("GLM-5V", "glm-5v-turbo", "https://tokenhub.tencentmaas.com/v1"),
-                Triple("通义VL", "qwen-vl-max", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                Triple("Gemini", "gemini-3.6-flash", "https://generativelanguage.googleapis.com/v1beta/openai"),
+                Triple(
+                    "CF-Vision",
+                    "@cf/meta/llama-3.2-11b-vision-instruct",
+                    "https://api.cloudflare.com/client/v4/accounts/***REMOVED_CF_ACCOUNT_ID***/ai/v1",
+                ),
             ).forEach { (label, m, u) ->
                 OutlinedButton(
                     onClick = {
@@ -789,6 +812,26 @@ fun SettingsScreen(
             color = MaterialTheme.xxt.textSecondary,
         )
         Spacer(Modifier.height(XxtDimens.spaceSm))
+        /**
+         * **清除题目缓存**（2026-11-13 加）。
+         *
+         * 采集到的整卷题目会缓存 24 小时（用户要求「题目一般不变，别重复爬」）。
+         * 但作业一旦被老师**重置/换题**，缓存里的旧题干、旧选项就全错 ——
+         * 提交时 qid 对不上，或答案按旧题目写回。
+         * 所以必须给一个手动作废入口。
+         */
+        OutlinedButton(
+            onClick = { confirmClearPaperCache = true },
+            shape = XxtDimens.pill,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("清除题目缓存") }
+        Text(
+            "题目采集后缓存 24 小时，重复扫描不再重新爬取（省时间、少触发风控）。" +
+                "如果作业被老师重置或换过题，点上面清掉，下次会重新采集。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.xxt.textSecondary,
+        )
+        Spacer(Modifier.height(XxtDimens.spaceSm))
         Text(
             "作答结果默认只填不交：提交前必然弹预览，只有你确认才发请求。",
             style = MaterialTheme.typography.bodySmall,
@@ -853,6 +896,41 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmRestoreEmpty = false }) { Text("取消") }
+            },
+        )
+    }
+
+    /**
+     * **清除题目缓存确认**（2026-11-13 加）。
+     *
+     * 作业被老师重置 / 换过题时必须能作废旧缓存，
+     * 否则会按旧题干作答、qid 对不上。
+     */
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    if (confirmClearPaperCache) {
+        AlertDialog(
+            onDismissRequest = { confirmClearPaperCache = false },
+            title = { Text("清除题目缓存？") },
+            text = {
+                Text(
+                    "会删掉已缓存的整卷题目，下次扫描/作答时重新从学习通采集。\n\n" +
+                        "什么时候该清：作业被老师重置、换过题、或题型/题数对不上时。\n" +
+                        "平时不用清，缓存只保留 24 小时。",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    top.xxtauto.app.scan.PaperCache(ctx).clear()
+                    state.paperQuestions = emptyList()
+                    state.triageAuto = 0
+                    state.triageManual = 0
+                    state.triageByType = emptyMap()
+                    state.addLog("scan", "info", "已清除题目缓存，下次会重新采集")
+                    confirmClearPaperCache = false
+                }) { Text("清除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearPaperCache = false }) { Text("取消") }
             },
         )
     }

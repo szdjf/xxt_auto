@@ -18,6 +18,21 @@ data class LlmConfig(
     val model: String,
     val temperature: Double = 0.3,
     val timeoutMs: Int = 60_000,
+    /**
+     * **图片题的单独超时**（2026-11-13 加）。
+     *
+     * ## 为什么要单独设
+     *
+     * 图片题是「每题一次独立视觉调用」，15 题就是 15 次请求；
+     * 而 `timeoutMs = 60s` + `maxRetries = 2` ⇒ **单题最坏 180 秒**。
+     * 4 路并发下，一道卡死的题能把整份拖到几分钟，用户只觉得"卡住了"。
+     *
+     * ## 35 秒的依据
+     *
+     * 视觉模型正常响应 3~15 秒；超过 35 秒基本是限流排队或网络异常，
+     * **快速失败比死等更有价值** —— 失败会给明确原因，用户能决定重试还是手填。
+     */
+    val imageTimeoutMs: Int = 35_000,
     val maxRetries: Int = 2,
     /** 是否尝试 `response_format: json_object`（不支持会自动降级）。 */
     val preferJsonMode: Boolean = true,

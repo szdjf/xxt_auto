@@ -97,22 +97,60 @@ export function triage(q: RawQuestion): TriageResult {
     return { qid: q.qid, type, verdict: "manual", reason: "要写长篇内容" };
   }
   /**
-   * **图片题干**（2026-11-12 改，修「扫描卷 0 题能做」）。
+   * **带图单选题 → 交给视觉模型**（2026-11-13 改，修「15 道单选全要自己做」）。
    *
-   * 题干没文字、只有一张图（扫描卷常见，如《非参数统计》整卷图片单选）：
-   * 之前一律标人工 —— 用户整份作业 0 题能做。
-   * 现在：题干图 URL 已带回（stemImages），宿主下载后交给**视觉模型**作答，
-   * 单选/多选/判断这类图片题算「可自动」。填空图片题仍人工（空数+写回都不可靠）。
+   * ## 用户反馈
+   *
+   * 「选择题还要我自己做吗？为什么是因为他不是视觉模型，里面有些图片做不了吗」
+   *
+   * ## 真因
+   *
+   * 原规则只放行「**完全没有文字**且只有图」的题（扫描卷），
+   * 但**「有文字 + 带图」的题**（题干配表格/公式/统计图，`hasImage=true`）
+   * 被第 114 行一律判 manual —— 用户整份 15 道单选 0 题能做。
+   *
+   * 这不是"没有视觉模型"的问题：宿主早就有 `stemImageBase64` 通道，
+   * `Solver.solve` 也会把图片题分流给视觉模型（`imageQs`）。
+   * 问题纯粹是**分流规则提前把这些题排除了**，根本没机会进模型。
+   *
+   * ## 现在
+   *
+   * 单选/多选/判断题：
+   * - 有图（无论有没有文字）→ **auto**，宿主下载图交给视觉模型
+   * - 有文字无图 → auto（老路径）
+   * - 只有图无文字 → auto（扫描卷路径）
+   *
+   * 仍判 manual 的：
+   * - 填空/简答/计算（写回不可靠、要人工判断）
+   * - 认不出题型
+   * - 没有图片 URL 也没文字（读不到题干）
    */
   const stemBlank = !q.stem || q.stem.trim().length === 0;
-  if (stemBlank && (q.stemImages?.length ?? 0) > 0) {
+  const hasImgs = (q.stemImages?.length ?? 0) > 0;
+  const choiceLike = type === "single" || type === "multiple" || type === "judge";
+
+  if (hasImgs && choiceLike) {
+    /** 选择题带图 → 视觉模型能做（不管文字有没有）。 */
+    if (!q.options || q.options.length === 0) {
+      return { qid: q.qid, type, verdict: "manual", reason: "没解析到选项" };
+    }
+    return { qid: q.qid, type, verdict: "auto" };
+  }
+  if (stemBlank && hasImgs) {
     if (type === "blank") {
       return { qid: q.qid, type, verdict: "manual", reason: "图片填空题（空数与内容都不可靠）" };
     }
     return { qid: q.qid, type, verdict: "auto" };
   }
   if (q.hasImage) {
-    return { qid: q.qid, type, verdict: "manual", reason: "题干里有图片" };
+    /**
+     * 走到这里说明：有图但**没拿到图片 URL**（`stemImages` 空）。
+     * 视觉模型看不到图 → 只能人工。这是唯一该判 manual 的图片情况。
+     */
+    return {
+      qid: q.qid, type, verdict: "manual",
+      reason: "题干有图但没取到图片地址",
+    };
   }
   // 题干读不到且没有图 → 人工
   if (stemBlank) {

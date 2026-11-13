@@ -456,6 +456,35 @@ fun AppRoot(
                                 state.shuake.tasks = emptyList()
                                 state.shuake.inStudyPage = false
                                 state.shuake.courseEnc = null
+                                /**
+                                 * ⚠️⚠️ **必须同时停掉注入脚本的自动刷课**（2026-11-13 修）。
+                                 *
+                                 * ## 修的 bug
+                                 *
+                                 * 用户反馈：「打开视频播放了，让他自动刷课，现在突然停了」，
+                                 * 截图同时出现矛盾状态：
+                                 * - 状态栏「共 24 门课，选一门开始」（课程列表态）
+                                 * - 任务列表却还有 `1.2.mp4 视频`
+                                 * - 控制台「本节没有视频播放器（文档类）」
+                                 *
+                                 * ## 根因
+                                 *
+                                 * 这里只清了**宿主**状态，没告诉**注入脚本**停下来。
+                                 * 脚本里的 `autoTimer` 还在旧页面上每 3 秒跑一轮，
+                                 * 继续上报 `shuakeTasks` / `shuakeSpeed` →
+                                 * 宿主刚清空的 `tasks` 又被填回来 → 界面变成
+                                 * "半列表半播放"的僵尸态。
+                                 *
+                                 * 页面已不是学习页，`video` 自然找不到 → `videoCount=0`
+                                 * → autoTick 什么都不做 → 用户看到就是"停了"。
+                                 *
+                                 * ## 现在
+                                 *
+                                 * 回列表 = 彻底退出刷课：
+                                 * `onShuakeToggleAuto(false)` 会下发 `shuakeAuto{on:false}`
+                                 * 停掉脚本定时器，并清宿主侧的自动刷课状态。
+                                 */
+                                onShuakeToggleAuto(false)
                                 /** 回列表时清掉"拉取中"标记，否则下次进来会误判失败。 */
                                 state.shuake.chapterFetchStarted = false
                                 state.shuake.phase = "选课程"

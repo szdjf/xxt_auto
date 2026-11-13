@@ -197,8 +197,12 @@ export function readOptions(container: Element): Array<{ value: string; label: s
  *
  * 返回 null 表示这一页不是答题页（或还没渲染完）。
  */
-export function parseAnswerPage(doc: Document = document): AnswerPageQuestion | null {
-  const container = doc.querySelector<HTMLElement>("div.singleQuesId[data]");
+export function parseAnswerPage(
+  doc: Document = document,
+  /** 可选：指定解析哪个容器（多题同页时用）。不传则取第一个。 */
+  target?: HTMLElement,
+): AnswerPageQuestion | null {
+  const container = target ?? doc.querySelector<HTMLElement>("div.singleQuesId[data]");
   if (!container) return null;
 
   const qid = (container.getAttribute("data") ?? "").trim();
@@ -324,4 +328,47 @@ export function parseTypeSummaryText(doc: Document = document): string | null {
   const body = doc.body?.innerText ?? "";
   const m = body.match(/共包含[^。]{0,80}。?/);
   return m ? m[0].trim() : null;
+}
+
+
+/**
+ * **一次解析页面上所有题目**（2026-11-13 加，修「整卷只采到 1 题」）。
+ *
+ * ## 背景
+ *
+ * 新版测验骨架（`div.singleQuesId[data]`）在某些作业里会把**整卷题目一次性
+ * 渲染进同一个 HTML**（尤其 `doHomeWork` 直接返回时）。
+ *
+ * 而老采集逻辑是「按 index 翻页、每题发一次请求」：
+ * 第 2 次带 `index=1` 请求，服务端仍返回同一题 → `qid` 重复 →
+ * `break` → **整卷只采到 1 题** → 宿主 `paperQuestions` 只有 1 条 →
+ * 扫描报「没采到题目」、题型分流算不出东西。
+ *
+ * ## 现在
+ *
+ * 先看当前文档里有几个 `div.singleQuesId[data]`：
+ * - ≥2 个 → 直接全部解析（零额外请求，最准）
+ * - 1 个 → 交给老的翻页逻辑
+ */
+export function parseAllQuestionsOnPage(doc: Document = document): AnswerPageQuestion[] {
+  let containers: HTMLElement[] = [];
+  try {
+    containers = Array.from(
+      doc.querySelectorAll<HTMLElement>("div.singleQuesId[data]"),
+    );
+  } catch {
+    return [];
+  }
+  if (containers.length === 0) return [];
+
+  const out: AnswerPageQuestion[] = [];
+  const seen = new Set<string>();
+  for (const c of containers) {
+    const q = parseAnswerPage(doc, c);
+    if (!q) continue;
+    if (seen.has(q.qid)) continue;
+    seen.add(q.qid);
+    out.push(q);
+  }
+  return out;
 }

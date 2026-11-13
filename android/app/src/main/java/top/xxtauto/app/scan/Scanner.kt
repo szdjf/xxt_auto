@@ -46,6 +46,13 @@ class Scanner(
     private val state: AppState,
     val scanner: ScannerState,
     private val store: ScanStore,
+    /**
+     * **整卷题目缓存**（2026-11-13 加，用户要求「题目一般不变，存起来下次不用爬」）。
+     *
+     * 命中则跳过网络采集，直接用缓存填充 `paperQuestions` → 扫描从
+     * 20~60 秒/份 降到接近 0。
+     */
+    private val paperCache: PaperCache,
     private val openHomework: (top.xxtauto.app.app.WorkRef) -> Unit,
     private val jumpToAnswer: () -> Unit,
     private val collectPaper: (expected: Int) -> Unit,
@@ -80,7 +87,13 @@ class Scanner(
     private var stageStartedAt = 0L
 
     /** 单阶段超时（毫秒）。页面加载 + 采集一般 8~15 秒，给到 45 秒很宽松。 */
-    private val stageTimeoutMs = 45_000L
+    /**
+     * 单阶段超时（2026-11-13 从 45 秒放宽到 90 秒）。
+     *
+     * 原因：实测「11 题那份」采集要 60 秒以上（逐题 index 翻页 + 网络抖动），
+     * 45 秒会把正常但偏慢的作业误判成"没采到题目"。
+     */
+    private val stageTimeoutMs = 90_000L
 
     /**
      * 心跳线程（2026-11-05 补）。
@@ -271,7 +284,23 @@ class Scanner(
          * 不做这个的话，一个坏页面能让整个扫描永久卡住。
          */
         if (stage in listOf("等详情页", "等答题页", "采集中") && stageTimedOut()) {
-            recordError(hw, "页面超时（45 秒内没到预期页面）")
+            /**
+             * ⚠️ **超时前先看有没有已经采到数据**（2026-11-13 修「没采到题目」误报）。
+             *
+             * 实测：《非参数统计》那两份作业的采集请求发出去了，但回调很慢，
+             * 45 秒超时后被判失败 → 扫出来「没采到题目」。
+             * 其实数据可能刚好在这一刻到了，直接 harvest 就能用。
+             */
+            if (stage == "采集中" && state.paperQuestions.isNotEmpty()) {
+                state.addLog(
+                    "scan", "info",
+                    "《${hw.title}》超时但已有 ${state.paperQuestions.size} 题，直接用",
+                )
+                harvest(hw)
+                nextWork()
+                return
+            }
+            recordError(hw, "页面超时（${stageTimeoutMs / 1000} 秒内没到预期页面）")
             nextWork()
             return
         }
@@ -331,6 +360,35 @@ class Scanner(
                 // 记下"这份作业是谁"——总览页「让 AI 做」按钮靠它重新打开→采集→作答（2026-11-12）
                 state.triageWorkRef = hw.ref
                 state.paperWorkRef = null
+                /**
+                 * ⚠️⚠️ **先查题目缓存**（2026-11-13 加，用户需求）。
+                 *
+                 * > 「作业的题目一般是不变的，可以存起来，下次就不用爬取了」
+                 *
+                 * 命中就**跳过网络采集**（省 20~60 秒/份 + 风控额度），
+                 * 直接用缓存填 `paperQuestions` → 走 harvest。
+                 */
+                val cached = paperCache.load(keyOf(hw))
+                if (cached != null && cached.questions.isNotEmpty()) {
+                    state.paperQuestions = cached.questions
+                    state.paperByWork[keyOf(hw)] = cached.questions
+                    state.paperWorkRef = hw.ref
+                    state.triageWorkRef = hw.ref
+                    state.triageAuto = cached.questions.count { it.auto }
+                    state.triageManual = cached.questions.size - state.triageAuto
+                    state.triageByType = cached.questions.groupingBy { it.type }.eachCount()
+                    state.triageSource = "paper"
+                    state.triageStable = true
+                    state.addLog(
+                        "scan", "info",
+                        "《${hw.title}》命中题目缓存（${cached.questions.size} 题，" +
+                            "${cached.ageHours} 小时前采的），跳过爬取",
+                    )
+                    enterStage("采集中")
+                    harvest(hw)
+                    nextWork()
+                    return
+                }
                 val expected = 0  // 让脚本全采（不依赖可能串了的 paperTotal）
                 collectPaper(expected)
             }
@@ -347,7 +405,50 @@ class Scanner(
      * 把当前 `state.paperQuestions` 的结果落成一条 [ScanResult]。
      */
     private fun harvest(hw: HomeworkItem) {
-        val qs = state.paperQuestions
+        /**
+         * ⚠️ **先按本份作业的 key 查缓存**（2026-11-13 加）。
+         *
+         * 采集是异步的，回调可能比扫描器慢 ~200ms；直接用全局
+         * `state.paperQuestions` 会读到空值或下一份作业的数据，
+         * 误报「没采到题目（页面可能不是答题页）」。
+         */
+        val key = hw.ref?.taskrefId
+        var cached = key?.let { state.paperByWork[it] }
+        /**
+         * ⚠️⚠️ **采集比 harvest 慢 → 这里短暂等待**（2026-11-13 修「没采到题目」）。
+         *
+         * ## 实测证据
+         *
+         * ```
+         * [harvest] 《第二次作业20261012》hwKey=58131962
+         *            cacheKeys=[58252448, 58159142, 58132045]  ← 没有 58131962
+         *            hit=false global=0
+         * ```
+         * 紧接着的下一份 `cacheKeys` 里才出现 `58131962` ——
+         * 说明**采集结果晚于 harvest 到达**，扫描器推进太快。
+         *
+         * ## 现在
+         *
+         * 查不到就**最多等 3 秒**（每 300ms 轮询一次）。
+         * 采集通常在几百毫秒内回来，等一下就命中，不用把整份判失败。
+         */
+        if (cached == null) {
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (cached == null && System.currentTimeMillis() < deadline) {
+                try {
+                    Thread.sleep(300)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                cached = key?.let { state.paperByWork[it] }
+            }
+        }
+        state.addLog(
+            "scan", "debug",
+            "[harvest] 《${hw.title}》hwKey=$key hit=${cached != null} " +
+                "global=${state.paperQuestions.size}",
+        )
+        val qs = cached ?: state.paperQuestions
         if (qs.isEmpty()) {
             recordError(hw, "没采到题目（页面可能不是答题页）")
             return

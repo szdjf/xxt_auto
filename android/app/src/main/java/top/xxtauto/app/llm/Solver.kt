@@ -39,6 +39,13 @@ data class SolveQuestion(
     val stemImageBase64: String? = null,
     /** 题干图 MIME。 */
     val stemImageMime: String = "image/jpeg",
+    /**
+     * **第二张题干图**（2026-11-13 加）。
+     *
+     * 采集到 3 张图时，前 2 张一起给视觉模型 —— 只给 1 张会丢信息
+     * （统计题常有多张图表），3 张全给又会让 token 翻倍变慢。
+     */
+    val stemImageBase64Extra: String? = null,
 )
 
 data class SolveOption(val value: String, val label: String)
@@ -69,6 +76,35 @@ data class SolveOutcome(
     val completionTokens: Int = 0,
     val latencyMs: Long = 0,
     val error: String? = null,
+    /**
+     * **失败明细**（2026-11-13 加）。
+     *
+     * 原来只汇总成一句 `error`（`errors.firstOrNull()`），
+     * 用户根本不知道"哪几题失败、为什么失败"——到底是超时、被限流、
+     * Key 错了、还是模型返回的东西解析不出来。
+     *
+     * 现在按题记录，UI 可以逐条显示（红字/弹窗，具体样式待定）。
+     */
+    val failures: List<SolveFailure> = emptyList(),
+)
+
+/**
+ * 一题作答失败的明细（2026-11-13 加）。
+ *
+ * @param qid 题号（页面上用来定位）
+ * @param kind 失败类型 —— 决定用户该做什么：
+ *   - `timeout` 超时 → 可重试
+ *   - `rateLimited` 限流 → 等一会儿再试 / 减少并发
+ *   - `unauthorized` Key 无效 → 去设置里检查
+ *   - `parse` 模型返回格式不对 → 可重试
+ *   - `noImage` 题干图没下载到 → 网络问题
+ *   - `other` 其它
+ * @param message 给用户看的一句话（中文、不含敏感信息）
+ */
+data class SolveFailure(
+    val qid: String,
+    val kind: String,
+    val message: String,
 )
 
 object Solver {
@@ -109,8 +145,18 @@ object Solver {
          * （宿主已把题干图下载成 base64），每题一次调用、多线程并发。
          * 文本题走原来的并发分块路径。
          */
-        val imageQs = questions.filter { it.stemImageBase64 != null && it.stem.isBlank() }
-        val textQs = questions.filter { it.stemImageBase64 == null || it.stem.isNotBlank() }
+        /**
+         * ⚠️ **"有文字 + 带图"也是图片题**（2026-11-13 改）。
+         *
+         * 原来 `imageQs = stemImageBase64 != null && stem.isBlank()` ——
+         * 只把「纯图无字」当图片题。但用户那 15 道单选题是
+         * **题干有文字 + 配统计图**，`hasImage=true` 却被规则排除，
+         * 整份作业 0 题能做，用户问「不是视觉模型的问题吗」。
+         *
+         * 现在：**只要有题干图就走视觉模型**（文字一并带上，模型看图+看字更准）。
+         */
+        val imageQs = questions.filter { it.stemImageBase64 != null }
+        val textQs = questions.filter { it.stemImageBase64 == null }
 
         // 进度计数：块数 + 图片题数 = 总单元数，每完成一个单元回调一次
         val totalUnits =
@@ -162,7 +208,25 @@ object Solver {
     }
 
     /**
-     * **全部是图片题**：每题一个线程并发调视觉模型，按原题序拼结果。
+     * **全部是图片题**：限并发调视觉模型，按原题序拼结果。
+     *
+     * ⚠️⚠️ **限制并发数（2026-11-13 修「AI 作答很慢」）**。
+     *
+     * ## 原来为什么慢
+     *
+     * 旧实现是 `imageQs.map { Thread { solveImageOne(...) }.also { it.start() } }`
+     * —— **每题一个线程、全部同时发**。
+     *
+     * 15 道图片题 = 瞬间 15 个并发请求打到同一个 API 端点。
+     * 服务端通常按 QPS 限流，超出的请求会被排队 / 返回 429 /
+     * 触发 `LlmClient` 的重试退避 → **总耗时反而比串行还长**。
+     *
+     * ## 现在
+     *
+     * 用固定大小线程池（[IMAGE_CONCURRENCY] = 4 路并行）：
+     * - 既保留并发收益（4 路 ≫ 1 路）
+     * - 又不会把服务端打爆触发限流
+     * - 15 题 ÷ 4 ≈ 4 轮，每轮 ~3-8s ⇒ 约 15~30s 完成（原来可能几分钟）
      */
     private fun solveImages(
         client: LlmClient,
@@ -170,24 +234,97 @@ object Solver {
         imageQs: List<SolveQuestion>,
         onUnitDone: () -> Unit = {},
     ): SolveOutcome {
+        /** **图片题用更短的超时**（2026-11-13 加）：快速失败 + 明确原因，比死等 180s 好。 */
+        val imgCfg = cfg.copy(timeoutMs = cfg.imageTimeoutMs)
         val drafts = java.util.concurrent.ConcurrentHashMap<String, AnswerDraft>()
-        val errors = java.util.concurrent.ConcurrentLinkedQueue<String>()
-        val threads = imageQs.map { q ->
-            Thread {
-                val d = solveImageOne(client, cfg, q)
+        val failures = java.util.concurrent.ConcurrentLinkedQueue<SolveFailure>()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(
+            IMAGE_CONCURRENCY.coerceAtMost(imageQs.size.coerceAtLeast(1)),
+        )
+        val futures = imageQs.map { q ->
+            pool.submit {
+                val d = solveImageOne(client, imgCfg, q)
                 drafts[q.qid] = d
-                if (d.error != null) errors.add("${q.qid}: ${d.error}")
+                if (d.error != null) {
+                    failures.add(
+                        SolveFailure(
+                            qid = q.qid,
+                            kind = classifyFailure(d.error),
+                            message = friendlyFailure(d.error),
+                        ),
+                    )
+                }
                 onUnitDone()
-            }.also { it.start() }
+            }
         }
-        threads.forEach { it.join() }
-        val ordered = imageQs.map { q -> drafts[q.qid] ?: AnswerDraft(q.qid, "", "manual", "unknown", error = "线程异常") }
+        pool.shutdown()
+        /**
+         * 等待上限：按【轮数 × (单题超时 + 余量)】算。
+         *
+         * 原来写死 90s/轮，而单题超时现在 35s、`maxRetries=2` ⇒ 最坏 105s/题，
+         * 一轮 4 题并行 ⇒ 一轮最坏 105s。所以取 `轮数 × (imageTimeout*3 + 30)`。
+         */
+        val rounds = (imageQs.size + IMAGE_CONCURRENCY - 1) / IMAGE_CONCURRENCY
+        val waitSec = (rounds * (cfg.imageTimeoutMs / 1000 * 3 + 30)).toLong()
+        pool.awaitTermination(waitSec, java.util.concurrent.TimeUnit.SECONDS)
+        futures.forEach { runCatching { it.get() } }
+        val ordered = imageQs.map { q ->
+            drafts[q.qid] ?: AnswerDraft(q.qid, "", "manual", "unknown", error = "超时未返回")
+        }
+        /** 兜底：没进线程（`awaitTermination` 超时）的题也要有明细。 */
+        val covered = failures.map { it.qid }.toSet()
+        ordered.filter { it.source != "ai" && it.qid !in covered }.forEach { d ->
+            failures.add(
+                SolveFailure(
+                    qid = d.qid,
+                    kind = "timeout",
+                    message = "超过 ${cfg.imageTimeoutMs / 1000} 秒未返回，可能网络慢或被限流",
+                ),
+            )
+        }
         return SolveOutcome(
             drafts = ordered,
             complete = ordered.all { it.source == "ai" && it.answer.isNotBlank() },
             latencyMs = 0,
-            error = errors.firstOrNull(),
+            error = failures.firstOrNull()?.message,
+            failures = failures.toList(),
         )
+    }
+
+    /**
+     * 把底层错误串归类成给用户看的原因（2026-11-13 加）。
+     *
+     * 分类依据是 `LlmClient` 里 `friendly(code, body)` 产出的中文文案，
+     * 以及异常信息里的关键字 —— 不依赖具体厂商。
+     */
+    private fun classifyFailure(err: String?): String {
+        val e = err ?: return "other"
+        return when {
+            e.contains("超时") || e.contains("timeout", true) || e.contains("timed out", true) ->
+                "timeout"
+            e.contains("限流") || e.contains("429") || e.contains("频率") || e.contains("过多") ->
+                "rateLimited"
+            e.contains("Key") || e.contains("401") || e.contains("403") ||
+                e.contains("鉴权") || e.contains("未授权") -> "unauthorized"
+            e.contains("解析") || e.contains("JSON") || e.contains("格式") -> "parse"
+            e.contains("图片") || e.contains("image") -> "noImage"
+            e.contains("网络") || e.contains("连接") || e.contains("DNS") -> "network"
+            else -> "other"
+        }
+    }
+
+    /** 把失败原因压缩成一句人话（不带 qid，UI 自己拼）。 */
+    private fun friendlyFailure(err: String?): String {
+        val e = err ?: return "未知原因"
+        return when (classifyFailure(e)) {
+            "timeout" -> "请求超时（网络慢或模型排队）"
+            "rateLimited" -> "被接口限流，稍后重试或减少题量"
+            "unauthorized" -> "API Key 无效或无权限，去设置里检查"
+            "parse" -> "模型返回格式不对，可重试"
+            "noImage" -> "题干图片没下载到，检查网络"
+            "network" -> "网络连接失败"
+            else -> e.take(60)
+        }
     }
 
     /** 单题视觉作答：把题干图（base64）+ 选项发给视觉模型，只拿这一题的答案。 */
@@ -212,14 +349,56 @@ object Solver {
             return AnswerDraft(q.qid, "", "manual", "unknown", model = cfg.model, error = r.message)
         }
         val ok = r as LlmResult.Ok
-        val answer = try {
-            val obj = JSONObject(ok.content.let { JsonExtract.extract(it) ?: it })
-            obj.optString("answer").trim()
-        } catch (_: Exception) {
-            ""
+        /**
+         * **解析答案：JSON → 裸答案 → 文本兜底**（2026-11-13 强化）。
+         *
+         * ## 为什么不能只认 JSON
+         *
+         * 用户在「确认答案」页看到 14 题全是「视觉模型没给出答案」。
+         * 除了 `cloudflareVision` 忽略 jsonMode 那个 bug 之外，
+         * 小模型即使收到 JSON 指令，也常返回：
+         * - `A`（裸选项）
+         * - `The answer is A`
+         * - `"A"`
+         * 这些都不是合法 JSON，`optString("answer")` 一律取空。
+         *
+         * ## 现在
+         *
+         * 1. 先按 JSON 取 `answer`
+         * 2. 失败 → 抓第一个独立的大写选项字母（A~H）
+         * 3. 再失败 → 取首行非空文本（截断 120 字）
+         */
+        val answer = run {
+            /** ① JSON 路径。 */
+            val fromJson = try {
+                val obj = JSONObject(ok.content.let { JsonExtract.extract(it) ?: it })
+                obj.optString("answer").trim()
+            } catch (_: Exception) {
+                ""
+            }
+            if (fromJson.isNotEmpty()) return@run fromJson
+
+            val txt = ok.content.trim()
+            /** ② 裸选项字母：单独出现的 A~H（避免从单词里误抓）。 */
+            Regex("(?:^|[^A-Za-z])([A-H])(?:[^A-Za-z]|$)").find(txt)?.let { m ->
+                val letter = m.groupValues[1]
+                /** 只有题目确实是选择题时才认字母。 */
+                if (q.type == "single" || q.type == "multiple" || q.type == "judge") {
+                    return@run letter
+                }
+            }
+            /** ③ 文本兜底：首行非空、去引号、截断。 */
+            txt.lineSequence().map { it.trim().trim('"', '\'', '。', '.', ',') }
+                .firstOrNull { it.isNotBlank() && !it.startsWith("{") }
+                ?.take(120) ?: ""
         }
         if (answer.isEmpty()) {
-            return AnswerDraft(q.qid, "", "manual", "unknown", model = cfg.model, tokens = ok.completionTokens, error = "视觉模型没给出答案")
+            return AnswerDraft(
+                q.qid, "", "manual", "unknown",
+                model = cfg.model, tokens = ok.completionTokens,
+                error = "视觉模型没给出答案（原文：" +
+                    ok.content.trim().take(60).replace("\n", " ") + "）",
+            )
         }
         val bad = checkShape(q, answer)
         if (bad != null) {
@@ -292,6 +471,17 @@ object Solver {
 
     /** 每块题数：8 题/块 —— 单块不至于太大（JSON 长输出超时），并发收益又明显。 */
     private const val CHUNK_SIZE = 8
+
+    /**
+     * **图片题并发上限**（2026-11-13 加）。
+     *
+     * 图片题是「每题一次独立调用」，不像文字题能 8 题打包成一次。
+     * 15 题全并发会打爆服务端 QPS 限制 → 429 / 排队 / 重试退避，
+     * 总耗时反而比串行更久。
+     *
+     * 4 路的取舍：并发收益明显（4x），又不至于触发限流。
+     */
+    private const val IMAGE_CONCURRENCY = 4
 
     /** 单块求解（原来 solve 的主体）。 */
     private fun solveSingle(

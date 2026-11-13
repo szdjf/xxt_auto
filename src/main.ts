@@ -1701,6 +1701,16 @@ function boot(): void {
      *    媒体实际只能 2x，守卫目标若是 3 会把 2x 写回 3 造成拉锯。
      */
     guardTargetRate = Math.min(rate, MAX_MEDIA_SPEED);
+    /**
+     * **用户手动选档 → 暂停自动试探**（2026-11-13 加）。
+     *
+     * 自适应本来会在 1x / 2x / 极速 之间自己升降；
+     * 但用户明确点了某一档时，应该**尊重手动选择**，别过几秒又给改回去。
+     * 这里让探针冷静 10 轮（约 30 秒），并同步档位索引。
+     */
+    noteManualSpeed();
+    const manualIdx = AUTO_TIERS.indexOf(rate);
+    if (manualIdx >= 0) autoTierIdx = manualIdx;
     /** 自动刷课开着时，让它后续每轮也用这个新倍速。 */
     if (autoTimer !== null) {
       autoRate = rate;
@@ -2530,6 +2540,9 @@ function boot(): void {
   /** 上次自动诊断时间（避免每轮都刷日志）。 */
   let lastDiagVideoAt = 0;
 
+/** 检测不到 video 诊断的限流时间戳（2026-11-13 加，30 秒最多一条）。 */
+let lastNoVideoDiagAt = 0;
+
   function loadAuto(): { rate: number } | null {
     try {
       const raw = sessionStorage.getItem(AUTO_KEY);
@@ -2777,6 +2790,105 @@ function boot(): void {
     walk(document, 0);
   }
 
+  /**
+   * **自动试探最优倍速**（2026-11-13 加，用户要求「自己提速尝试」）。
+   *
+   * ## 背景
+   *
+   * 页面上只有三档：`1x` / `2x` / `极速`(=3，2x 播放 + 每 3 秒真实 seek 前跳 60s)。
+   * 之前档位是**死的**：用户选了就一直那个档，实测 `effRate=1.0` 也不会自己变。
+   *
+   * ## 策略（保守、不激进）
+   *
+   * - 开着自动刷课时，每轮 `autoTick` 看 `st.effRate`（进度增量÷墙钟，EMA）
+   *   和 `st.playing`
+   * - **顺畅**：连续 3 轮 `playing=true` 且 effRate ≥ 当前档预期下限 → 升一档
+   * - **卡顿**：连续 2 轮 `playing=false`，或 effRate 长期 < 1.2 → 降一档
+   * - 到顶（3）或到底（1）就稳住，不再试
+   * - 每次变档后**冷静 5 轮**（约 15 秒）再判断，避免来回抖
+   * - 用户**手动点档位**时（`shuakeSetSpeed`）暂时关闭自动试探 10 轮，尊重选择
+   *
+   * ⚠️ 只改 `autoRate`（自动刷课用），不改宿主 `state.speed`（UI 选中态），
+   *    避免 chip 自己乱跳让用户困惑；变档用 `reportLog` 明确告知。
+   */
+  /** 三档：1x / 2x / 极速(3)。数学上是固定长度，用 as const 让索引类型安全。 */
+  const AUTO_TIERS: readonly number[] = [1, 2, 3];
+  let autoTierIdx = 0;
+  let autoGoodStreak = 0;
+  let autoBadStreak = 0;
+  let autoCooldown = 0;
+  /** 手动换挡后的免疫轮数。 */
+  let autoManualHold = 0;
+  /** 自动试探是否启用（默认开；用户关自动刷课时重置）。 */
+  let autoProbeEnabled = true;
+
+  function noteManualSpeed(): void {
+    autoManualHold = 10;
+    autoGoodStreak = 0;
+    autoBadStreak = 0;
+    reportLog("debug", "[autoProbe] 用户手动选档，暂停自动试探 10 轮");
+  }
+
+  /**
+   * 根据这一轮的状态决定是否换档。返回本轮实际要用的 rate。
+   */
+  function autoProbeTick(st: SpeedState): number {
+    if (!autoProbeEnabled || autoTimer === null) return autoRate;
+    if (st.videoCount <= 0) return autoRate; // 没视频别瞎试
+
+    if (autoManualHold > 0) {
+      autoManualHold--;
+      return autoRate;
+    }
+    if (autoCooldown > 0) {
+      autoCooldown--;
+      return AUTO_TIERS[autoTierIdx] ?? autoRate;
+    }
+
+    const eff = st.effRate ?? 0;
+    const curTier = AUTO_TIERS[autoTierIdx] ?? 2;
+
+    /** 卡住：没在播，或实测速度长期上不去。 */
+    const bad = !st.playing || (eff > 0 && eff < 1.2);
+    if (bad) {
+      autoGoodStreak = 0;
+      autoBadStreak++;
+      if (autoBadStreak >= 2 && autoTierIdx > 0) {
+        autoTierIdx--;
+        autoCooldown = 5;
+        autoBadStreak = 0;
+        const nt = AUTO_TIERS[autoTierIdx] ?? 2;
+        reportLog(
+          "info",
+          `[autoProbe] 实测偏慢（eff=${eff.toFixed(2)}, playing=${st.playing}）→ 降档到 ${nt === 3 ? "极速" : nt + "x"}`,
+        );
+        return nt;
+      }
+      return curTier;
+    }
+
+    /** 顺畅：在播且速度达标。 */
+    autoBadStreak = 0;
+    const expectMin = curTier === 3 ? 2.0 : curTier === 2 ? 1.6 : 1.0;
+    if (st.playing && eff >= expectMin) {
+      autoGoodStreak++;
+      if (autoGoodStreak >= 3 && autoTierIdx < AUTO_TIERS.length - 1) {
+        autoTierIdx++;
+        autoCooldown = 5;
+        autoGoodStreak = 0;
+        const nt = AUTO_TIERS[autoTierIdx] ?? 2;
+        reportLog(
+          "info",
+          `[autoProbe] 运行顺畅（eff=${eff.toFixed(2)}）→ 升档到 ${nt === 3 ? "极速" : nt + "x"}`,
+        );
+        return nt;
+      }
+    } else {
+      autoGoodStreak = 0;
+    }
+    return curTier;
+  }
+
   function autoTick(): void {
     /**
      * ⚠️ **每轮都写一条日志**（2026-11-08 加）。
@@ -2792,6 +2904,17 @@ function boot(): void {
       /** 守卫目标必须钳到媒体层上限 —— 否则极速档(rate=3)时守卫会把 2x 写回 3 造成拉锯。 */
       installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED));
       st = setSpeed(document, autoRate);
+      /**
+       * **自适应试探（2026-11-13 加）**：用上一轮实测的 effRate 决定本轮用哪档。
+       * 顺畅就往 2x/极速升，卡顿就退回 1x，最终稳在"这台设备真能跑起来的最快档"。
+       * 只在有视频时生效；文档类不改倍速。
+       */
+      const probeRate = autoProbeTick(st);
+      if (probeRate !== autoRate) {
+        autoRate = probeRate;
+        installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED));
+        st = setSpeed(document, autoRate);
+      }
     } catch (e) {
       reportLog("warn", `自动刷课出错：${e instanceof Error ? e.message : String(e)}`);
       return;
@@ -2830,6 +2953,30 @@ function boot(): void {
     let action = "";
 
     if (st.isDocument) {
+      /**
+       * ⚠️ **videoCount=0 时要说清"为什么没有视频"**（2026-11-13 加）。
+       *
+       * 用户反馈「自动刷课突然停了」，截图同时出现：
+       * - 状态栏是课程列表文案
+       * - 任务列表还有 `1.2.mp4`
+       * - 控制台「本节没有视频播放器（文档类）」
+       *
+       * 根因之一是回列表时没停脚本定时器（宿主侧已修）。
+       * 但**这条诊断保留**：下次再出现「明明有视频任务却检测不到 video」，
+       * 日志能直接告诉我们页面到底是什么样子。
+       */
+      if (Date.now() - lastNoVideoDiagAt > 30_000) {
+        lastNoVideoDiagAt = Date.now();
+        const path = location.pathname;
+        const iframes = document.querySelectorAll("iframe").length;
+        const ananas = document.querySelectorAll("[class*=ananas],#ananas").length;
+        reportLog(
+          "warn",
+          `[noVideo] 检测不到 video：path=${path} iframes=${iframes} ` +
+            `ananas节点=${ananas} bodyLen=${document.body?.innerHTML.length ?? 0} ` +
+            `readyState=${document.readyState}`,
+        );
+      }
       // 文档类：往下滚（等价于人工往下读）
       if (scrollDocument(document)) action = "下滚文档";
     } else if (st.videoCount > 0) {
@@ -2886,6 +3033,18 @@ function boot(): void {
   /** 启动自动推进。 */
   function startAuto(rate: number): void {
     autoRate = rate;
+    /**
+     * ⚠️ **档位索引必须跟着同步**（2026-11-13 修自适应试探的漏洞）：
+     * sessionStorage 恢复自动刷课时 startAuto(saved.rate) 只设了 autoRate，
+     * autoTierIdx 还是新页面的初始值 0（1x）—— 探针以为当前在 1x 档，
+     * 启动缓冲期一慢就会把 极速/2x 直接降回 1x（3→1 跳降）。
+     * 同时给 3 轮冷静期，别把启动缓冲误判成"卡顿"。
+     */
+    const savedIdx = AUTO_TIERS.indexOf(rate);
+    if (savedIdx >= 0) autoTierIdx = savedIdx;
+    autoCooldown = Math.max(autoCooldown, 3);
+    autoGoodStreak = 0;
+    autoBadStreak = 0;
     saveAuto({ rate });
     if (autoTimer !== null) clearInterval(autoTimer);
     autoTimer = window.setInterval(autoTick, AUTO_INTERVAL_MS);
