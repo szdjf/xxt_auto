@@ -124,7 +124,13 @@ data class HomeworkItem(
      * ⚠️ 这一档**必须单独显示**（实测 2026-11-04）：
      *    之前它落到 unknown，在总览页混在"已交"里 → 用户以为没机会了。
      */
-    val isRedo: Boolean get() = statusKind == "redo"
+    /**
+     * **可重做 = 待重做 ∪ 交后可改**（2026-11-14 改，用户需求「分数低于 75 分
+     * 的都能重做」）：列表页没有分数，但「交完能否修改」探测已经标记了
+     * `modifiable == "edit"`（交后可改）—— 这些交过的作业随时能重新打开
+     * 改答案改分，实质就是可重做，一并放进重做列表。
+     */
+    val isRedo: Boolean get() = statusKind == "redo" || modifiable == "redo" || modifiable == "edit"
 
     /** 24 小时内截止（已在倒计时文本上做过一次判定，这里再兜一层）。 */
     val isUrgent: Boolean get() = isTodo && leftMinutes in 1..(24 * 60)
