@@ -64,6 +64,14 @@ data class ChatMessage(
     val imageBase64: String? = null,
     /** 图片 MIME，默认 png。 */
     val imageMime: String = "image/png",
+    /**
+     * **多图列表**（2026-11-14 加）：图片题的题干+选项是**多张图**，
+     * 全部按顺序发进 content 数组（OpenAI 兼容）。
+     * 非空时以此为准，忽略单图字段。
+     */
+    val imageBase64List: List<String> = emptyList(),
+    /** 多图公共 MIME。 */
+    val imageListMime: String = "image/jpeg",
 ) {
     companion object {
         fun system(content: String) = ChatMessage("system", content)

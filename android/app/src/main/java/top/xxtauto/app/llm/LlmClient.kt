@@ -403,7 +403,28 @@ class LlmClient(
                          * ```
                          * 用于识别学习通图形验证码。
                          */
-                        if (m.imageBase64 != null) {
+                        /**
+                         * **多图列表优先**（2026-11-14 加）：图片题的题干+选项是
+                         * 多张图，全部按序进 content 数组（OVH Qwen2.5-VL 实测通过）。
+                         */
+                        if (m.imageBase64List.isNotEmpty()) {
+                            val contentArr = JSONArray()
+                                .put(JSONObject().put("type", "text").put("text", m.content))
+                            m.imageBase64List.forEach { b64 ->
+                                contentArr.put(
+                                    JSONObject().put(
+                                        "type", "image_url",
+                                    ).put(
+                                        "image_url",
+                                        JSONObject().put(
+                                            "url",
+                                            "data:${m.imageListMime};base64,$b64",
+                                        ),
+                                    ),
+                                )
+                            }
+                            put(JSONObject().put("role", m.role).put("content", contentArr))
+                        } else if (m.imageBase64 != null) {
                             put(
                                 JSONObject().put("role", m.role).put(
                                     "content",
