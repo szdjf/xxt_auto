@@ -21,6 +21,7 @@ import top.xxtauto.app.llm.LlmConfig
 import top.xxtauto.app.llm.LlmErrorKind
 import top.xxtauto.app.llm.LlmResult
 import top.xxtauto.app.llm.SolveOption
+import top.xxtauto.app.llm.SolveOutcome
 import top.xxtauto.app.llm.SolveQuestion
 import top.xxtauto.app.llm.Solver
 import top.xxtauto.app.queue.QueueRunner
@@ -2667,6 +2668,8 @@ eadChaptersFromDom 读活的 DOM。
         val solveQsWithImgs = java.util.Collections.synchronizedList(
             mutableListOf<SolveQuestion>(),
         )
+        /** 原图字节缓存（qid → 前 2 张 raw）——视觉失败时本地 OCR 兜底用。 */
+        val rawByQid = java.util.concurrent.ConcurrentHashMap<String, List<ByteArray>>()
         run {
             val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
             val futures = solveQs.map { q ->
@@ -2705,15 +2708,12 @@ eadChaptersFromDom 读活的 DOM。
                                         )
                                     }
                                     /**
-                                     * **本地离线 OCR**（2026-11-14 加，解决视觉模型缺失）。
-                                     *
-                                     * 扫描卷的题干图多数是**印刷体文字**，ML Kit 中文 OCR
-                                     * （bundled，离线、免费）就能读出来 —— OCR 成功直接
-                                     * 转成**文本题**走主模型（deepseek 分块并发），
-                                     * 不再依赖任何视觉 API。
-                                     * 只有 OCR 读不出字（纯图表/手写公式）才保留视觉路径。
+                                     * **保留原图字节给本地 OCR 兜底**（2026-11-14 改）：
+                                     * 视觉模型优先（OVH Qwen2.5-VL 读原图，实测验证码全对），
+                                     * 只有视觉失败的题才用 ML Kit 本地 OCR 转文本重试。
                                      */
-                                    Triple(b64, mime, ocrChineseSync(bytes))
+                                    rawByQid[q.qid] = (rawByQid[q.qid] ?: emptyList()) + bytes
+                                    Triple(b64, mime, null as String?)
                                 } else {
                                     state.addLog(
                                         "llm", "warn",
@@ -2731,15 +2731,8 @@ eadChaptersFromDom 读活的 DOM。
                          * 清掉图片字段 —— solveText 分块并发接管。
                          * 多张图时把每张的 OCR 结果按序拼接。
                          */
-                        val ocrTexts = parts.mapNotNull { it.third }.filter { it.length >= 15 }
-                        if (ocrTexts.isNotEmpty()) {
-                            val joined = ocrTexts.joinToString("\n").take(800)
-                            q.copy(
-                                stem = (q.stem.ifBlank { "" } + "\n" + joined).trim(),
-                                stemImageBase64 = null,
-                                stemImageBase64Extra = null,
-                            )
-                        } else if (parts.isEmpty()) {
+                        /** 视觉优先（2026-11-14 改）：图片题直接走视觉模型，OCR 只在视觉失败后兜底。 */
+                        if (parts.isEmpty()) {
                             q
                         } else {
                             q.copy(
@@ -2823,33 +2816,86 @@ eadChaptersFromDom 读活的 DOM。
             }
             progressHandler.removeCallbacks(progressTicker)
             cancelSolveWatchdog()
+
+            /**
+             * ⚠️⚠️ **视觉失败的图片题 → 本地 OCR 重试**（2026-11-14 加）。
+             *
+             * 主路径：OVH Qwen2.5-VL-72B 读原图（准确率首选）。
+             * 兜底：视觉失败（配额耗尽/429/超时/识别为空）的题，
+             * 用 ML Kit 本地 OCR 把原图读成文字 → 转文本题 → 主模型重答一轮，
+             * 合并回最终草稿 —— 两层能力互补，尽量不让图片题空着。
+             */
+            var finalOutcome = outcome
+            runCatching {
+                val failedImgQids = outcome.drafts
+                    .filter { it.source == "manual" && rawByQid.containsKey(it.qid) }
+                    .map { it.qid }
+                if (failedImgQids.isNotEmpty()) {
+                    runOnUiThread {
+                        state.bgTaskProgress("视觉失败 ${failedImgQids.size} 题 → 本地 OCR 重试…")
+                    }
+                    val retryQs = failedImgQids.mapNotNull { qid ->
+                        val base = ordered.firstOrNull { it.qid == qid } ?: return@mapNotNull null
+                        val ocrText = rawByQid[qid]
+                            ?.mapNotNull { raw -> runCatching { ocrChineseSync(raw) }.getOrNull() }
+                            ?.filter { it.isNotBlank() && it.length >= 15 }
+                            ?.joinToString("\n")
+                            ?.take(800) ?: return@mapNotNull null
+                        base.copy(
+                            stem = (base.stem.ifBlank { "" } + "\n" + ocrText).trim(),
+                            stemImageBase64 = null,
+                            stemImageBase64Extra = null,
+                        )
+                    }
+                    if (retryQs.isNotEmpty()) {
+                        state.addLog("llm", "info", "本地 OCR 重试 ${retryQs.size} 题（视觉失败兜底）")
+                        val ocrOutcome = Solver.solve(llmClient, llmConfig(), retryQs) { _, _ -> }
+                        runOnUiThread {
+                            state.drafts = state.drafts.map { d ->
+                                ocrOutcome.drafts.firstOrNull { it.qid == d.qid && it.source == "ai" } ?: d
+                            }
+                        }
+                        finalOutcome = SolveOutcome(
+                            drafts = outcome.drafts.map { d ->
+                                ocrOutcome.drafts.firstOrNull { it.qid == d.qid && it.source == "ai" } ?: d
+                            },
+                            complete = outcome.drafts.all { it.source == "ai" && it.answer.isNotBlank() },
+                            promptTokens = outcome.promptTokens + ocrOutcome.promptTokens,
+                            completionTokens = outcome.completionTokens + ocrOutcome.completionTokens,
+                            latencyMs = outcome.latencyMs,
+                            error = null,
+                        )
+                    }
+                }
+            }
+
             runOnUiThread {
                 markSolveStage("模型已返回，整理答案")
                 state.solving = false
-                state.drafts = outcome.drafts
-                state.solveTokens = outcome.promptTokens + outcome.completionTokens
+                state.drafts = finalOutcome.drafts
+                state.solveTokens = finalOutcome.promptTokens + finalOutcome.completionTokens
                 /**
                  * **逐题失败明细入库**（2026-11-13 加）。
                  *
                  * 用户要求：「失败说清楚原因是啥（红色小字或弹窗，样式交给 kimi 设计）」。
                  * 这里只准备「哪题、为什么」，怎么展示交给 UI 层。
                  */
-                state.solveFailures = outcome.failures.map { f ->
+                state.solveFailures = finalOutcome.failures.map { f ->
                     /** 显示「第 N 题」比裸 qid 友好。 */
-                    val idx = outcome.drafts.indexOfFirst { it.qid == f.qid }
+                    val idx = finalOutcome.drafts.indexOfFirst { it.qid == f.qid }
                     val label = if (idx >= 0) "第 ${idx + 1} 题" else f.qid
                     label to f.message
                 }
-                if (outcome.failures.isNotEmpty()) {
+                if (finalOutcome.failures.isNotEmpty()) {
                     state.addLog(
                         "llm", "warn",
-                        "作答失败 ${outcome.failures.size} 题：" +
-                            outcome.failures.take(5).joinToString("；") { "${it.qid}=${it.kind}" },
+                        "作答失败 ${finalOutcome.failures.size} 题：" +
+                            finalOutcome.failures.take(5).joinToString("；") { "${it.qid}=${it.kind}" },
                     )
                 }
-                if (outcome.error != null) {
-                    state.solveError = outcome.error
-                    state.addLog("llm", "error", "作答失败：${outcome.error}")
+                if (finalOutcome.error != null) {
+                    state.solveError = finalOutcome.error
+                    state.addLog("llm", "error", "作答失败：${finalOutcome.error}")
                     /**
                      * ⚠️ **失败也要收尾 + 推进队列**（2026-11-13 修「批量 0/1 卡死」）。
                      * 之前失败分支只报错，`solving` 没复位、看门狗没取消、队列没推进——
@@ -2860,13 +2906,13 @@ eadChaptersFromDom 读活的 DOM。
                     state.solveRequested = false
                     state.bgTaskAbort()
                     if (state.queueRunning) {
-                        queueRunner.failCurrent("AI 作答失败：${outcome.error}")
+                        queueRunner.failCurrent("AI 作答失败：${finalOutcome.error}")
                     }
                 } else {
-                    val ok = outcome.drafts.count { it.source == "ai" }
+                    val ok = finalOutcome.drafts.count { it.source == "ai" }
                     state.solveStatus =
-                        "生成完成：${outcome.drafts.size} 题里 $ok 题有可用答案" +
-                            "（${outcome.latencyMs}ms，${state.solveTokens} tokens）"
+                        "生成完成：${finalOutcome.drafts.size} 题里 $ok 题有可用答案" +
+                            "（${finalOutcome.latencyMs}ms，${state.solveTokens} tokens）"
                     state.addLog("llm", "info", state.solveStatus ?: "")
                     /**
                      * 记录「这份作业 AI 做过 + 还有几道空题」（2026-11-05 需求2）。
@@ -2874,7 +2920,7 @@ eadChaptersFromDom 读活的 DOM。
                      * 为什么要在这里记：这是唯一知道「AI 给了几个答案」的时刻。
                      * 用户需要这份信息来找回「做了一半的作业」。
                      */
-                    recordBlankState(outcome.drafts)
+                    recordBlankState(finalOutcome.drafts)
                     state.bgTaskFinish(
                         "答题完成",
                         state.solveStatus ?: "AI 已生成答案",
