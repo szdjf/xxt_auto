@@ -115,6 +115,8 @@ data class HomeworkItem(
     val modifiable: String? = null,
     /** 「重做」还能用几次（只有 modifiable == "redo" 时有意义）。 */
     val redoLeft: Int? = null,
+    /** **上次成绩**（2026-11-14 加，详情页解析；null=还没探测到）。 */
+    val score: Double? = null,
 ) {
     val isTodo: Boolean get() = statusKind == "todo"
 
@@ -124,13 +126,8 @@ data class HomeworkItem(
      * ⚠️ 这一档**必须单独显示**（实测 2026-11-04）：
      *    之前它落到 unknown，在总览页混在"已交"里 → 用户以为没机会了。
      */
-    /**
-     * **可重做 = 待重做 ∪ 交后可改**（2026-11-14 改，用户需求「分数低于 75 分
-     * 的都能重做」）：列表页没有分数，但「交完能否修改」探测已经标记了
-     * `modifiable == "edit"`（交后可改）—— 这些交过的作业随时能重新打开
-     * 改答案改分，实质就是可重做，一并放进重做列表。
-     */
-    val isRedo: Boolean get() = statusKind == "redo" || modifiable == "redo" || modifiable == "edit"
+    /** 可重做（2026-11-14 收窄）：老师打回 或 详情页确认有「重做」入口。交后可改走「低分」过滤。 */
+    val isRedo: Boolean get() = statusKind == "redo" || modifiable == "redo"
 
     /** 24 小时内截止（已在倒计时文本上做过一次判定，这里再兜一层）。 */
     val isUrgent: Boolean get() = isTodo && leftMinutes in 1..(24 * 60)
@@ -2032,8 +2029,13 @@ class AppState {
                 level = if (homeworks[idx].statusKind == "todo") "open" else "lock"
             }
             // homeworks 是不可变 List → 整体替换（不能 homeworks[idx] = ...）
+            val score = if (it.isNull("score")) null else it.optDouble("score", 0.0)
             homeworks = homeworks.toMutableList().also {
-                it[idx] = it[idx].copy(modifiable = level, redoLeft = redoLeft)
+                it[idx] = it[idx].copy(
+                    modifiable = level,
+                    redoLeft = redoLeft,
+                    score = score,
+                )
             }
         }
         if (obj.optBoolean("done", false)) {

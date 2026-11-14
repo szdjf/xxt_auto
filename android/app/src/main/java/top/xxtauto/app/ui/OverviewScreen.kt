@@ -68,6 +68,8 @@ private enum class TaskFilter(val label: String) {
      *    用户根本看不出来有作业可以重做。
      */
     Redo("重做"),
+    /** 低分：交过、还能改（edit/redo），且上次成绩 < 75 分（用户阈值）。 */
+    LowScore("低分"),
     All("全部"),
 }
 
@@ -116,6 +118,14 @@ fun OverviewScreen(
             TaskFilter.Todo -> state.homeworks.filter { it.isTodo }
             TaskFilter.Urgent -> state.homeworks.filter { it.isUrgent }
             TaskFilter.Redo -> state.homeworks.filter { it.isRedo }
+            /**
+             * **低分过滤**（2026-11-14 加）：交过、还能改（edit/redo）、
+             * 上次成绩 < 75 分。分数来自「交完能否修改」探测（详情页解析）。
+             */
+            TaskFilter.LowScore -> state.homeworks.filter {
+                val sc = it.score
+                sc != null && sc < 75.0 && (it.modifiable == "edit" || it.modifiable == "redo" || it.isRedo)
+            }
             TaskFilter.All -> state.homeworks
         }
     }
@@ -957,7 +967,12 @@ private fun HomeworkRow(
                     )
                     if (hw.ref != null) {
                         Text(
-                            if (hw.isRedo) "重做 ›" else "看题型 ›",
+                            when {
+                                hw.isRedo -> "重做 ›"
+                                /** 低分行显示上次成绩（2026-11-14 加）。 */
+                                hw.score != null -> "上次 ${hw.score!!.toInt()} 分 ›"
+                                else -> "看题型 ›"
+                            },
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
