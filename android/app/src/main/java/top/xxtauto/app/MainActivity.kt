@@ -3245,7 +3245,20 @@ eadChaptersFromDom 读活的 DOM。
         }
 
         // ⚠️ 默认暂存；正式提交要在设置里显式打开（会真的交分，收不回来）
-        val forReal = settings.submitForReal
+        // ⚠️⚠️ **交后可改的作业强制走正式提交**（2026-11-14 修「作业已完成，无法提交」）：
+        //    已交的作业再走暂存接口会被服务端拒（实测 16 题全报「作业已完成，无法提交」）——
+        //    「重做改分」本来就是要重新交分，所以这类作业自动转正式提交。
+        val curWork = state.homeworks.firstOrNull { h ->
+            state.pageTitle?.contains(h.title) == true || h.title == state.pageTitle
+        }
+        val alreadySubmitted = curWork?.modifiable == "edit"
+        val forReal = settings.submitForReal || alreadySubmitted
+        if (alreadySubmitted && !settings.submitForReal) {
+            state.addLog(
+                "submit", "info",
+                "《${curWork?.title ?: state.pageTitle ?: "?"}》已交过且可改 → 自动转正式提交（重新交分）",
+            )
+        }
         state.pendingSubmitTempSave = !forReal
         state.addLog(
             "submit", "info",
