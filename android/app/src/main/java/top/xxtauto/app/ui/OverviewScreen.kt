@@ -358,10 +358,10 @@ fun OverviewScreen(
         }
 
         // ── AI 作答入口 ─────────────────────────────────────────
-        // ⚠️ **批量处理运行时隐藏**（2026-11-12 修「按钮纯冗余」）：
-        //    队列自己会逐份「打开→采集→作答」，再摆「让 AI 做」/「查看题型检测」
-        //    就是两个死按钮——用户点了只会跟队列打架。题型信息横幅里已有。
-        if (!state.queueRunning && state.triageKnown && state.triageAuto > 0) {
+        // ⚠️ **批量勾选/队列运行时隐藏**（2026-11-14 修「突然出来这么多按钮」）：
+        //    勾了批量项 → 只显示「批量处理」；队列跑着 → 只显示队列进度。
+        //    「让 AI 做 / 查看题型检测 / 查看预览」三个按钮在这两种状态下都是死按钮。
+        if (!state.queueRunning && selectedForQueue.isEmpty() && state.triageKnown && state.triageAuto > 0) {
             Spacer(Modifier.height(XxtDimens.spaceXs))
             Button(
                 onClick = onSolve,
