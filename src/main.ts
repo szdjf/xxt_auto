@@ -3219,6 +3219,12 @@ let lastNoVideoDiagAt = 0;
     );
     const results: Array<Record<string, unknown>> = [];
     let okCount = 0;
+    /**
+     * **每题自己的页面字段**（2026-11-14 加）：questionId/index/answerwqbid
+     * 是**每题专属**的，暂存时用本题页面的值覆盖公共字段 ——
+     * 否则全部写到第一题名下（服务端按 questionId/index 定位题）。
+     */
+    const perQFields: Record<string, Record<string, string>> = {};
 
     // ── ① 逐题编码（编码失败 → 跳过该题）────────────────────
     const encodedTargets: Array<{
@@ -3241,6 +3247,17 @@ let lastNoVideoDiagAt = 0;
         continue;
       }
       const doc = new DOMParser().parseFromString(html, "text/html");
+
+      /**
+       * ⚠️⚠️ **每题自己的页面字段必须存下来**（2026-11-14 修「暂存后学习通里没选上」）。
+       *
+       * 暂存优化复用第一题的公共字段（enc/courseId 等），但页面里还有
+       * **每题专属**的字段：`questionId`、`index`、`answerwqbid`……
+       * 之前把它们也当公共字段复用 → 15 题的暂存全部带着**第一题的
+       * questionId/index** 发出去 → 服务端只对第一题生效，
+       * **学习通里其余题全是没选**（用户实测）。
+       */
+      perQFields[item.qid] = extractFields(doc);
 
       /**
        * ⚠️ **必须先编码再提交**。
@@ -3323,7 +3340,13 @@ let lastNoVideoDiagAt = 0;
           );
         }
 
-        const r = await submitQuestion(answerBase, sharedFields, t, true, a.captchaCode);
+        /**
+         * ⚠️ **公共字段打底 + 本题页面字段覆盖**（2026-11-14 修「暂存没选上」）：
+         * questionId/index/answerwqbid 等每题专属字段用本题页面的值，
+         * enc/courseId 等真正的公共字段沿用第一题快照。
+         */
+        const fieldsForThis = { ...sharedFields, ...(perQFields[t.qid] ?? {}) };
+        const r = await submitQuestion(answerBase, fieldsForThis, t, true, a.captchaCode);
         results.push({
           qid: t.qid,
           ok: r.ok,
