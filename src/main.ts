@@ -495,12 +495,14 @@ function boot(): void {
         if (!r) return;
         let level: ModifiableProbe["level"] = "unknown";
         let redoLeft: number | null = null;
+        let score: number | null = null;
         try {
           const url = buildDetailUrl(location.origin, r, cpi);
           const html = await (await fetch(url, { credentials: "include" })).text();
           const cls = classifyDetail(html);
           level = cls.level;
           redoLeft = cls.redoLeft;
+          score = cls.score ?? null;
         } catch (e) {
           reportLog("warn", `探测失败：${e instanceof Error ? e.message : String(e)}`);
         }
@@ -508,7 +510,7 @@ function boot(): void {
         report({
           kind: "modifiable",
           done: false,
-          items: [{ taskrefId: r.taskrefId, level, redoLeft } as ModifiableProbe],
+          items: [{ taskrefId: r.taskrefId, level, redoLeft, score } as ModifiableProbe],
         });
       }
     };

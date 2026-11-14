@@ -34,6 +34,7 @@ export interface ModifiableProbe {
   level: "edit" | "redo" | "lock" | "open" | "unknown";
   /** 「重做」还能用几次（只有 level==redo 时有意义）。 */
   redoLeft: number | null;
+  score?: number | null;
   /** 探测用的详情页状态文本（调试用）。 */
   detailStatus?: string;
 }
@@ -82,28 +83,33 @@ export function buildDetailUrl(
  *    只用 `/重做/.test(html)` 会把 12 份作业全判成"可重做"（实际只有 1 份）。
  *    所以要匹配 `<span ... onclick="...">重做</span>` 这种**带 onclick 的可点元素**。
  */
-export function classifyDetail(html: string): { level: ModifiableProbe["level"]; redoLeft: number | null } {
+export function classifyDetail(html: string): {
+  level: ModifiableProbe["level"];
+  redoLeft: number | null;
+  /** 上次成绩（详情页「上次作业成绩 XX 分」），低分筛选用。没有则 null。 */
+  score: number | null;
+} {
   // 提取所有带 onclick 的动作按钮的文字
   const actionTexts = extractActionTexts(html);
 
   // ① 「修改答案」最优先（用户最关心的）
   if (actionTexts.includes("修改答案")) {
-    return { level: "edit", redoLeft: parseRedoLeft(html) };
+    return { level: "edit", redoLeft: parseRedoLeft(html), score: parseScore(html) };
   }
   // ② 「重做」按钮
   if (actionTexts.includes("重做")) {
-    return { level: "redo", redoLeft: parseRedoLeft(html) };
+    return { level: "redo", redoLeft: parseRedoLeft(html), score: parseScore(html) };
   }
   // ③ 「查看详情」= 锁死
   if (actionTexts.includes("查看详情")) {
-    return { level: "lock", redoLeft: parseRedoLeft(html) };
+    return { level: "lock", redoLeft: parseRedoLeft(html), score: parseScore(html) };
   }
   // ④ 都没匹配 → 大概率是未提交（详情页是「开始答题」）
   if (actionTexts.includes("开始答题") || actionTexts.includes("去答题") ||
       actionTexts.includes("开始作答") || actionTexts.includes("继续答题")) {
-    return { level: "open", redoLeft: null };
+    return { level: "open", redoLeft: null, score: parseScore(html) };
   }
-  return { level: "unknown", redoLeft: parseRedoLeft(html) };
+  return { level: "unknown", redoLeft: parseRedoLeft(html), score: parseScore(html) };
 }
 
 /**
@@ -137,6 +143,17 @@ export function extractActionTexts(html: string): string[] {
  * ```
  * 三个数分别是「已用 / 上限 / 本次已用」，结果 = 上限 - 已用。
  */
+/**
+ * 上次成绩（2026-11-14 加，低分筛选用）。
+ * 详情页文案：「上次作业成绩 XX 分」—— 分数只在这里有，列表页没有。
+ */
+export function parseScore(html: string): number | null {
+  const m = /上次作业成绩\s*(\d+(?:\.\d+)?)\s*分/.exec(html);
+  if (!m) return null;
+  const v = Number(m[1]);
+  return Number.isFinite(v) ? v : null;
+}
+
 export function parseRedoLeft(html: string): number | null {
   const m = /redoTimes\s*=\s*parseInt\('(\d+)'\)\s*\+\s*parseInt\('(\d+)'\)\s*-\s*parseInt\('(\d+)'\)/.exec(html);
   if (!m) return null;
