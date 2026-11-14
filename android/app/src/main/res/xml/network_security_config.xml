@@ -10,5 +10,7 @@
         <domain includeSubdomains="true">chaoxing.net</domain>
         <domain includeSubdomains="true">mooc.chaoxing.com</domain>
         <domain includeSubdomains="true">edu.cn</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
     </domain-config>
 </network-security-config>
