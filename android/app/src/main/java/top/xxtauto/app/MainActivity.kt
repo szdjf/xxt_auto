@@ -2696,14 +2696,24 @@ eadChaptersFromDom 读活的 DOM。
                                      * 这里只做「小图放大 + 控制体积」，保持彩色原貌。
                                      */
                                     val enhanced = enhanceImageForVision(bytes)
-                                    if (enhanced != null) {
-                                        enhanced to mime
+                                    val b64 = if (enhanced != null) {
+                                        enhanced
                                     } else {
                                         /** 增强失败就退回原图 base64，别让整题丢掉。 */
                                         android.util.Base64.encodeToString(
                                             bytes, android.util.Base64.NO_WRAP,
-                                        ) to mime
+                                        )
                                     }
+                                    /**
+                                     * **本地离线 OCR**（2026-11-14 加，解决视觉模型缺失）。
+                                     *
+                                     * 扫描卷的题干图多数是**印刷体文字**，ML Kit 中文 OCR
+                                     * （bundled，离线、免费）就能读出来 —— OCR 成功直接
+                                     * 转成**文本题**走主模型（deepseek 分块并发），
+                                     * 不再依赖任何视觉 API。
+                                     * 只有 OCR 读不出字（纯图表/手写公式）才保留视觉路径。
+                                     */
+                                    Triple(b64, mime, ocrChineseSync(bytes))
                                 } else {
                                     state.addLog(
                                         "llm", "warn",
@@ -2716,13 +2726,29 @@ eadChaptersFromDom 读活的 DOM。
                                 null
                             }
                         }
-                        if (parts.isEmpty()) q
-                        else q.copy(
-                            stemImageBase64 = parts.first().first,
-                            stemImageMime = parts.first().second,
-                            /** 第二张图挂到 extra 字段（若模型支持多图）。 */
-                            stemImageBase64Extra = parts.getOrNull(1)?.first,
-                        )
+                        /**
+                         * **OCR 成功 → 转文本题**：题干拼上 OCR 文字，
+                         * 清掉图片字段 —— solveText 分块并发接管。
+                         * 多张图时把每张的 OCR 结果按序拼接。
+                         */
+                        val ocrTexts = parts.mapNotNull { it.third }.filter { it.length >= 15 }
+                        if (ocrTexts.isNotEmpty()) {
+                            val joined = ocrTexts.joinToString("\n").take(800)
+                            q.copy(
+                                stem = (q.stem.ifBlank { "" } + "\n" + joined).trim(),
+                                stemImageBase64 = null,
+                                stemImageBase64Extra = null,
+                            )
+                        } else if (parts.isEmpty()) {
+                            q
+                        } else {
+                            q.copy(
+                                stemImageBase64 = parts.first().first,
+                                stemImageMime = parts.first().second,
+                                /** 第二张图挂到 extra 字段（若模型支持多图）。 */
+                                stemImageBase64Extra = parts.getOrNull(1)?.first,
+                            )
+                        }
                     }
                     solveQsWithImgs.add(withImg)
                     /**
@@ -2978,6 +3004,36 @@ eadChaptersFromDom 读活的 DOM。
     }
 
     private var shuakePolling = false
+
+    /**
+     * **本地离线中文 OCR**（2026-11-14 加）。
+     *
+     * ML Kit bundled 版（text-recognition-chinese）—— 模型打进 APK、
+     * 不依赖 Google Play、不联网、免费。把扫描卷的题干图读成文字后，
+     * 图片题就转成普通文本题交给主模型（deepseek 分块并发），
+     * 彻底解决「没有视觉模型 API」的问题。
+     *
+     * @return 识别文本（保留换行）；失败/无字返回 null。
+     */
+    private fun ocrChineseSync(bytes: ByteArray): String? {
+        return try {
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: return null
+            val recognizer = com.google.mlkit.vision.text.TextRecognition.getClient(
+                com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions.Builder().build(),
+            )
+            val img = com.google.mlkit.vision.common.InputImage.fromBitmap(bmp, 0)
+            val text = com.google.android.gms.tasks.Tasks.await(
+                recognizer.process(img),
+            ).text
+            recognizer.close()
+            bmp.recycle()
+            text.takeIf { it.isNotBlank() }
+        } catch (e: Exception) {
+            state.addLog("llm", "warn", "本地 OCR 失败：${e.message?.take(60)}")
+            null
+        }
+    }
 
     /**
      * **作答看门狗**（2026-11-13 加，修「一上午都显示作答中」）。
