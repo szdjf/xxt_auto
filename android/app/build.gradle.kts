@@ -115,6 +115,10 @@ dependencies {
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 
+    // ML Kit 中文离线 OCR（bundled 版：模型打进 APK，不需要 Play 服务/运行时下载）
+    // 用途：扫描卷的图片题干 → 本地识别成文字 → 交给文本模型作答（免视觉 API）
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+
     // 单元测试：org.json 让 LlmClient 能在纯 JVM 里跑（Android 的 org.json 在单测里是空实现）
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
