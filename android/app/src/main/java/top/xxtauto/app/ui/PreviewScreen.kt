@@ -29,6 +29,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -503,8 +504,34 @@ private fun DraftCard(
              *
              * 图片题的题干和选项内容**全在图片里**，不显示图的话
              * 用户只看到 `A. A / B. B` 和一个字母答案，**根本无法核对对错**。
+             *
+             * ⚠️ **缓存图丢失时实时下载**（2026-11-14 加，修「预览图片渲染不出来」）：
+             * `stemImageBase64` 只在**作答那一刻**写进内存；回到总览再进预览时
+             * 可能已被清掉（estimate 分流/翻页覆盖）。这时按 `stemImages` 的
+             * URL 现场拉一张（带 WebView cookie），保证核对时图一定在。
              */
-            val stemB64 = question.stemImageBase64
+            var fetchedB64 by remember(question.qid) {
+                mutableStateOf(question.stemImageBase64)
+            }
+            LaunchedEffect(question.qid) {
+                if (fetchedB64 == null && question.stemImages.isNotEmpty()) {
+                    val url = question.stemImages.first()
+                    val resp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            top.xxtauto.app.net.SimpleHttp.fetchPageWithWebViewCookies(
+                                url, paceGapMs = 0,
+                            )
+                        }.getOrNull()
+                    }
+                    val bytes = resp?.body
+                    if (resp != null && resp.isOk && bytes != null && bytes.size > 1000) {
+                        fetchedB64 = android.util.Base64.encodeToString(
+                            bytes, android.util.Base64.NO_WRAP,
+                        )
+                    }
+                }
+            }
+            val stemB64 = fetchedB64
             if (stemB64 != null) {
                 Spacer(Modifier.height(XxtDimens.spaceXs))
                 val bmp = remember(stemB64) {
