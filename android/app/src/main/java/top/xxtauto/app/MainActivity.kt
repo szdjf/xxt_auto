@@ -2677,8 +2677,12 @@ eadChaptersFromDom 读活的 DOM。
                     val withImg = if (q.stemImages.isEmpty()) {
                         q
                     } else {
-                        /** 取前 2 张：3 张全传会让单次请求 token 翻倍、反而更慢。 */
-                        val parts = q.stemImages.take(2).mapNotNull { url ->
+                        /**
+                         * **全部题干图都下载**（2026-11-14 改，不再限 2 张）：
+                         * 实测图片题的第 2/3 张是**选项图**（选项文字在图里），
+                         * 只发第一张会让模型瞎猜 —— 错误率高的根因。
+                         */
+                        val parts = q.stemImages.mapNotNull { url ->
                             try {
                                 val resp = top.xxtauto.app.net.SimpleHttp
                                     .fetchPageWithWebViewCookies(url, paceGapMs = 0)
@@ -2738,8 +2742,9 @@ eadChaptersFromDom 读活的 DOM。
                             q.copy(
                                 stemImageBase64 = parts.first().first,
                                 stemImageMime = parts.first().second,
-                                /** 第二张图挂到 extra 字段（若模型支持多图）。 */
                                 stemImageBase64Extra = parts.getOrNull(1)?.first,
+                                /** 全部图都带上（2026-11-14）：选项文字在图里，少发一张就是瞎猜。 */
+                                stemImageBase64List = parts.map { it.first },
                             )
                         }
                     }

@@ -46,6 +46,12 @@ data class SolveQuestion(
      * （统计题常有多张图表），3 张全给又会让 token 翻倍变慢。
      */
     val stemImageBase64Extra: String? = null,
+    /**
+     * **全部题干图**（2026-11-14 加）：题干+选项是多张图（每张都可能带
+     * 关键内容），全部发给视觉模型 —— 只发第一张会让模型看不到选项而瞎猜
+     * （实测《非参数统计》整卷图片题错误率高的根因）。
+     */
+    val stemImageBase64List: List<String> = emptyList(),
 )
 
 data class SolveOption(val value: String, val label: String)
@@ -328,23 +334,36 @@ object Solver {
         }
     }
 
-    /** 单题视觉作答：把题干图（base64）+ 选项发给视觉模型，只拿这一题的答案。 */
+    /** 单题视觉作答：把**全部**题干图（题干+选项）发给视觉模型，先转写再作答。 */
     private fun solveImageOne(client: LlmClient, cfg: LlmConfig, q: SolveQuestion): AnswerDraft {
         val started = System.currentTimeMillis()
+        val images = if (q.stemImageBase64List.isNotEmpty()) {
+            q.stemImageBase64List
+        } else {
+            listOfNotNull(q.stemImageBase64, q.stemImageBase64Extra)
+        }
         val opts = if (q.options.isEmpty()) "" else "选项：" + q.options.joinToString("；") { "${it.value}=${it.label}" }
         val user = buildString {
             append("题型=").append(q.type).append('\n')
-            if (q.stem.isNotBlank()) append("题干文字：").append(q.stem).append('\n')
-            else append("题干在图片里。\n")
+            append("这是**同一道题目的多张图片**（按顺序分别是题干、选项，全部阅读）。\n")
+            if (q.stem.isNotBlank()) append("已知文字：").append(q.stem.take(200)).append('\n')
             if (opts.isNotEmpty()) append(opts).append('\n')
-            append("请看图作答，只输出 JSON：{\"qid\":\"").append(q.qid)
-                .append("\",\"answer\":\"…\",\"confidence\":\"high|medium|low\"}")
+            append("请：① 先逐字转写图片里的题干与每个选项（选项标注字母 A/B/…）；")
+            append("② 再作答。只输出 JSON：{\"qid\":\"").append(q.qid)
+                .append("\",\"transcription\":\"…\",\"answer\":\"…\",\"confidence\":\"high|medium|low\"}。")
+            append("answer 填选项字母（选项带字母编号时）。")
         }
         val msgs = listOf(
             ChatMessage.system(SYSTEM_PROMPT),
-            ChatMessage("user", user, q.stemImageBase64, q.stemImageMime),
+            ChatMessage(
+                "user", user,
+                imageBase64 = images.firstOrNull(),
+                imageMime = q.stemImageMime,
+                imageBase64List = images,
+                imageListMime = q.stemImageMime,
+            ),
         )
-        val r = client.chat(cfg, msgs, jsonMode = true, maxTokens = 300)
+        val r = client.chat(cfg, msgs, jsonMode = true, maxTokens = 500)
         val latency = System.currentTimeMillis() - started
         if (r is LlmResult.Err) {
             return AnswerDraft(q.qid, "", "manual", "unknown", model = cfg.model, error = r.message)
