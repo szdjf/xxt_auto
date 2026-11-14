@@ -363,10 +363,29 @@ object Solver {
                 imageListMime = q.stemImageMime,
             ),
         )
-        val r = client.chat(cfg, msgs, jsonMode = true, maxTokens = 500)
+        /**
+         * **OVH 链式轮换**（2026-11-14 加）：当前模型 429/失败 → 换链里下一个
+         * （匿名配额按 IP+模型分桶）。只在 baseUrl 是 OVH 时启用。
+         */
+        val chain: List<String> = if (cfg.baseUrl.contains("ovh.net", ignoreCase = true)) {
+            listOf(cfg.model) + OVH_VISION_CHAIN.filter { it != cfg.model }
+        } else {
+            listOf(cfg.model)
+        }
+        var r: LlmResult = LlmResult.Err(LlmErrorKind.Network, "未调用")
+        var usedModel = cfg.model
+        for (model in chain) {
+            val stepCfg = if (model == cfg.model) cfg else cfg.copy(model = model)
+            usedModel = stepCfg.model
+            r = client.chat(stepCfg, msgs, jsonMode = true, maxTokens = 500)
+            if (r is LlmResult.Ok) break
+            val msg = (r as LlmResult.Err).message
+            /** 只有配额/限流/服务端/网络类错误才换模型；鉴权/参数错误换了也没用。 */
+            if (r is LlmResult.Err && r.kind in listOf(LlmErrorKind.Unauthorized, LlmErrorKind.BadRequest)) break
+        }
         val latency = System.currentTimeMillis() - started
         if (r is LlmResult.Err) {
-            return AnswerDraft(q.qid, "", "manual", "unknown", model = cfg.model, error = r.message)
+            return AnswerDraft(q.qid, "", "manual", "unknown", model = usedModel, error = r.message)
         }
         val ok = r as LlmResult.Ok
         /**
@@ -491,6 +510,18 @@ object Solver {
 
     /** 每块题数：8 题/块 —— 单块不至于太大（JSON 长输出超时），并发收益又明显。 */
     private const val CHUNK_SIZE = 8
+
+    /**
+     * **OVH 匿名视觉模型链**（2026-11-14 加，移植 dsh-vision-router 的核心设计）。
+     * 匿名配额按 IP+模型各算一份 —— 一个模型 429 就换下一个（独立桶），
+     * 不再让整题掉进低质量的 OCR 兜底。
+     */
+    private val OVH_VISION_CHAIN = listOf(
+        "Qwen2.5-VL-72B-Instruct",
+        "Qwen3.5-397B-A17B",
+        "Qwen3.6-27B",
+        "Qwen3.5-9B",
+    )
 
     /**
      * **图片题并发上限**（2026-11-13 加）。
