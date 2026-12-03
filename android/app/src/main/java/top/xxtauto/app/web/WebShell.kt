@@ -4,6 +4,8 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JsPromptResult
@@ -128,6 +130,8 @@ class WebShell(
         // debug 包打开 WebView 远程调试，方便用 chrome://inspect 看页面与注入脚本
         val debuggable =
             (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        // TODO(排障后还原)：临时在 release 也强制开启调试，用于定位 PDF 文档阅读器滚动容器
+        WebView.setWebContentsDebuggingEnabled(true)
         if (debuggable) {
             WebView.setWebContentsDebuggingEnabled(true)
         }
@@ -163,6 +167,10 @@ class WebShell(
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 state.currentUrl = url ?: ""
+                /** **记下 taskrefId**（2026-11-15 加）：答题页 URL 里没有它，只能从详情页记。 */
+                Regex("[?&]taskrefId=(\\d+)").find(url ?: "")
+                    ?.groupValues?.getOrNull(1)
+                    ?.let { state.lastTaskrefId = it }
                 state.injectStatus = "页面加载中…"
             }
 
@@ -192,6 +200,10 @@ class WebShell(
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 state.currentUrl = url ?: ""
+                /** 同上：详情页 URL 里能拿到 taskrefId。 */
+                Regex("[?&]taskrefId=(\\d+)").find(url ?: "")
+                    ?.groupValues?.getOrNull(1)
+                    ?.let { state.lastTaskrefId = it }
                 state.pageTitle = view?.title ?: ""
                 // 同步"能不能返回"，供顶栏显示「‹ 返回」按钮
                 state.canGoBack = view?.canGoBack() ?: false
@@ -315,7 +327,25 @@ class WebShell(
             }
         }
 
-        webView.loadUrl(HOME_URL)
+        /**
+         * **冷启动直达作业列表**（2026-11-27 提速）。
+         *
+         * 原来无条件先加载 home（i.chaoxing.com 整页好几秒），探针判登录后
+         * 再导航作业列表页 —— 两次整页加载串行。现在：CookieManager 里已有
+         * 学习通会话 cookie 时**直接加载作业列表页**，省掉 home 这一跳；
+         * 列表页探针（homework-list）同样会判登录并触发启动流程。
+         * cookie 失效时列表页会 302 到登录页，走既有的失效重登流程，不受影响。
+         */
+        val existingCookie = CookieManager.getInstance().getCookie("https://mooc1-api.chaoxing.com") ?: ""
+        val hasSession = listOf("UID=", "_uid=", "JSESSIONID=", "uf=", "vc3=").any {
+            existingCookie.contains(it)
+        }
+        if (hasSession) {
+            state.addLog("shell", "info", "检测到会话 cookie，启动直达作业列表（跳过 home 加载）")
+            webView.loadUrl(WORKLIST_URL)
+        } else {
+            webView.loadUrl(HOME_URL)
+        }
     }
 
     private fun readInjectScript(): String? {
@@ -422,6 +452,61 @@ class WebShell(
 
     fun reload() {
         onUi { webView.reload() }
+    }
+
+    /**
+     * **主机层在阅读器区域派发一次上滑手势**（2026-11-28 加）。
+     *
+     * ## 背景
+     * 图片 PDF 阅读器把页面图放在跨域 / origin-keyed 隔离的嵌套帧（`#panView`）里，
+     * 注入 JS 读不到它的 `scrollHeight/scrollTop`，连 `contentWindow.scrollBy` 都被
+     * SecurityError 拦死。但触摸事件由 WebView 输入管线分发，**不受同源策略限制** ——
+     * 所以宿主直接向 WebView 派发一段人工等价的上滑（从下 3/4 滑到上 1/5），
+     * 让隔离帧内部的阅读器自己感知滚动、走到它自己的完成判定。
+     *
+     * ⚠️ 仍是页面级等价操作：不调进度上报接口、不伪造时长，和真人手指上滑一致。
+     */
+    fun swipeReaderUp() {
+        onUi {
+            val w = webView.width
+            val h = webView.height
+            if (w <= 0 || h <= 0) return@onUi
+            val cx = w / 2f
+            val startY = h * 0.78f
+            val endY = h * 0.22f
+            val downTime = SystemClock.uptimeMillis()
+            val durationMs = 250L
+            val steps = 8
+
+            dispatchTouch(MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, startY, 0))
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                val y = startY + (endY - startY) * t
+                dispatchTouch(
+                    MotionEvent.obtain(
+                        downTime,
+                        downTime + (t * durationMs).toLong(),
+                        MotionEvent.ACTION_MOVE,
+                        cx,
+                        y,
+                        0,
+                    ),
+                )
+            }
+            dispatchTouch(
+                MotionEvent.obtain(downTime, downTime + durationMs, MotionEvent.ACTION_UP, cx, endY, 0),
+            )
+        }
+    }
+
+    private fun dispatchTouch(event: MotionEvent) {
+        try {
+            webView.dispatchTouchEvent(event)
+        } catch (e: Exception) {
+            state.addLog("shell", "warn", "主机滑动派发失败：${e.message}")
+        } finally {
+            event.recycle()
+        }
     }
 
     fun goBack(): Boolean {
@@ -572,7 +657,9 @@ class WebShell(
      * 直接 eval 等于让任何页面都能执行任意代码。
      */
     fun sendCommand(cmd: String, argJson: String = "{}") {
-        state.addLog("shell", "debug", "下发命令 $cmd")
+        // ⚠️ state.logs 是 Compose 的 mutableStateListOf，后台线程直接 add 属于未定义行为。
+        // 2 秒轮询线程会高频调用本方法（每秒半次），所以日志必须切回主线程再写。
+        onUi { state.addLog("shell", "debug", "下发命令 $cmd") }
         bridge.call(cmd, argJson)
     }
 

@@ -61,6 +61,11 @@ import top.xxtauto.app.llm.LlmProvider
 import top.xxtauto.app.llm.LlmProviders
 import top.xxtauto.app.ui.theme.XxtDimens
 import top.xxtauto.app.ui.theme.xxt
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.withStyle
 
 /**
  * 视图：设置（M2.2 接上多厂商模型）。
@@ -75,6 +80,8 @@ fun SettingsScreen(
     state: AppState,
     onTestConnection: () -> Unit,
     onFetchModels: () -> Unit,
+    /** 测试视觉（验证码/图片题）模型连接（2026-11-28 加）。 */
+    onTestVision: () -> Unit = {},
     /** 去登录（2026-11-05 加：用户反馈「设置页没地方让我登录」）。 */
     onGoLogin: () -> Unit = {},
     /** 退出登录（清 cookie，回到登录页）。 */
@@ -351,6 +358,112 @@ fun SettingsScreen(
             StatusBanner(msg, state.llmStatusOk)
         }
 
+        // ── 模型名（可下拉选）────────────────────────────────────
+        /**
+         * ⚠️ **模型列表改成「输入框下方的展开列表」**（2026-11-15 修）。
+         *
+         * ## 原来的问题
+         *
+         * `trailingIcon` 里放「选择」按钮 + `Box` 里挂 `DropdownMenu` ——
+         * 实测点「拉取模型」后日志显示「拉到 182 个模型」，
+         * 但界面上**「选择」按钮不出现**（dump 里搜不到这两个字），
+         * 用户根本没法选。
+         *
+         * 猜测是 `OutlinedTextField` 的 `trailingIcon` 在某些状态下不渲染，
+         * 或者 `Box` + `DropdownMenu` 的锚点定位有问题。
+         *
+         * ## 现在
+         *
+         * 拉到模型后，**在输入框正下方直接列出来**（可滚动，最多 200dp 高），
+         * 点哪一行就填哪个。不依赖 DropdownMenu，也不依赖 trailingIcon。
+         */
+        OutlinedTextField(
+            value = model,
+            onValueChange = { model = it; settings.setModelFor(provider.id, it); state.llmStatus = null },
+            label = { Text("模型名") },
+            singleLine = true,
+            shape = XxtDimens.shapeMd,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (state.modelOptions.isNotEmpty()) {
+            /**
+             * ⚠️ **列表容器用 Box + height（固定），不用 Column + heightIn**（2026-11-15 修）。
+             *
+             * 实测：`Column(Modifier.heightIn(max=200.dp).verticalScroll(...))`
+             * 嵌在外层 Column 里时**被算成 0 高度** —— 截图里整块列表没显示，
+             * 连「模型名」输入框都被挤没了。
+             *
+             * 改成 `Box(Modifier.height(180.dp))` 包一个 `Column(verticalScroll)`，
+             * 高度确定，滚动正常。
+             */
+            Spacer(Modifier.height(XxtDimens.spaceXs))
+            Text(
+                "共 ${state.modelOptions.size} 个模型，点一行填入",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(4.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp)
+                    .clip(XxtDimens.shapeMd)
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                    .border(
+                        XxtDimens.hairline,
+                        MaterialTheme.xxt.outlinePink,
+                        XxtDimens.shapeMd,
+                    ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(androidx.compose.foundation.rememberScrollState())
+                        .padding(4.dp),
+                ) {
+                    state.modelOptions.forEach { m ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(XxtDimens.shapeSm)
+                                .clickable {
+                                    model = m
+                                    settings.setModelFor(provider.id, m)
+                                    state.llmStatus = null
+                                }
+                                .background(
+                                    if (m == model) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        androidx.compose.ui.graphics.Color.Transparent
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                m,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (m == model) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (m == model) {
+                                Text(
+                                    "✓",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         OutlinedTextField(
             value = baseUrl,
             onValueChange = {
@@ -488,10 +601,19 @@ fun SettingsScreen(
                     )
                     if (provider.freeNote.isNotBlank()) {
                         Spacer(Modifier.height(XxtDimens.spaceXs))
-                        Text(
+                        /**
+                         * ⚠️ **简单解析 `**粗体**`**（2026-11-15 加）。
+                         *
+                         * 说明文本里到处用 `**xxx**` 标重点，但 Compose 的 `Text`
+                         * 不认 Markdown —— 截图里那些 `**` 星号**原样显示**出来了，很难看。
+                         *
+                         * 这里只处理 `**` 一种语法，不引入完整 Markdown 库。
+                         */
+                        MarkdownLiteText(
                             provider.freeNote,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.xxt.textSecondary,
+                            baseColor = MaterialTheme.xxt.textSecondary,
+                            boldColor = MaterialTheme.colorScheme.primary,
                         )
                     }
                     if (provider.needsActivation) {
@@ -571,34 +693,6 @@ fun SettingsScreen(
             }
         }
 
-        // ── 模型名（可下拉选）────────────────────────────────────
-        Box {
-            OutlinedTextField(
-                value = model,
-                onValueChange = { model = it; settings.setModelFor(provider.id, it); state.llmStatus = null },
-                label = { Text("模型名") },
-                singleLine = true,
-                shape = XxtDimens.shapeMd,
-                trailingIcon = {
-                    if (state.modelOptions.isNotEmpty()) {
-                        TextButton(onClick = { modelMenu = true }) { Text("选择") }
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
-                state.modelOptions.forEach { m ->
-                    DropdownMenuItem(
-                        text = { Text(m) },
-                        onClick = {
-                            modelMenu = false
-                            model = m
-                            settings.setModelFor(provider.id, m)
-                        },
-                    )
-                }
-            }
-        }
 
         HorizontalDivider(color = MaterialTheme.xxt.outlinePink)
 
@@ -626,16 +720,17 @@ fun SettingsScreen(
          * 留空 = 复用作答模型（多半不是视觉模型，识别率很低）。
          */
         SectionTitle("视觉模型（验证码 + 图片题）")
-        Text(
-            "刷课验证码识别、作业图片题作答**都用这一组配置**。\n" +
-                "留空会用作答模型 —— 但作答模型多半不是视觉模型（如 deepseek-flash），" +
-                "看图只能瞎猜。\n" +
-                "⚠️ 2026-11-13 实测：混元 tokenhub 的 Key 已失效；" +
-                "NVIDIA 国内请求超时；Gemini 不稳定（常 SSL 断连）；" +
-                "Cloudflare llama-3.2-11b-vision 需先去控制台同意社区协议才可用。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.xxt.textSecondary,
-        )
+        if (!state.hideHints) {
+            Text(
+                "刷课验证码识别、作业图片题作答**都用这一组配置**。\n" +
+                    "留空会用作答模型 —— 但作答模型多半不是视觉模型（如 deepseek-flash），" +
+                    "看图只能瞎猜。\n" +
+                    "✅ 混元视觉（tokenhub）2026-11-28 实测直连可用（约 1.7s）；" +
+                    "Gemini / Cloudflare 需梯子且 SSL 不稳，CF-Vision 需先去控制台同意社区协议。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.xxt.textSecondary,
+            )
+        }
         Spacer(Modifier.height(XxtDimens.spaceSm))
         /**
          * **一点即用预设**（2026-11-07 加）。
@@ -648,12 +743,63 @@ fun SettingsScreen(
          *
          * 所以这里直接给预设，用户点一下就行，不用去别处抄模型名和端点。
          */
+        /**
+         * ## 预设分组（2026-11-14 重排）
+         *
+         * 用户要求：「别的用户可能没有梯子，也能用这些视觉模型吗？加一些不用梯子就能用的。」
+         *
+         * 所以预设按**是否需要梯子**分组，国内直连的排前面。
+         *
+         * | 预设 | 需要梯子 | 实测 |
+         * |---|---|---|
+         * | 混元视觉（tokenhub） | ❌ 不用 | ✅ 2.1s 返回，`ePaK` |
+         * | 智谱 GLM-4V | ❌ 不用 | 需 key |
+         * | 通义 qwen-vl | ❌ 不用 | 需 key |
+         * | Gemini | ✅ 要 | SSL 不稳 |
+         * | CF-Vision | ✅ 要 | 准确率约 50% |
+         */
         Row(horizontalArrangement = Arrangement.spacedBy(XxtDimens.spaceXs)) {
             listOf(
+                /** 国内直连，不需要梯子。 */
                 Triple("混元视觉", "hy-vision-2.0-instruct", "https://tokenhub.tencentmaas.com/v1"),
-                Triple("Gemini", "gemini-3.6-flash", "https://generativelanguage.googleapis.com/v1beta/openai"),
                 Triple(
-                    "CF-Vision",
+                    "通义-VL",
+                    "qwen-vl-plus",
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                ),
+                Triple(
+                    "智谱-GLM4V",
+                    "glm-4v-plus",
+                    "https://open.bigmodel.cn/api/paas/v4",
+                ),
+                Triple(
+                    "硅基-VL",
+                    "Qwen/Qwen2.5-VL-72B-Instruct",
+                    "https://api.siliconflow.cn/v1",
+                ),
+            ).forEach { (label, m, u) ->
+                OutlinedButton(
+                    onClick = {
+                        captchaModel = m
+                        settings.captchaModel = m
+                        captchaBaseUrl = u
+                        settings.captchaBaseUrl = u
+                    },
+                    shape = XxtDimens.pill,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                        horizontal = 10.dp,
+                        vertical = 4.dp,
+                    ),
+                ) { Text(label, style = MaterialTheme.typography.labelSmall) }
+            }
+        }
+        Spacer(Modifier.height(XxtDimens.spaceXs))
+        /** 需要梯子的一组，单独一行 + 明确标注。 */
+        Row(horizontalArrangement = Arrangement.spacedBy(XxtDimens.spaceXs)) {
+            listOf(
+                Triple("Gemini（需梯子）", "gemini-3.6-flash", "https://generativelanguage.googleapis.com/v1beta/openai"),
+                Triple(
+                    "CF-Vision（需梯子）",
                     "@cf/meta/llama-3.2-11b-vision-instruct",
                     "https://api.cloudflare.com/client/v4/accounts/***REMOVED_CF_ACCOUNT_ID***/ai/v1",
                 ),
@@ -720,6 +866,141 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
+        /**
+         * 视觉模型：测试连接 + 拿 Key 入口（2026-11-28 加）。
+         *
+         * 之前视觉区只有预设按钮和三个手填框，没有「测试连接」「去拿 Key」，
+         * 配好不知道通不通、也不知道去哪拿 Key —— 与主模型区对齐补上。
+         */
+        Spacer(Modifier.height(XxtDimens.spaceSm))
+        val visionConsole = when {
+            captchaBaseUrl.contains("tencentmaas", true) ->
+                "https://console.cloud.tencent.com/tokenhub/api-key"
+            captchaBaseUrl.contains("dashscope", true) ->
+                "https://bailian.console.aliyun.com/"
+            captchaBaseUrl.contains("bigmodel", true) ->
+                "https://bigmodel.cn/usercenter/proj-mgmt/apikeys"
+            captchaBaseUrl.contains("siliconflow", true) ->
+                "https://cloud.siliconflow.cn/account/ak"
+            captchaBaseUrl.contains("generativelanguage", true) ->
+                "https://aistudio.google.com/apikey"
+            else -> ""
+        }
+        val visionCtx = LocalContext.current
+        Row(horizontalArrangement = Arrangement.spacedBy(XxtDimens.spaceSm)) {
+            Button(
+                onClick = onTestVision,
+                enabled = !state.llmBusy,
+                shape = XxtDimens.pill,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+                modifier = Modifier.weight(1f),
+            ) {
+                if (state.llmBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(Modifier.width(XxtDimens.spaceXs))
+                }
+                Text("测试视觉连接")
+            }
+            if (visionConsole.isNotBlank()) {
+                OutlinedButton(
+                    onClick = {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(visionConsole))
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { visionCtx.startActivity(intent) }
+                            .onFailure {
+                                state.llmStatus = "打不开浏览器：${it.message}"
+                                state.llmStatusOk = false
+                            }
+                    },
+                    shape = XxtDimens.pill,
+                ) { Text("拿 Key ↗", color = MaterialTheme.colorScheme.primary) }
+                OutlinedButton(
+                    onClick = {
+                        val cm = visionCtx.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                            as android.content.ClipboardManager
+                        cm.setPrimaryClip(
+                            android.content.ClipData.newPlainText("console", visionConsole),
+                        )
+                        state.llmStatus = "链接已复制：$visionConsole\n发到电脑上打开"
+                        state.llmStatusOk = true
+                    },
+                    shape = XxtDimens.pill,
+                ) { Text("复制链接") }
+            }
+        }
+        state.llmStatus?.let { msg ->
+            StatusBanner(msg, state.llmStatusOk)
+        }
+
+        /** ── 网络不通怎么办（2026-11-14 加）────────────────────────── */
+        Spacer(Modifier.height(XxtDimens.spaceSm))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(XxtDimens.shapeMd)
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                .padding(XxtDimens.spaceSm),
+        ) {
+            Text(
+                "上面这些都连不上？",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "部分模型（Gemini / Cloudflare）在国内直连不通，需要梯子。" +
+                    "如果你没有，可先用上面「混元视觉」「通义-VL」「智谱-GLM4V」这些国内直连的。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            /**
+             * ⚠️ 邀请链接由用户提供（带 returnId），点击复制到剪贴板 + 打开浏览器。
+             *    这里只是展示，不做任何自动跳转。
+             */
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            TextButton(
+                onClick = {
+                    val cm = ctx.getSystemService(
+                        android.content.Context.CLIPBOARD_SERVICE,
+                    ) as android.content.ClipboardManager
+                    cm.setPrimaryClip(
+                        android.content.ClipData.newPlainText("invite", INVITE_URL),
+                    )
+                    android.widget.Toast.makeText(ctx, "链接已复制", android.widget.Toast.LENGTH_SHORT).show()
+                    runCatching {
+                        ctx.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(INVITE_URL),
+                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }
+                },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    horizontal = 4.dp, vertical = 0.dp,
+                ),
+            ) {
+                Text(
+                    "买一个梯子（点这里，邀请码已带）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Text(
+                INVITE_URL,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            )
+        }
+
         HorizontalDivider(color = MaterialTheme.xxt.outlinePink)
 
         SectionTitle("请求与限速")
@@ -746,15 +1027,17 @@ fun SettingsScreen(
             submitForReal = it
             settings.submitForReal = it
         }
-        Text(
-            if (submitForReal) {
-                "现在点「确认提交」会正式提交给老师，且占用一次提交机会。关掉它则只暂存（不交分、不占次数）。"
-            } else {
-                "当前是暂存模式：答案会存到学习通，但不会交分、不占提交次数。"
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = if (submitForReal) MaterialTheme.xxt.urgentFg else MaterialTheme.xxt.textSecondary,
-        )
+        if (!state.hideHints) {
+            Text(
+                if (submitForReal) {
+                    "现在点「确认提交」会正式提交给老师，且占用一次提交机会。关掉它则只暂存（不交分、不占次数）。"
+                } else {
+                    "当前是暂存模式：答案会存到学习通，但不会交分、不占提交次数。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (submitForReal) MaterialTheme.xxt.urgentFg else MaterialTheme.xxt.textSecondary,
+            )
+        }
 
         HorizontalDivider(color = MaterialTheme.xxt.outlinePink)
         SectionTitle("功能开关")
@@ -762,12 +1045,14 @@ fun SettingsScreen(
             scanOnStart = it
             settings.scanOnStart = it
         }
-        Text(
-            "开了之后每次冷启动会自动逐份检查作业、找出还有空题的。" +
-                "扫描是串行的（并发会触发学习通风控），10 份约 2~3 分钟。",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.xxt.textSecondary,
-        )
+        if (!state.hideHints) {
+            Text(
+                "开了之后每次冷启动会自动逐份检查作业、找出还有空题的。" +
+                    "扫描是串行的（并发会触发学习通风控），10 份约 2~3 分钟。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.xxt.textSecondary,
+            )
+        }
         SwitchRow("题库命中优先（命中则不调模型）", useBank) {
             useBank = it
             settings.useBankFirst = it
@@ -775,6 +1060,15 @@ fun SettingsScreen(
         SwitchRow("显示调试日志", showDebug) {
             showDebug = it
             settings.showDebugLogs = it
+        }
+        /**
+         * **隐藏说明小字**（2026-11-28 用户要求）。
+         * 上手后收起各页引导/勾选规则/图片题提醒等帮助文案，减少视觉噪音。
+         * 只影响帮助小字，不隐藏按钮、题目、答案与正式提交风险确认。
+         */
+        SwitchRow("隐藏说明小字（熟练后收起引导）", state.hideHints) {
+            state.hideHints = it
+            settings.hideHints = it
         }
 
         HorizontalDivider(color = MaterialTheme.xxt.outlinePink)
@@ -1025,7 +1319,17 @@ private fun KeyStorageCard(
                                     n++
                                 }
                             }
-                            backupMsg = if (n > 0) "已备份 $n 个厂商的 Key" else "还没有可备份的 Key（先在上面填）"
+                            // 视觉（验证码）专用 Key 也一并备份
+                            val captchaKey = settings.captchaApiKey
+                            if (captchaKey.isNotBlank()) {
+                                top.xxtauto.app.app.KeyBackup.save(
+                                    ctx,
+                                    top.xxtauto.app.app.SettingsStore.CAPTCHA_BACKUP_ID,
+                                    captchaKey,
+                                )
+                                n++
+                            }
+                            backupMsg = if (n > 0) "已备份 $n 份 Key（含视觉模型）" else "还没有可备份的 Key（先在上面填）"
                         },
                         shape = XxtDimens.pill,
                         modifier = Modifier
@@ -1239,14 +1543,12 @@ private fun configGuide(providerId: String): String? = when (providerId) {
  */
 private fun providerHint(providerId: String): Pair<String, String>? = when (providerId) {
     "dashscope" -> "阿里云百炼" to
-        "① 控制台「API-KEY 管理」拿 Key（新用户有免费额度）\n" +
-            "② Base URL 可选：\n" +
-            "    新（推荐）：https://{你的WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1\n" +
-            "    旧：https://dashscope.aliyuncs.com/compatible-mode/v1\n" +
-            "③ 模型名可选：qwen3.8-flash / qwen3.7-plus / qwen3.8-max /\n" +
-            "    glm-5.3 / kimi-k3 / deepseek-v4.1-flash\n" +
-            "    后面三个是「三方直供」，要先在控制台开通才调得动。\n" +
-            "④ **Key 与地域绑定**，用错地域的 Key 会报 invalid_api_key。"
+        "① 控制台「API-KEY 管理」拿 Key（**新用户每个模型送 100 万 tokens**）\n" +
+            "② Base URL 一般保持默认即可：\n" +
+            "    https://dashscope.aliyuncs.com/compatible-mode/v1\n" +
+            "③ 模型名：**deepseek-v4.1-flash 最快**（实测 2.4~3.1 秒、89% 准确率），\n" +
+            "    qwen3.8-flash 也行（89% 但慢些）。点上方「拉取模型」能看到你账号可用的全部。\n" +
+            "④ ⚠️ **Key 与地域绑定**，用错地域会报 invalid_api_key。"
 
     "ark" -> "豆包·官方（火山方舟）" to
         "① 打开火山方舟控制台 → 开通「豆包」服务 → 拿到 API Key\n" +
@@ -1264,4 +1566,86 @@ private fun providerHint(providerId: String): Pair<String, String>? = when (prov
             "注意 kimi-k3 只能传 temperature=1，App 已自动处理。"
 
     else -> null
+}
+
+/**
+ * **梯子注册链接**（2026-11-14 加）。
+ *
+ * 用户要求：给没有梯子的用户一个可买的地方，并带上自己的邀请码。
+ * 展示在「视觉模型」配置区末尾，点击复制 + 打开浏览器。
+ *
+ * ⚠️ 只在**用户主动点击**时打开，不做任何后台自动跳转。
+ */
+private const val INVITE_URL = "https://miyaip.com/?invitecode=3579572"
+
+/**
+ * **极简 Markdown 渲染：只处理 `**粗体**`**（2026-11-15 加）。
+ *
+ * ## 为什么需要
+ *
+ * 设置页的说明文案里大量用 `**重点**` 标关键信息，
+ * 但 Compose 的 `Text` 不解析 Markdown —— 那些 `**` 星号会**原样显示**出来：
+ * ```
+ * ⚠️ 若看到「Free quota exhausted / 403」，是**该模型
+ * 在你账号下额度用完了**，
+ * ```
+ * 既难看又难读。
+ *
+ * ## 只支持 `**`
+ *
+ * 不需要完整 Markdown（没有链接/列表/代码块需求），
+ * 用 `buildAnnotatedString` 按 `**` 切分即可，几十行搞定，不引第三方库。
+ *
+ * 规则：`**` 成对出现才加粗；落单的 `**` 原样保留（不会吃掉用户的字）。
+ */
+@Composable
+private fun MarkdownLiteText(
+    text: String,
+    style: androidx.compose.ui.text.TextStyle,
+    baseColor: androidx.compose.ui.graphics.Color,
+    boldColor: androidx.compose.ui.graphics.Color,
+) {
+    val annotated = remember(text, baseColor, boldColor) {
+        androidx.compose.ui.text.buildAnnotatedString {
+            var i = 0
+            var bold = false
+            while (i < text.length) {
+                val open = text.indexOf("**", i)
+                if (open < 0) {
+                    /** 剩余部分：按当前 bold 状态追加。 */
+                    val rest = text.substring(i)
+                    if (rest.isNotEmpty()) {
+                        withStyle(
+                            androidx.compose.ui.text.SpanStyle(
+                                fontWeight = if (bold) {
+                                    androidx.compose.ui.text.font.FontWeight.Bold
+                                } else {
+                                    null
+                                },
+                                color = if (bold) boldColor else baseColor,
+                            ),
+                        ) { append(rest) }
+                    }
+                    break
+                }
+                val seg = text.substring(i, open)
+                if (seg.isNotEmpty()) {
+                    withStyle(
+                        androidx.compose.ui.text.SpanStyle(
+                            fontWeight = if (bold) {
+                                androidx.compose.ui.text.font.FontWeight.Bold
+                            } else {
+                                null
+                            },
+                            color = if (bold) boldColor else baseColor,
+                        ),
+                    ) { append(seg) }
+                }
+                /** 切换 bold，并跳过 `**` 本身。 */
+                bold = !bold
+                i = open + 2
+            }
+        }
+    }
+    Text(annotated, style = style, color = baseColor)
 }

@@ -126,10 +126,17 @@ class QueueRunner(
 
             "待确认" -> {
                 update(idx) { it.copy(stage = "暂存中") }
-                submit()
+                // 用户可能已在预览页点过提交（submitting=true）→ 不重复下发
+                if (!state.submitting) submit()
             }
 
             "暂存中" -> {
+                /**
+                 * ⚠️ **必须等本次提交结果真正到达**（2026-11-27 修）。
+                 * 提交引发的页面跳转会让探针提前触发 step()，那时 submitOk
+                 * 还是上一次的值 → 误判失败、队列停摆。结果没到就什么都不做。
+                 */
+                if (!state.submitResultArrived) return
                 val ok = state.submitOk
                 update(idx) {
                     it.copy(

@@ -315,6 +315,28 @@ class Scanner(
                 }
                 currentKey = keyOf(hw)
                 scanner.currentTitle = hw.title
+                /**
+                 * ⚠️ **缓存命中提前到开页之前**（2026-11-28 提速）。
+                 *
+                 * 原来命中缓存也要先「打开详情页 → 跳答题页」两次页面加载
+                 * （5~15 秒/份）才发现有缓存 —— 白白加载。现在进详情前就查：
+                 * 命中 → 直接填状态 + harvest + 下一份，**零网络请求**。
+                 * 未命中才走原来的开页流程（答题页阶段还有一次兜底缓存检查）。
+                 */
+                val cached = paperCache.load(keyOf(hw))
+                if (cached != null && cached.questions.isNotEmpty()) {
+                    scanner.statusText = "正在扫《${hw.title}》（缓存）"
+                    state.bgTaskProgress("${index + 1}/${queue.size} 《${hw.title}》用缓存")
+                    applyCache(hw, cached)
+                    state.addLog(
+                        "scan", "info",
+                        "《${hw.title}》命中题目缓存（${cached.questions.size} 题，" +
+                            "${cached.ageHours} 小时前采的），免开页直接出结果",
+                    )
+                    harvest(hw)
+                    nextWork(fast = true)
+                    return
+                }
                 scanner.statusText = "正在扫《${hw.title}》"
                 state.bgTaskProgress("${index + 1}/${queue.size} 正在打开《${hw.title}》")
                 enterStage("等详情页")
@@ -370,15 +392,7 @@ class Scanner(
                  */
                 val cached = paperCache.load(keyOf(hw))
                 if (cached != null && cached.questions.isNotEmpty()) {
-                    state.paperQuestions = cached.questions
-                    state.paperByWork[keyOf(hw)] = cached.questions
-                    state.paperWorkRef = hw.ref
-                    state.triageWorkRef = hw.ref
-                    state.triageAuto = cached.questions.count { it.auto }
-                    state.triageManual = cached.questions.size - state.triageAuto
-                    state.triageByType = cached.questions.groupingBy { it.type }.eachCount()
-                    state.triageSource = "paper"
-                    state.triageStable = true
+                    applyCache(hw, cached)
                     state.addLog(
                         "scan", "info",
                         "《${hw.title}》命中题目缓存（${cached.questions.size} 题，" +
@@ -386,7 +400,7 @@ class Scanner(
                     )
                     enterStage("采集中")
                     harvest(hw)
-                    nextWork()
+                    nextWork(fast = true)
                     return
                 }
                 val expected = 0  // 让脚本全采（不依赖可能串了的 paperTotal）
@@ -399,6 +413,50 @@ class Scanner(
                 nextWork()
             }
         }
+    }
+
+    /**
+     * **用缓存题目填全局状态**（2026-11-28 提取，两条缓存路径共用）。
+     *
+     * 命中缓存时不发采集请求，`paperQuestions` / triage 系列状态得自己填，
+     * 否则 harvest / 总览页读到的还是上一份的残留。
+     */
+    private fun applyCache(hw: HomeworkItem, cached: PaperCache.Entry) {
+        /**
+         * ⚠️⚠️ **先清空上一份的残留，再填**（2026-11-29 修「残留上一份的题」）。
+         *
+         * ## 为什么必须清
+         *
+         * `paperQuestions` 是**全局状态**。不先清的话：
+         * - 这份作业的题目数 = 缓存题数 + 上一份残留
+         * - `triageAuto` / `triageManual` 会算错
+         * - 作答时对着**上一份**的题跑 → 「AI 作答了好久都没显示完成」
+         *
+         * MainActivity.onOpenHomework 已经这么改了，
+         * 但**扫描器这条路径**（用缓存免开页）漏了 —— 现在统一。
+         *
+         * ⚠️ 另外补上 `paperTotal` —— 原来没设，
+         * 导致总览页「这份作业 N 题」显示的是残留值。
+         */
+        state.paperQuestions = emptyList()
+        state.triageAuto = 0
+        state.triageManual = 0
+        state.triageByType = emptyMap()
+        state.triageSource = ""
+        state.triageStable = false
+        state.paperTotal = 0
+        state.paperTip = null
+
+        state.paperQuestions = cached.questions
+        state.paperByWork[keyOf(hw)] = cached.questions
+        state.paperWorkRef = hw.ref
+        state.triageWorkRef = hw.ref
+        state.triageAuto = cached.questions.count { it.auto }
+        state.triageManual = cached.questions.size - state.triageAuto
+        state.triageByType = cached.questions.groupingBy { it.type }.eachCount()
+        state.triageSource = "paper"
+        state.triageStable = true
+        state.paperTotal = cached.questions.size
     }
 
     /**
@@ -517,8 +575,13 @@ class Scanner(
         state.bgTaskProgress("${scanner.doneCount}/${scanner.totalCount} 《${hw.title}》失败")
     }
 
-    /** 进下一份（带间隔，防高频）。 */
-    private fun nextWork() {
+    /**
+     * 进下一份（带间隔，防高频）。
+     *
+     * @param fast 缓存命中路径：这一份**没发任何网络请求**，不需要防风控间隔，
+     *        只留 50ms 让 UI 喘口气（2026-11-28 提速）。
+     */
+    private fun nextWork(fast: Boolean = false) {
         index++
         enterStage("进详情")
         if (index >= queue.size) {
@@ -526,10 +589,10 @@ class Scanner(
             return
         }
         // 间隔：不阻塞 UI 线程，用后台线程 sleep 后再 step
-        val gap = minIntervalMs()
+        val gap = if (fast) 50 else minIntervalMs().coerceAtLeast(300)
         Thread {
             try {
-                Thread.sleep(gap.toLong().coerceAtLeast(300L))
+                Thread.sleep(gap.toLong())
             } catch (_: InterruptedException) {
                 return@Thread
             }

@@ -278,7 +278,7 @@ class LlmClient(
 
             if (code !in 200..299) {
                 return LlmResult.Err(
-                    kind = kindOf(code),
+                    kind = kindOf(code, body),
                     message = friendly(code, body),
                     httpCode = code,
                     latencyMs = latency,
@@ -487,7 +487,7 @@ class LlmClient(
 
             if (code !in 200..299) {
                 return LlmResult.Err(
-                    kind = kindOf(code),
+                    kind = kindOf(code, body),
                     message = friendly(code, body),
                     httpCode = code,
                     latencyMs = latency,
@@ -506,6 +506,18 @@ class LlmClient(
             val content = message?.optString("content")?.takeIf { it.isNotEmpty() }
                 // 思考型模型：内容可能落在 reasoning_content（实测商汤的 glm-5.2 会这样）
                 ?: message?.optString("reasoning_content")?.takeIf { it.isNotEmpty() }
+                /**
+                 * ⚠️ **OVH 用的字段名是 `reasoning`（没有 `_content` 后缀）**（2026-11-14 修）。
+                 *
+                 * 实测 OVH 匿名端点的 Qwen3.5 / 3.6 系列：
+                 * ```
+                 * message keys: ['role', 'reasoning']       ← 不是 reasoning_content
+                 * reasoning = "The user wants me to identify the text in the image..."
+                 * content   = （空）
+                 * ```
+                 * 老兜底只认 `reasoning_content` → 取不到 → 报「响应里没有 content」。
+                 */
+                ?: message?.optString("reasoning")?.takeIf { it.isNotEmpty() }
                 ?: return LlmResult.Err(
                     LlmErrorKind.Parse, "响应里没有 choices[0].message.content", code, latency, body.take(300),
                 )
@@ -544,13 +556,27 @@ class LlmClient(
 
     private fun backoffMs(attempt: Int): Long = (500L shl (attempt - 1)).coerceAtMost(8_000L)
 
-    private fun kindOf(code: Int): LlmErrorKind = when (code) {
-        401, 403 -> LlmErrorKind.Unauthorized
-        429 -> LlmErrorKind.RateLimited
-        in 400..499 -> LlmErrorKind.BadRequest
-        in 500..599 -> LlmErrorKind.ServerError
+    private fun kindOf(code: Int, body: String = ""): LlmErrorKind = when {
+        /**
+         * **额度耗尽优先于鉴权判断**（2026-11-27 加）。
+         * 百炼免费额度用完也是 403，但 body 里是 Quota 类错误码 ——
+         * 归到 Unauthorized 会让上层「换模型重试」直接放弃（实测整份作业全挂）。
+         */
+        code == 403 && isQuotaBody(body) -> LlmErrorKind.Quota
+        code == 429 && isQuotaBody(body) -> LlmErrorKind.Quota
+        code in listOf(401, 403) -> LlmErrorKind.Unauthorized
+        code == 429 -> LlmErrorKind.RateLimited
+        code in 400..499 -> LlmErrorKind.BadRequest
+        code in 500..599 -> LlmErrorKind.ServerError
         else -> LlmErrorKind.Unknown
     }
+
+    /** 响应体是否是「额度耗尽」类错误（百炼/通用 OpenAI 兼容口径）。 */
+    private fun isQuotaBody(body: String): Boolean =
+        body.contains("AllocationQuota", ignoreCase = true) ||
+            body.contains("insufficient_quota", ignoreCase = true) ||
+            body.contains("Free quota exhausted", ignoreCase = true) ||
+            body.contains("exceeded your current quota", ignoreCase = true)
 
     private fun friendly(code: Int, body: String): String {
         // 尽量把厂商返回的 error.message 抠出来，方便用户看懂
@@ -560,14 +586,26 @@ class LlmClient(
                 ?: JSONObject(body).optString("msg")
         }.getOrNull()?.takeIf { it.isNotBlank() }
 
-        val head = when (code) {
-            401, 403 -> "Key 无效或没有权限"
-            429 -> "被限流了，歇一会儿再试"
-            in 400..499 -> "请求被拒绝"
-            in 500..599 -> "服务端错误"
+        val head = when {
+            code in listOf(401, 403) && isQuotaBody(body) -> "该模型免费额度已用完（自动换模型继续）"
+            code == 401 || code == 403 -> "Key 无效或没有权限"
+            code == 429 -> "被限流了，歇一会儿再试"
+            code in 400..499 -> "请求被拒绝"
+            code in 500..599 -> "服务端错误"
             else -> "HTTP $code"
         }
-        return if (detail != null) "$head：$detail" else "$head（HTTP $code）"
+        /**
+         * ⚠️ **带上响应体片段**（2026-11-14 修「502 看不到原因」）。
+         *
+         * 之前 502 只显示「服务端错误（HTTP 502）」，看不到上游到底报了什么。
+         * 现在把 body 前 120 字带上（脱敏：不含 key）。
+         */
+        val bodyHint = body.take(120).replace(Regex("\\s+"), " ").trim()
+        return when {
+            detail != null -> "$head：$detail"
+            bodyHint.isNotEmpty() -> "$head（HTTP $code）：$bodyHint"
+            else -> "$head（HTTP $code）"
+        }
     }
 }
 

@@ -101,6 +101,10 @@ fun PreviewScreen(
     // qid → 用户改过的答案
     val edited = remember(drafts) { mutableStateMapOf<String, String>() }
     var confirmShow by remember { mutableStateOf(false) }
+    /** 「直接提交」二次确认（2026-11-27 加）。 */
+    var directConfirmShow by remember { mutableStateOf(false) }
+    /** 放大的图片 URL（2026-11-29 加）。 */
+    var zoomUrl by remember { mutableStateOf<String?>(null) }
 
     val selected = drafts.filter { checked[it.qid] == true }
     val allGood = selected.isNotEmpty() && selected.all { it.answer.isNotBlank() }
@@ -135,25 +139,107 @@ fun PreviewScreen(
                 )
             }
             Spacer(Modifier.height(12.dp))
-            Text(
-                if (submitForReal) {
-                    "正式提交：会马上交分并占用一次提交机会。"
-                } else {
-                    "「保存答案」= 把答案存在学习通里，不交分、不占次数。你随时可以去学习通看、也可以自己点提交。"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (submitForReal) MaterialTheme.xxt.urgentFg else MaterialTheme.xxt.textSecondary,
-            )
-            Spacer(Modifier.height(XxtDimens.spaceXs))
+            /**
+             * 暂存模式说明（2026-11-28 支持「隐藏说明小字」）。
+             * 正式提交/已交过的风险确认始终保留，不随隐藏开关收起。
+             */
+            if (submitForReal || !state.hideHints) {
+                Text(
+                    if (submitForReal) {
+                        if (state.forceRealSubmit) {
+                            /**
+                             * ⚠️ **这份作业已交过 → 强制正式提交**（2026-11-15 加）。
+                             *
+                             * 学习通不接受「已交作业再暂存」，只能正式提交。
+                             * 必须明确告诉用户「会消耗一次重做机会」，
+                             * 不能让他以为点的是「保存」。
+                             */
+                            "这份作业**已交过**，学习通不接受暂存 —— 本次会**正式提交**，" +
+                                "并**消耗一次重做机会**（可重做次数会减 1）。"
+                        } else {
+                            "正式提交：会马上交分并占用一次提交机会。"
+                        }
+                    } else {
+                        "「保存答案」= 把答案存在学习通里，不交分、不占次数。你随时可以去学习通看、也可以自己点提交。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (submitForReal) MaterialTheme.xxt.urgentFg else MaterialTheme.xxt.textSecondary,
+                )
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+            }
             /**
              * 明确告诉用户"不确定的也勾上了"（2026-11-04 按用户要求改的规则）。
              * 不说清楚的话，用户会以为系统漏勾了。
              */
-            Text(
-                "有答案的都默认勾上了 —— 空着一定没分，填了可能对。标「不太确定」的建议你扫一眼。",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.xxt.textSecondary,
-            )
+            if (!state.hideHints) {
+                Text(
+                    "有答案的都默认勾上了 —— 空着一定没分，填了可能对。标「不太确定」的建议你扫一眼。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.xxt.textSecondary,
+                )
+            }
+
+            /**
+             * ⚠️ **整页级提醒：这份作业含图片题**（2026-11-15 按用户要求加）。
+             *
+             * 用户原话：「算了带图的作业写上提醒吧，让他们尽量手动答题」。
+             *
+             * 放在页面顶部（不是每题），因为：
+             * - 用户一进来就知道这份要谨慎
+             * - 不必滚到每题才看到
+             *
+             * 单题上还有更具体的提示（在题干图上方）。
+             */
+            /**
+             * 统计图片题数量。
+             *
+             * ⚠️ **三条判据按优先级**（2026-11-15 修「整页提醒不显示」）：
+             *
+             * 1. `paperQuestions` 里 `stemImages` 非空（最准）
+             * 2. **`drafts` 的 `model` 含 vision/-vl**（作答结果直接标了模型名）
+             * 3. `drafts` 的 qid 在 `paperQuestions` 里对得上有图
+             *
+             * 之前只用了 1，但**重启 App 后 `paperQuestions` 可能还没恢复**
+             * （它只在点开作业时从缓存填），于是 `imgCount=0` 提醒不显示。
+             */
+            val imgCount = run {
+                val fromPaper = state.paperQuestions.count { it.stemImages.isNotEmpty() }
+                if (fromPaper > 0) return@run fromPaper
+                /** 兜底：视觉模型的调用记录 —— 视觉模型答的必然是图片题。 */
+                val visionDrafts = drafts.count { q ->
+                    val m = q.model?.lowercase() ?: ""
+                    m.contains("vision") || m.contains("-vl") || m.contains("vl-") ||
+                        m.contains("qwen3-vl")
+                }
+                if (visionDrafts > 0) return@run visionDrafts
+                /** 最后兜底：qid 能对上且有图。 */
+                drafts.count { q ->
+                    state.paperQuestions.firstOrNull { it.qid == q.qid }
+                        ?.stemImages?.isNotEmpty() == true
+                }
+            }
+            if (imgCount > 0 && !state.hideHints) {
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(XxtDimens.shapeSm)
+                        .background(MaterialTheme.xxt.urgentBg.copy(alpha = 0.55f))
+                        .border(
+                            XxtDimens.hairline,
+                            MaterialTheme.xxt.urgentFg.copy(alpha = 0.5f),
+                            XxtDimens.shapeSm,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        "⚠️ 这份作业有 $imgCount 道**图片题**（题干/选项在图里）。\n" +
+                            "AI 读图容易出错（图表题准确率约一半）——建议这些题你**对照图手动作答**，别直接交。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.xxt.urgentFg,
+                    )
+                }
+            }
         }
 
         if (drafts.isEmpty()) {
@@ -192,8 +278,10 @@ fun PreviewScreen(
                         question = state.paperQuestions.firstOrNull { it.qid == d.qid },
                         checked = checked[d.qid] == true,
                         editedText = edited[d.qid],
+                        hideHints = state.hideHints,
                         onToggle = { checked[d.qid] = !(checked[d.qid] ?: false) },
                         onEdit = { edited[d.qid] = it },
+                onImageClick = { url -> zoomUrl = url },
                     )
                 }
             }
@@ -270,18 +358,53 @@ fun PreviewScreen(
                     Text(if (submitForReal) "提交中…" else "保存中…")
                 } else {
                     /**
-                     * ⚠️ **按钮文案（2026-11-04 按用户要求改）**：
-                     * 原来叫「确认提交」，但实际动作只是**暂存**（不交分、不占次数）——
-                     * 名字太吓人，用户以为一点就交了。
+                     * ⚠️ **按钮文案必须说真话**（2026-11-15 再修）。
                      *
-                     * 现在：暂存模式叫「**保存答案**」，正式提交才叫「确认提交」。
+                     * ## 用户反馈
+                     * 「这个重做和低分的保存是直接提交了吧，你要写对按钮上的字呀」
+                     *
+                     * 从「重做/低分」进去时，代码会**强制正式提交**
+                     * （消耗一次重做机会），但按钮还写「保存答案」—— 严重误导。
+                     *
+                     * ## 现在三种文案
+                     *
+                     * 1. 已交过（强制正式提交）→ 「正式提交 · 消耗 1 次重做」
+                     * 2. 设置里开了正式提交 → 「确认提交」
+                     * 3. 普通暂存 → 「保存答案 · 不占次数」
                      */
                     Text(
-                        if (submitForReal) {
-                            "确认提交 (${selected.size}/${drafts.size})"
-                        } else {
-                            "保存答案 (${selected.size}/${drafts.size})"
+                        when {
+                            state.forceRealSubmit ->
+                                "正式提交 · 消耗 1 次重做 (${selected.size}/${drafts.size})"
+                            submitForReal ->
+                                "确认提交 (${selected.size}/${drafts.size})"
+                            else ->
+                                "保存答案 · 不占次数 (${selected.size}/${drafts.size})"
                         },
+                    )
+                }
+            }
+            /**
+             * **直接提交按钮**（2026-11-27 加，用户需求）。
+             *
+             * 用户原话：「有些作业有很多次重写机会，所以可以让用户选择直接提交」。
+             * 主按钮默认是「保存答案」（不交分）；这里给一个显式的正式提交入口，
+             * 一次性生效（不动设置里的全局开关），点前二次确认讲清代价。
+             * 已经处于正式提交模式（全局开关/已交作业强制）时不重复显示。
+             */
+            if (!submitForReal && !state.forceRealSubmit) {
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                OutlinedButton(
+                    onClick = { directConfirmShow = true },
+                    enabled = allGood && !state.submitting,
+                    shape = XxtDimens.pill,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                ) {
+                    Text(
+                        "直接提交 · 交分 (${selected.size}/${drafts.size})",
+                        color = MaterialTheme.colorScheme.primary,
                     )
                 }
             }
@@ -313,17 +436,45 @@ fun PreviewScreen(
     if (confirmShow) {
         AlertDialog(
             onDismissRequest = { confirmShow = false },
-            title = { Text(if (submitForReal) "确认正式提交？" else "保存这些答案？") },
+            title = {
+                Text(
+                    when {
+                        state.forceRealSubmit -> "确认正式提交？（会消耗 1 次重做）"
+                        submitForReal -> "确认正式提交？"
+                        else -> "保存这些答案？"
+                    },
+                )
+            },
             text = {
                 Text(
-                    if (submitForReal) {
-                        "即将**正式提交** ${selected.size} 道题的答案给老师。\n" +
-                            "提交后不能撤回，并且会占用一次提交机会。"
-                    } else {
-                        "即将把 ${selected.size} 道题的答案**存在学习通里**。\n\n" +
-                            "• 不交分、不占提交次数\n" +
-                            "• 你随时可以回学习通打开这份作业查看\n" +
-                            "• 想交的时候，可以在学习通里自己点提交"
+                    when {
+                        /**
+                         * ⚠️ **已交作业必须走正式提交**（2026-11-15 加）。
+                         *
+                         * 用户反馈：「保存但不消耗提交次数」——
+                         * 但这份作业已交过，学习通**不接受暂存**，
+                         * 只能正式提交、必消耗一次重做机会。
+                         *
+                         * 必须在这里讲清，不能让他误以为是免费保存。
+                         */
+                        state.forceRealSubmit ->
+                            "这份作业**已经交过**，学习通不接受「再暂存」——\n" +
+                                "所以本次只能**正式提交** ${selected.size} 道题。\n\n" +
+                                "• ⚠️ 会**消耗 1 次重做机会**（可重做次数减 1）\n" +
+                                "• 提交后不能撤回\n" +
+                                "• 分数以老师最终批阅为准\n\n" +
+                                "如果你只是想先看看答案、不想交分 ——\n" +
+                                "点「再看看」，回到学习通里手动提交。"
+
+                        submitForReal ->
+                            "即将**正式提交** ${selected.size} 道题的答案给老师。\n" +
+                                "提交后不能撤回，并且会占用一次提交机会。"
+
+                        else ->
+                            "即将把 ${selected.size} 道题的答案**存在学习通里**。\n\n" +
+                                "• 不交分、不占提交次数\n" +
+                                "• 你随时可以回学习通打开这份作业查看\n" +
+                                "• 想交的时候，可以在学习通里自己点提交"
                     },
                 )
             },
@@ -332,10 +483,48 @@ fun PreviewScreen(
                     confirmShow = false
                     // 只用 state.submitting（唯一真源），提交结束后由 onSubmitted 清掉
                     onSubmit(selected)
-                }) { Text(if (submitForReal) "正式提交" else "保存") }
+                }) {
+                    Text(
+                        when {
+                            state.forceRealSubmit -> "确认正式提交"
+                            submitForReal -> "正式提交"
+                            else -> "保存"
+                        },
+                    )
+                }
             },
             dismissButton = {
                 TextButton(onClick = { confirmShow = false }) { Text("再看看") }
+            },
+        )
+    }
+
+    // 「直接提交」二次确认（2026-11-27 加）：讲清会交分、占次数，可重做的作业不怕
+    if (directConfirmShow) {
+        AlertDialog(
+            onDismissRequest = { directConfirmShow = false },
+            title = { Text("直接提交这些答案？") },
+            text = {
+                Text(
+                    "即将**正式提交** ${selected.size} 道题的答案给老师。\n\n" +
+                        "• 会马上交分，并占用一次提交机会\n" +
+                        "• 提交后不能撤回\n" +
+                        "• 如果这份作业允许多次重做/修改，交错了还能再改\n\n" +
+                        "只想先存着不交分 —— 点「再看看」，用上面的「保存答案」。",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    directConfirmShow = false
+                    // 一次性正式提交标志：onSubmitImpl 读取后即清
+                    state.oneShotRealSubmit = true
+                    onSubmit(selected)
+                }) {
+                    Text("确认直接提交")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { directConfirmShow = false }) { Text("再看看") }
             },
         )
     }
@@ -358,6 +547,81 @@ fun PreviewScreen(
             },
         )
     }
+
+    /** 放大查看图片（2026-11-29 加）。 */
+    zoomUrl?.let { url ->
+        ImageViewerDialog(url = url, onClose = { zoomUrl = null })
+    }
+}
+
+/**
+ * **全屏看图**（2026-11-29 加）。
+ *
+ * 图片题里常常是一整张**选项表**，卡片里的缩略图被压到 320dp 高，
+ * 字根本看不清 —— 点一下全屏看原图。
+ */
+@Composable
+private fun ImageViewerDialog(url: String, onClose: () -> Unit) {
+    var b64 by remember(url) { mutableStateOf<String?>(null) }
+    LaunchedEffect(url) {
+        val resp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                top.xxtauto.app.net.SimpleHttp.fetchPageWithWebViewCookies(url, paceGapMs = 0)
+            }.getOrNull()
+        }
+        val bytes = resp?.body
+        if (resp != null && resp.isOk && bytes != null && bytes.size > 1000) {
+            b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        }
+    }
+    val data = b64
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onClose,
+        properties = androidx.compose.ui.window.DialogProperties(
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(androidx.compose.ui.graphics.Color.Black)
+                .clickable(onClick = onClose),
+            contentAlignment = androidx.compose.ui.Alignment.Center,
+        ) {
+            if (data != null) {
+                val bmp = remember(data) {
+                    runCatching {
+                        val bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT)
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            ?.asImageBitmap()
+                    }.getOrNull()
+                }
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = "放大图片",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(8.dp)
+                            .clickable(enabled = false) {},
+                    )
+                } else {
+                    Text("图片加载中…", color = androidx.compose.ui.graphics.Color.White)
+                }
+            } else {
+                Text("图片加载中…", color = androidx.compose.ui.graphics.Color.White)
+            }
+            Text(
+                "点击空白处关闭",
+                style = MaterialTheme.typography.labelSmall,
+                color = androidx.compose.ui.graphics.Color.White,
+                modifier = Modifier
+                    .align(androidx.compose.ui.Alignment.BottomCenter)
+                    .padding(16.dp),
+            )
+        }
+    }
 }
 
 @Composable
@@ -368,6 +632,10 @@ private fun DraftCard(
     question: QuestionInfo?,
     checked: Boolean,
     editedText: String?,
+    /** 隐藏说明小字（2026-11-28）：收起单题图片提醒等帮助文案。 */
+    hideHints: Boolean = false,
+    /** 点题干图放大（2026-11-29 加：图片题里常是一整张选项表，缩略图看不清）。 */
+    onImageClick: (String) -> Unit = {},
     onToggle: () -> Unit,
     onEdit: (String) -> Unit,
 ) {
@@ -500,6 +768,46 @@ private fun DraftCard(
             }
 
             /**
+             * ⚠️⚠️ **图片题友情提醒：建议手动做**（2026-11-15 按用户要求加）。
+             *
+             * ## 用户原话
+             * 「算了带图的作业写上提醒吧，让他们尽量手动答题」
+             *
+             * ## 为什么
+             *
+             * 图片题（题干+选项都在图里）必须靠视觉模型读图，
+             * 而免费视觉模型（Cloudflare `llama-3.2-11b-vision`）**对图表题准确率约 50%**
+             * —— 统计图、坐标图、表格这类它经常看错。
+             *
+             * 文字题走文本模型（`qwen3.8-flash`）准确率明显更高。
+             *
+             * ## 提示放在题干图上方（不是折叠的说明里）
+             *
+             * 用户核对答案时第一眼就能看到，不会被忽略。
+             */
+            if (question.stemImages.isNotEmpty() && !hideHints) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(XxtDimens.shapeSm)
+                        .background(MaterialTheme.xxt.pendingBg)
+                        .border(
+                            XxtDimens.hairline,
+                            MaterialTheme.xxt.pendingBorder,
+                            XxtDimens.shapeSm,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        "⚠️ 图片题 AI 容易看错（图表题准确率约一半）——建议你对照下面的图**手动作答**",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.xxt.pendingFg,
+                    )
+                }
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+            }
+
+            /**
              * **显示题干图**（2026-11-13 加）。
              *
              * 图片题的题干和选项内容**全在图片里**，不显示图的话
@@ -510,55 +818,133 @@ private fun DraftCard(
              * 可能已被清掉（estimate 分流/翻页覆盖）。这时按 `stemImages` 的
              * URL 现场拉一张（带 WebView cookie），保证核对时图一定在。
              */
-            var fetchedB64 by remember(question.qid) {
-                mutableStateOf(question.stemImageBase64)
-            }
+            /**
+             * **显示题干图**（2026-11-13 加，2026-11-29 改成显示**全部**图）。
+             *
+             * ## 为什么要显示全部
+             *
+             * 真机证据：图片题的 `stemImages` 经常有 **3 张**（题干图 / 选项表 / 附图），
+             * 而 DOM 里**一个字都没有**（`题干长=0`）。
+             * 原来只渲染第 1 张 → 用户看到裸的 `A. B.`，还是看不到选项内容，
+             * 根本没法核对 AI 的答案对不对。
+             *
+             * 现在**每张都渲染**，并标注「图 1/3」。
+             *
+             * ⚠️ 缓存图丢失时实时下载（2026-11-14 加，修「预览图片渲染不出来」）：
+             * `stemImageBase64` 只在**作答那一刻**写进内存；回到总览再进预览时
+             * 可能已被清掉（estimate 分流/翻页覆盖）。这时按 `stemImages` 的
+             * URL 现场拉（带 WebView cookie），保证核对时图一定在。
+             */
+            val imgUrls = question.stemImages
+            var imgB64s by remember(question.qid) { mutableStateOf<List<String>>(emptyList()) }
             LaunchedEffect(question.qid) {
-                if (fetchedB64 == null && question.stemImages.isNotEmpty()) {
-                    val url = question.stemImages.first()
-                    val resp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                if (imgUrls.isEmpty()) return@LaunchedEffect
+                // 已有内存图就先用，缺的再下载
+                val pre = question.stemImageBase64?.let { listOf(it) } ?: emptyList()
+                if (pre.size >= imgUrls.size) {
+                    imgB64s = pre
+                    return@LaunchedEffect
+                }
+                val fetched = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    imgUrls.map { url ->
                         runCatching {
                             top.xxtauto.app.net.SimpleHttp.fetchPageWithWebViewCookies(
                                 url, paceGapMs = 0,
                             )
                         }.getOrNull()
                     }
+                }
+                val out = ArrayList<String>()
+                for ((i, resp) in fetched.withIndex()) {
                     val bytes = resp?.body
-                    if (resp != null && resp.isOk && bytes != null && bytes.size > 1000) {
-                        fetchedB64 = android.util.Base64.encodeToString(
-                            bytes, android.util.Base64.NO_WRAP,
-                        )
-                    }
-                }
-            }
-            val stemB64 = fetchedB64
-            if (stemB64 != null) {
-                Spacer(Modifier.height(XxtDimens.spaceXs))
-                val bmp = remember(stemB64) {
-                    runCatching {
-                        val bytes = android.util.Base64.decode(
-                            stemB64, android.util.Base64.DEFAULT,
-                        )
-                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                            ?.asImageBitmap()
-                    }.getOrNull()
-                }
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp,
-                        contentDescription = "题干图片",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 260.dp)
-                            .clip(XxtDimens.shapeSm),
+                    out.add(
+                        if (i == 0 && question.stemImageBase64 != null) {
+                            question.stemImageBase64
+                        } else if (resp != null && resp.isOk && bytes != null && bytes.size > 1000) {
+                            android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                        } else {
+                            ""
+                        },
                     )
+                }
+                imgB64s = out
+            }
+            if (imgB64s.isNotEmpty()) {
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                imgB64s.forEachIndexed { idx, b64 ->
+                    if (b64.isBlank()) return@forEachIndexed
+                    val bmp = remember(b64) {
+                        runCatching {
+                            val bytes = android.util.Base64.decode(
+                                b64, android.util.Base64.DEFAULT,
+                            )
+                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                ?.asImageBitmap()
+                        }.getOrNull()
+                    }
+                    if (bmp != null) {
+                        if (imgB64s.size > 1) {
+                            Text(
+                                "图 ${idx + 1}/${imgB64s.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.xxt.textSecondary,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                        }
+                        /**
+                         * **点图放大**（2026-11-29 加）。
+                         *
+                         * 图片题里经常是一整张**选项表**，缩略图根本看不清字。
+                         * 点一下全屏看原图。
+                         */
+                        val zoomUrl = imgUrls.getOrNull(idx)
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = "题干图片 ${idx + 1}",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp)
+                                .clip(XxtDimens.shapeSm)
+                                .then(
+                                    if (zoomUrl != null) {
+                                        Modifier.clickable { onImageClick(zoomUrl) }
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
+                        )
+                        Spacer(Modifier.height(XxtDimens.spaceXs))
+                    }
                 }
             }
 
             // 选项（单选题/多选题/判断题才有）
             if (question.options.isNotEmpty()) {
                 Spacer(Modifier.height(XxtDimens.spaceXs))
+                /**
+                 * **选项内容在图里**的提示（2026-11-29 加）。
+                 *
+                 * ## 判据
+                 *
+                 * DOM 里只有 `<label>A.</label>` 这种**占位**时，
+                 * `parseChoiceOptions` 回退成 `label = value`，
+                 * 于是用户看到裸的 `A.` `B.`，像是 App 坏了。
+                 *
+                 * 识别：`label` 去掉空白后**长度 ≤ 2 且等于 value**（A→A、B→B）
+                 * —— 正常选项文本不可能这么短。
+                 */
+                val optionsInImage = top.xxtauto.app.app.allOptionsLiveInImage(
+                    question.options.map { it.label to it.value },
+                )
+                if (optionsInImage) {
+                    Text(
+                        "（选项内容在上面的图里 —— 点图可放大）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.xxt.textSecondary,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     question.options.forEach { opt ->
                         /**

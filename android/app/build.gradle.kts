@@ -36,14 +36,51 @@ android {
             minorApiLevel = 1
         }
     }
-
     defaultConfig {
         applicationId = "top.xxtauto.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 34
-        versionName = "3.0.0"
+        /**
+         * ⚠️ **版本号（2026-11-15 升到 4.0.0）**。
+         *
+         * 从 3.0.0 → 4.0.0 的依据：这一版累计修了大量实质问题，
+         * 不是小补丁：
+         * - 模型链路整体重做（本机转发 → 云端直连）
+         * - 刷课倍速/自动跳节首次真机跑通（等效 21.7x）
+         * - 整卷题数被单题探测覆盖（修了四处）
+         * - 分数解析、重做次数、筛选归属
+         * - 图片题双处警示 + 提交文案说真话
+         * - APK 体积 54MB → 29.5MB
+         * - 模型列表可见性、`**` 渲染
+         *
+         * `versionCode` 必须**单调递增**（34 → 40），否则覆盖安装会被拒。
+         */
+        versionCode = 47
+        versionName = "4.1.7"
         resourceConfigurations += listOf("zh", "en")
+
+        /**
+         * ⚠️ **只打 arm 架构**（2026-11-14 加，修「APK 从 9.6MB 涨到 54MB」）。
+         *
+         * ## 原因
+         *
+         * ML Kit 中文离线 OCR（bundled 版）给每个 ABI 都带一份原生库：
+         * ```
+         * lib/x86_64/libmlkit_google_ocr_pipeline.so   11.6MB
+         * lib/x86/libmlkit_google_ocr_pipeline.so      11.5MB
+         * lib/arm64-v8a/libmlkit_google_ocr_pipeline.so 11.0MB
+         * lib/armeabi-v7a/libmlkit_google_ocr_pipeline.so 6.7MB
+         * ```
+         * 四份加起来 40MB+，而 **x86/x86_64 只有模拟器用**，真机全是 arm。
+         *
+         * ## 取舍
+         *
+         * 保留 `arm64-v8a`（现代手机）+ `armeabi-v7a`（老手机兜底），
+         * 砍掉两个 x86 → **省约 23MB**。
+         */
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     // ── 签名（M5）─────────────────────────────────────────────
@@ -57,6 +94,19 @@ android {
             storePassword = "xxtauto2026"
             keyAlias = "xxtauto"
             keyPassword = "xxtauto2026"
+            /**
+             * ⚠️ **补上 v3/v4 签名方案**（2026-11-15 加，为装到新手机）。
+             *
+             * 原来 APK 只有 **v2** 签名（`apksigner verify -v` 实测）：
+             * ```
+             * v1: false   v2: true   v3: false
+             * ```
+             *
+             * Android 9+ 支持 v3；**小米 HyperOS / Android 14+ 对只带 v2 的包
+             * 偶发「解析包错误」**。补上后兼容性最好，同证书可直接覆盖升级。
+             */
+            enableV3Signing = true
+            enableV4Signing = true
         }
     }
 
@@ -105,14 +155,12 @@ kotlin {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
-
     // 不用 compose-bom：BOM 会把 compose 拉到 1.12.x，其 minCompileSdk=37，本机只有 android-36.1
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.material3)
-
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     // ML Kit 中文离线 OCR（bundled 版：模型打进 APK，不需要 Play 服务/运行时下载）

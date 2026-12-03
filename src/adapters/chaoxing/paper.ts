@@ -43,6 +43,62 @@ function hiddenFromHtml(html: string, id: string): string | null {
 }
 
 /**
+ * **识别学习通的「提示页」并取出提示文字**（2026-11-29 加）。
+ *
+ * ## 提示页长什么样
+ *
+ * 不是题目页，而是一个很小的页面（约 4KB），主体是：
+ * ```html
+ * <div class="ybox blankTips">…</div>
+ * ```
+ * 文字形如：**「信息提示 已过时效，不能操作!」**
+ *
+ * ## 为什么要专门识别
+ *
+ * 这类页面对采集来说就是「0 题」。如果不识别，用户看到的是
+ * 「AI 作答了好久都没显示完成」—— 以为是 App 卡住。
+ * 识别出来才能告诉他**真正的原因**（这份作业服务端已经不让答了）。
+ *
+ * @returns 提示文字；不是提示页则返回 null
+ */
+export function extractTipText(html: string): string | null {
+  /**
+   * 只在**明显是提示页**时才提取 —— 避免从正常题目页里抓出题干文字。
+   * 两个信号：`blankTips` 容器 或 `ybox` 容器 + 页面很短。
+   */
+  const isTipPage =
+    /class="[^"]*\bblankTips\b[^"]*"/.test(html) ||
+    (/class="[^"]*\bybox\b[^"]*"/.test(html) && html.length < 12_000);
+  if (!isTipPage) return null;
+
+  /** 去掉 script/style，再把标签拆成空格，取中间的短句。 */
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (text.length === 0 || text.length > 120) return null;
+
+  /** 常见提示关键词 —— 只在这些词出现时才认为是「提示」。 */
+  const tipKeywords = [
+    "已过时效",
+    "不能操作",
+    "信息提示",
+    "已过期",
+    "暂不可",
+    "无权限",
+    "请重新",
+    "已关闭",
+    "不在可",
+  ];
+  if (!tipKeywords.some((k) => text.includes(k))) return null;
+  return text;
+}
+
+/**
  * 收集整卷。
  *
  * @param answerBaseUrl 答题页 URL（含 courseId/workId/classId/enc 等，不含 index）
@@ -147,69 +203,169 @@ export async function collectPaper(
   const limit = expectedCount && expectedCount > 0 ? expectedCount : MAX_QUESTIONS;
   const total = Math.min(limit, MAX_QUESTIONS);
 
-  for (let i = 0; i < total; i++) {
-    let html: string;
-    try {
-      /**
-       * ⚠️ **每一题都要显式带 index（包括第 0 题）**。
-       *
-       * 原因（实测踩过）：不带 `index` 的请求，服务端会返回**"上次访问到的那一题"**
-       * （服务端会记住位置）。我们反复调试后停在第 7 题，于是第 0 次请求拿到了
-       * 第 7 题 → 后面 index=1 拿到第 2 题 → **整卷错位，第 7 题重复 → 提前结束**。
-       *
-       * 所以第 0 题也走 `makeUrl(0)`，保证从第 1 题开始、顺序严格对齐。
-       */
-      html = await fetchWithRetry(makeUrl(i));
-    } catch (e) {
-      warnings.push(`第 ${i + 1} 题抓取失败：${e instanceof Error ? e.message : String(e)}`);
-      break;
-    }
-
-    const q = parseFromHtml(html);
-    if (!q) {
-      warnings.push(`第 ${i + 1} 题没解析出内容`);
-      break;
-    }
-    /**
-     * **诊断：每轮打印 index → qid**（2026-11-13 加）。
-     *
-     * 用于确认「翻页失效」这个假设：若 index=0/1/2 拿到的 qid 全一样，
-     * 就是服务端不认 index 参数（需要换翻页方式）。
-     * ⚠️ 这里只能用 `warnings`（adapter 层拿不到 bridge 的 reportLog），
-     *    最终会随 `整卷采集完成` 一起打到日志里。
-     */
-    warnings.push(
-      `[collect] index=${i} qid=${q.qid} type=${q.typeCode} ` +
-        `stemLen=${q.stem.length} imgs=${(q.stemImages ?? []).length} hasImage=${q.hasImage}` +
-        /**
-         * **题干/图片都为空时把「题目区域」HTML 带出来**（2026-11-13 诊断用）。
-         *
-         * 直接从 `singleQuesId` 起点截，避免 dump 全是 `<head>` 看不到题目结构。
-         */
-        (q.stem.length === 0 && (q.stemImages ?? []).length === 0
-          ? (() => {
-              const at = html.indexOf("singleQuesId");
-              const from = at >= 0 ? Math.max(0, at - 60) : 0;
-              const seg = html.slice(from, from + 3600).replace(/\s+/g, " ");
-              /**
-               * 分 3 段拼进 warnings —— 单条日志过长会被宿主截断，
-               * 分段后每段 ~1200 字符，能完整看到题目结构。
-               */
-              const parts: string[] = [];
-              for (let k = 0; k < seg.length; k += 1200) {
-                parts.push(`RAWP${Math.floor(k / 1200)}=${seg.slice(k, k + 1200)}`);
-              }
-              return " " + parts.join(" ## ");
-            })()
-          : ""),
+  /**
+   * **分批并发翻页**（2026-11-28 提速，用户反馈「扫描作业有点慢」）。
+   *
+   * 原来是严格串行：一题一次 fetch，11 题 = 11 次排队往返，移动网络上
+   * 一份作业光采集就要 20~60 秒。现在每批 4 个 index 并发取
+   * （`Promise.all`，与题图并发 IMAGE_CONCURRENCY=4 同级，风控可接受），
+   * **解析仍按 index 顺序**：遇到解析失败 / 重复 qid 就在该处停，
+   * 语义与串行版完全一致，只是网络等待重叠了。
+   *
+   * 代价：卷尾所在的那一批可能多发 ≤3 个「重复最后一题」的请求 —— 
+   * 服务端对越界 index 本来就返回最后一题（实测），无副作用。
+   *
+   * ⚠️ 每一题仍**显式带 index（包括第 0 题）**：不带 index 的请求服务端会
+   * 返回"上次访问到的那一题"（服务端记位置），并发下更会互相踩位置 —— 
+   * 全部走 `makeUrl(i)` 就没这个问题（2026-11-13 实测踩过）。
+   */
+  const BATCH = 4;
+  outer: for (let start = 0; start < total; start += BATCH) {
+    const end = Math.min(start + BATCH, total);
+    const htmls = await Promise.all(
+      Array.from({ length: end - start }, (_, k) =>
+        fetchWithRetry(makeUrl(start + k)).catch(
+          (e): Error => (e instanceof Error ? e : new Error(String(e))),
+        ),
+      ),
     );
-    if (seen.has(q.qid)) {
-      // 服务端开始重复最后一题 → 说明已经到卷尾
-      warnings.push(`index=${i} 返回重复 qid=${q.qid}，停止翻页`);
-      break;
+    for (let k = 0; k < htmls.length; k++) {
+      const i = start + k;
+      const html = htmls[k];
+      if (html === undefined || html instanceof Error) {
+        warnings.push(
+          `第 ${i + 1} 题抓取失败：${html instanceof Error ? html.message : "无响应"}`,
+        );
+        break outer;
+      }
+
+      const q = parseFromHtml(html);
+      if (!q) {
+        warnings.push(`第 ${i + 1} 题没解析出内容`);
+        /**
+         * ⚠️⚠️ **识别学习通的「提示页」**（2026-11-29 加）。
+         *
+         * ## 实测
+         *
+         * 《大数据编程技术作业二》的答题页不是题目页，而是一个 4KB 的提示页：
+         * ```html
+         * <div class="ybox blankTips">…</div>
+         * ```
+         * 页面文字是：**「信息提示 已过时效，不能操作!」**
+         *
+         * 也就是说 —— **这份作业服务端已经不让答了**（老师关了提交入口 /
+         * 或过了有效期），但列表页还显示「未提交 · 剩余20小时8分钟」，
+         * **列表状态和服务器实际状态不一致**。
+         *
+         * ## 为什么必须识别
+         *
+         * 不识别的话，用户看到的是「AI 作答了好久都没显示完成」——
+         * 以为是 App 卡住了，反复点、反复等。
+         * 识别出来就能直接告诉他「这份作业已经不能做了」。
+         */
+        const tip = extractTipText(html);
+        if (tip) {
+          warnings.push(`学习通提示页：${tip}`);
+        }
+        break outer;
+      }
+      /**
+       * **诊断：每轮打印 index → qid**（2026-11-13 加）。
+       *
+       * 用于确认「翻页失效」这个假设：若 index=0/1/2 拿到的 qid 全一样，
+       * 就是服务端不认 index 参数（需要换翻页方式）。
+       * ⚠️ 这里只能用 `warnings`（adapter 层拿不到 bridge 的 reportLog），
+       *    最终会随 `整卷采集完成` 一起打到日志里。
+       */
+      /**
+       * **选项明细诊断**（2026-11-29 加）。
+       *
+       * ## 背景
+       *
+       * 用户反馈「确认答案页只显示 A. B.，没有选项内容」。
+       * 要区分两种情况，必须看到**采集时读到的原始选项**：
+       * ① 页面 DOM 本来就没选项文字（题干+选项都在图里）→ `label` 全空是正常的
+       * ② 页面 DOM 有选项文字但选择器没命中 → 解析器 bug，要改选择器
+       *
+       * adb 广播在 HyperOS 上被「Greezer Denial」挡了，
+       * 所以把诊断挂到**采集流程本来就有的 warnings** 上 —— 那条路走 logcat。
+       */
+      warnings.push(
+        `[collectOpts] index=${i} qid=${q.qid} 选项数=${q.options.length} ` +
+          q.options
+            .map(
+              (o) =>
+                `{值=${o.value} 文本="${String(o.label).slice(0, 40)}"}`,
+            )
+            .join(" ") +
+          (q.options.length === 0 ? " ⚠️一个选项都没读到" : "") +
+          /**
+           * **选项内容在图里**的标记（2026-11-29）。
+           *
+           * 页面 DOM 里只有 `<label>A.</label>` 这种占位时，
+           * `parseChoiceOptions` 拿不到文本，回退成 `label = value`（或空）。
+           * 这时**不是解析失败**，是**页面本来就没有文字** ——
+           * 题干和选项内容全在图片里。
+           */
+          (q.options.length > 0 &&
+            q.options.every(
+              (o) =>
+                o.label.trim() === "" ||
+                (o.label.trim().length <= 2 &&
+                  o.label.trim().toLowerCase() === o.value.trim().toLowerCase()),
+            )
+            ? " ⚠️选项内容在图里（DOM 只有占位）"
+            : ""),
+      );
+      /**
+       * **题目区域原始 HTML**（2026-11-29 诊断选项文本丢失）。
+       *
+       * 只截 `singleQuesId` 之后的一段（题目区），
+       * 避免把整页 head/脚本带出来刷爆日志。
+       */
+      {
+        const at = html.indexOf("singleQuesId");
+        const from = at >= 0 ? at : 0;
+        const seg = html.slice(from, from + 2600).replace(/\s+/g, " ");
+        const parts: string[] = [];
+        for (let j = 0; j < seg.length; j += 1200) {
+          parts.push(`OPTHTML${Math.floor(j / 1200)}=${seg.slice(j, j + 1200)}`);
+        }
+        warnings.push(`[collectOptsRaw] index=${i} ` + parts.join(" ## "));
+      }
+      warnings.push(
+        `[collect] index=${i} qid=${q.qid} type=${q.typeCode} ` +
+          `stemLen=${q.stem.length} imgs=${(q.stemImages ?? []).length} hasImage=${q.hasImage}` +
+          /**
+           * **题干/图片都为空时把「题目区域」HTML 带出来**（2026-11-13 诊断用）。
+           *
+           * 直接从 `singleQuesId` 起点截，避免 dump 全是 `<head>` 看不到题目结构。
+           */
+          (q.stem.length === 0 && (q.stemImages ?? []).length === 0
+            ? (() => {
+                const at = html.indexOf("singleQuesId");
+                const from = at >= 0 ? Math.max(0, at - 60) : 0;
+                const seg = html.slice(from, from + 3600).replace(/\s+/g, " ");
+                /**
+                 * 分 3 段拼进 warnings —— 单条日志过长会被宿主截断，
+                 * 分段后每段 ~1200 字符，能完整看到题目结构。
+                 */
+                const parts: string[] = [];
+                for (let j = 0; j < seg.length; j += 1200) {
+                  parts.push(`RAWP${Math.floor(j / 1200)}=${seg.slice(j, j + 1200)}`);
+                }
+                return " " + parts.join(" ## ");
+              })()
+            : ""),
+      );
+      if (seen.has(q.qid)) {
+        // 服务端开始重复最后一题 → 说明已经到卷尾
+        warnings.push(`index=${i} 返回重复 qid=${q.qid}，停止翻页`);
+        break outer;
+      }
+      seen.add(q.qid);
+      questions.push(q);
     }
-    seen.add(q.qid);
-    questions.push(q);
   }
 
   if (expectedCount !== null && questions.length < expectedCount) {
@@ -298,3 +454,6 @@ export function deriveAnswerUrl(taskWorkUrl: string): string | null {
   const m = /\/work\/phone\/doHomeWork\?[^'"\\]+/.exec(taskWorkUrl);
   return m ? m[0] : null;
 }
+
+/** 测试专用别名（避免改动导出面）。 */
+export const extractTipTextForTest = extractTipText;

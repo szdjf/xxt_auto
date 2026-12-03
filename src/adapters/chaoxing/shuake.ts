@@ -66,6 +66,21 @@ export interface ChapterItem {
   index: string;
   /** 所属单元名。 */
   unit: string;
+  /**
+   * **该章节是否已完成**（2026-11-28 真机核实后加）。
+   *
+   * 真机章节树两种标记：
+   *  - 已完成：`<div class="catalog_state icon_yiwanc …"><span class="bntHoverTips">已完成</span></div>`
+   *  - 未完成：`<div class="catalog_jindu …"><span class="catalog_points_yi">1</span><span class="bntHoverTips">N个待完成任务点</span></div>`
+   */
+  finished: boolean;
+}
+
+/** 从一个章节块 HTML/DOM 判定是否已完成（见 ChapterItem.finished 说明）。 */
+function chapterFinished(block: string): boolean {
+  if (/icon_yiwanc/i.test(block)) return true;
+  const tip = /<span class="bntHoverTips">([^<]*)<\/span>/i.exec(block)?.[1] ?? "";
+  return tip.trim() === "已完成";
 }
 
 export interface ShuakeTask {
@@ -338,6 +353,7 @@ export function parseChapterTree(html: string): {
         title: title.trim(),
         index: stripTags(idx).trim(),
         unit,
+        finished: chapterFinished(block),
       });
     }
   }
@@ -403,6 +419,7 @@ export function parseChapterTree(html: string): {
         title: titleAttr ? decodeEntities(titleAttr) : stripTags(nameSpan?.[2] ?? ""),
         index: stripTags(sbar),
         unit,
+        finished: chapterFinished(block),
       });
     }
   }
@@ -417,7 +434,7 @@ export function parseChapterTree(html: string): {
       if (!cid || seen.has(cid)) continue;
       seen.add(cid);
       const title = stripTags(m[1] ?? "").trim();
-      chapters.push({ chapterId: cid, title, index: "", unit });
+      chapters.push({ chapterId: cid, title, index: "", unit, finished: chapterFinished(block) });
     }
   }
 
@@ -483,10 +500,17 @@ export function parseChaptersFromDom(root?: ParentNode): {
    * 并且**用 onclick 里的 chapterId 作为唯一判据**（最可靠）。
    */
   const seen = new Set<string>();
-  const pushChapter = (chapterId: string, title: string, index: string) => {
+  /** 从活的 DOM 章节行判定是否已完成（标记说明见 ChapterItem.finished）。 */
+  const finishedOf = (el: Element): boolean => {
+    const row = el.closest(".chapter_item, li, tr") ?? el;
+    if (/icon_yiwanc/i.test(row.className)) return true;
+    const tip = row.querySelector(".bntHoverTips")?.textContent?.trim() ?? "";
+    return tip === "已完成";
+  };
+  const pushChapter = (chapterId: string, title: string, index: string, finished: boolean) => {
     if (!chapterId || seen.has(chapterId)) return;
     seen.add(chapterId);
-    chapters.push({ chapterId, title: title.trim(), index: index.trim(), unit });
+    chapters.push({ chapterId, title: title.trim(), index: index.trim(), unit, finished });
   };
 
   // ① 带 onclick="toOld(...)" / "toNew(...)" 的元素 —— 最可靠的判据
@@ -512,7 +536,7 @@ export function parseChaptersFromDom(root?: ParentNode): {
       "";
     // 序号
     const idxEl = el.querySelector(".catalog_sbar, .chapter_th_mulu, .catalog_ressbar");
-    pushChapter(chapterId, stripTags(title), idxEl?.textContent ?? "");
+    pushChapter(chapterId, stripTags(title), idxEl?.textContent ?? "", finishedOf(el));
   }
 
   // ② 表格结构兜底：`<tr>` 里带 chapter_td 的行
@@ -533,7 +557,7 @@ export function parseChaptersFromDom(root?: ParentNode): {
         row.textContent ??
         "";
       const idx = row.querySelector(".chapter_th_mulu")?.textContent ?? "";
-      pushChapter(chapterId, stripTags(title), stripTags(idx));
+      pushChapter(chapterId, stripTags(title), stripTags(idx), finishedOf(row));
     }
   }
 
@@ -661,16 +685,32 @@ export function parseTasksFromCardsPage(html: string): ShuakeTask[] {
 
     const dur = Number(a["duration"] ?? a["videoDuration"] ?? 0);
 
+    /**
+     * **完成态判定（2026-11-28 真机核实后修正）**。
+     *
+     * 真机附件 keys：begins / jobid / otherInfo / ends / jtoken / property / mid / enc /
+     * **job** / type / aid —— **没有** `finish` / `finished` 字段。
+     *
+     * 服务端（documentJob.js `checkJobFinish` / `hasJobToFinish`）用附件的 `job` 字段
+     * 判定：`item.job` 有值（true / 非空）= 还有任务要做；`item.job` 缺省 / 空 / false
+     * = 已完成。完成后模块容器还会加 `.ans-job-finished` 类。
+     *
+     * ⚠️ 作业（Work）/ 认不出的类型不套「!hasJob 即完成」：这类附件本来就不带 job 记录，
+     * 只能靠显式完成标记，否则会被误归到「已完成」里隐藏掉。
+     */
+    const jobRaw = a["job"];
+    const hasJob =
+      jobRaw !== undefined && jobRaw !== null && jobRaw !== "" && jobRaw !== false;
+    const explicitDone = Boolean(a["finish"] ?? a["finished"]);
+    const finished =
+      explicitDone || ((type === "VIDEO" || type === "Document" || type === "Audio") && !hasJob);
+
     out.push({
       jobId,
       type,
       title: name.slice(0, 60),
       duration: Number.isFinite(dur) && dur > 0 ? dur : null,
-      /**
-       * `finished` 判据：学习通在 attachments 里用 `finish` / `status`
-       * 标记完成情况；拿不到就当未完成（宁可多刷一次，不要漏）。
-       */
-      finished: Boolean(a["finish"] ?? a["finished"] ?? false),
+      finished,
       /** 视频地址（attachments 里可能有 `objectId`/`url`，先留空，页面自己会加载）。 */
       url: String(a["url"] ?? a["objectId"] ?? "") || null,
       /** 原始 JSON 片段，便于后续从这里取 more 参数。 */

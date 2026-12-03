@@ -89,12 +89,24 @@ fun AppRoot(
     onShuakeLoadTasks: (String) -> Unit,
     onShuakeSetSpeed: (Int) -> Unit,
     onShuakePlay: () -> Unit,
+    onShuakePause: () -> Unit = {},
     onShuakeNext: () -> Unit,
     onShuakeToggleAuto: (Boolean) -> Unit,
     /** 打开网页让用户自己点课程（抓 enc）。 */
     onShuakeOpenWeb: () -> Unit,
+    /**
+     * **长按一门课 → 归档 / 取消归档**（2026-12-01 加，需求二 / 需求三）。
+     *
+     * 主列表和两个归档区里的课都走这同一个回调；
+     * 改哪个集合、要不要回写持久化，由宿主决定。
+     */
+    onShuakeArchiveCourse: (top.xxtauto.app.shuake.ShuakeCourse, top.xxtauto.app.shuake.CourseArchiveAction) -> Unit,
+    /** 长按提示条被用掉（首次长按触发 / 点「知道了」）。 */
+    onShuakeHintDismissed: () -> Unit,
     onTestConnection: () -> Unit,
     onFetchModels: () -> Unit,
+    /** 测试视觉（验证码/图片题）模型连接（2026-11-28 加）。 */
+    onTestVision: () -> Unit = {},
 ) {
     /**
      * **首次启动的使用说明 / 风险告知**（2026-11-04 加）。
@@ -373,6 +385,7 @@ fun AppRoot(
                             state = state,
                             onTestConnection = onTestConnection,
                             onFetchModels = onFetchModels,
+                            onTestVision = onTestVision,
                             onGoLogin = {
                                 /**
                                  * 去登录（2026-11-05 加）。
@@ -429,7 +442,16 @@ fun AppRoot(
                             onBack = { state.tab = AppTab.Overview },
                             onCaptchaSubmit = onCaptchaSubmit,
                             onCaptchaRefresh = onCaptchaRefresh,
-                            submitForReal = settings.submitForReal,
+                            /**
+                             * ⚠️ **必须带上 `forceRealSubmit`**（2026-11-15 修）。
+                             *
+                             * 用户反馈：从「重做/低分」进去点保存，
+                             * 按钮写「不占次数」但实际是**正式提交**（消耗一次重做机会）。
+                             *
+                             * 因为这里原来只读设置开关，不知道代码里还有
+                             * 「已交/可重做作业强制转正式提交」这条逻辑。
+                             */
+                            submitForReal = settings.submitForReal || state.forceRealSubmit,
                         )
                         AppTab.Shuake -> ShuakeScreen(
                             state = state.shuake,
@@ -440,9 +462,12 @@ fun AppRoot(
                             onLoadTasks = onShuakeLoadTasks,
                             onSetSpeed = onShuakeSetSpeed,
                             onPlay = onShuakePlay,
+                            onPause = onShuakePause,
                             onNext = onShuakeNext,
                             onToggleAuto = onShuakeToggleAuto,
                             onOpenWebToLearn = onShuakeOpenWeb,
+                            onArchiveCourse = onShuakeArchiveCourse,
+                            onDismissLongPressHint = onShuakeHintDismissed,
                             /**
                              * **返回课程列表**（2026-11-07，问题④）。
                              *

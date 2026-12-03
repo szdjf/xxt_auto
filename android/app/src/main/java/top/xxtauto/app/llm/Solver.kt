@@ -138,6 +138,12 @@ object Solver {
         questions: List<SolveQuestion>,
         /** 视觉模型配置（题干图题用）；空则回落到主模型（主模型得真是视觉模型才有效）。 */
         visionCfg: LlmConfig? = null,
+        /**
+         * **视觉兜底链**（2026-11-27 加）：主视觉配置整条链失败后，
+         * 依次再试这些配置（如百炼 omni 国内直连 → OVH 匿名）。
+         * 修「图片题一直识别不了」：单一端点挂掉不再整份作废。
+         */
+        visionFallbacks: List<LlmConfig> = emptyList(),
         /** 进度回调（已完成块数 / 总块数）——UI 据此显示"模型 2/3 块完成"。 */
         onProgress: ((done: Int, total: Int) -> Unit)? = null,
     ): SolveOutcome {
@@ -176,25 +182,19 @@ object Solver {
         }
 
         if (imageQs.isNotEmpty() && textQs.isEmpty()) {
-            return solveImages(client, visionCfg ?: cfg, imageQs, ::markDone)
+            return solveImages(client, visionCfg ?: cfg, imageQs, ::markDone, visionFallbacks)
         }
         if (imageQs.isEmpty()) {
             return solveText(client, cfg, textQs, ::markDone)
         }
-        // 混合：两边并发跑，最后按原题序拼草稿
+        // 混合：两边并发跑，最后按原题序拼草稿。
+        // 图片题同样走有界池（IMAGE_CONCURRENCY），不再每题一个裸线程打爆端点触发限流。
         var textOutcome: SolveOutcome? = null
-        val imgDrafts = java.util.concurrent.ConcurrentHashMap<String, AnswerDraft>()
         val t1 = Thread {
             textOutcome = solveText(client, cfg, textQs, ::markDone)
         }
-        val imgThreads = imageQs.map { q ->
-            Thread {
-                imgDrafts[q.qid] = solveImageOne(client, visionCfg ?: cfg, q)
-                markDone()
-            }.also { it.start() }
-        }
         t1.start()
-        imgThreads.forEach { it.join() }
+        val imgDrafts = runImagePool(client, visionCfg ?: cfg, imageQs, visionFallbacks, ::markDone)
         t1.join()
 
         val byQid = HashMap<String, AnswerDraft>()
@@ -240,41 +240,22 @@ object Solver {
         cfg: LlmConfig,
         imageQs: List<SolveQuestion>,
         onUnitDone: () -> Unit = {},
+        fallbacks: List<LlmConfig> = emptyList(),
     ): SolveOutcome {
-        /** **图片题用更短的超时**（2026-11-13 加）：快速失败 + 明确原因，比死等 180s 好。 */
-        val imgCfg = cfg.copy(timeoutMs = cfg.imageTimeoutMs)
-        val drafts = java.util.concurrent.ConcurrentHashMap<String, AnswerDraft>()
         val failures = java.util.concurrent.ConcurrentLinkedQueue<SolveFailure>()
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(
-            IMAGE_CONCURRENCY.coerceAtMost(imageQs.size.coerceAtLeast(1)),
-        )
-        val futures = imageQs.map { q ->
-            pool.submit {
-                val d = solveImageOne(client, imgCfg, q)
-                drafts[q.qid] = d
-                if (d.error != null) {
-                    failures.add(
-                        SolveFailure(
-                            qid = q.qid,
-                            kind = classifyFailure(d.error),
-                            message = friendlyFailure(d.error),
-                        ),
-                    )
-                }
-                onUnitDone()
+        val drafts = runImagePool(
+            client, cfg, imageQs, fallbacks, onUnitDone,
+        ) { d ->
+            if (d.error != null) {
+                failures.add(
+                    SolveFailure(
+                        qid = d.qid,
+                        kind = classifyFailure(d.error),
+                        message = friendlyFailure(d.error),
+                    ),
+                )
             }
         }
-        pool.shutdown()
-        /**
-         * 等待上限：按【轮数 × (单题超时 + 余量)】算。
-         *
-         * 原来写死 90s/轮，而单题超时现在 35s、`maxRetries=2` ⇒ 最坏 105s/题，
-         * 一轮 4 题并行 ⇒ 一轮最坏 105s。所以取 `轮数 × (imageTimeout*3 + 30)`。
-         */
-        val rounds = (imageQs.size + IMAGE_CONCURRENCY - 1) / IMAGE_CONCURRENCY
-        val waitSec = (rounds * (cfg.imageTimeoutMs / 1000 * 3 + 30)).toLong()
-        pool.awaitTermination(waitSec, java.util.concurrent.TimeUnit.SECONDS)
-        futures.forEach { runCatching { it.get() } }
         val ordered = imageQs.map { q ->
             drafts[q.qid] ?: AnswerDraft(q.qid, "", "manual", "unknown", error = "超时未返回")
         }
@@ -299,6 +280,41 @@ object Solver {
     }
 
     /**
+     * 图片题有界并发池（2026-11-28 抽）：全图片路径与混合路径共用。
+     *
+     * 并发上限 [IMAGE_CONCURRENCY]，避免每题一个裸线程瞬间打爆同一端点触发 429/限流。
+     * 等待上限按【轮数 × (单题超时 × 重试 + 余量)】算，超时的题补一条失败明细。
+     */
+    private fun runImagePool(
+        client: LlmClient,
+        cfg: LlmConfig,
+        imageQs: List<SolveQuestion>,
+        fallbacks: List<LlmConfig>,
+        onUnitDone: () -> Unit,
+        afterDraft: (AnswerDraft) -> Unit = {},
+    ): java.util.concurrent.ConcurrentHashMap<String, AnswerDraft> {
+        val imgCfg = cfg.copy(timeoutMs = cfg.imageTimeoutMs)
+        val drafts = java.util.concurrent.ConcurrentHashMap<String, AnswerDraft>()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(
+            IMAGE_CONCURRENCY.coerceAtMost(imageQs.size.coerceAtLeast(1)),
+        )
+        val futures = imageQs.map { q ->
+            pool.submit {
+                val d = solveImageOne(client, imgCfg, q, fallbacks)
+                drafts[q.qid] = d
+                afterDraft(d)
+                onUnitDone()
+            }
+        }
+        pool.shutdown()
+        val rounds = (imageQs.size + IMAGE_CONCURRENCY - 1) / IMAGE_CONCURRENCY
+        val waitSec = (rounds * (cfg.imageTimeoutMs / 1000 * 3 + 30)).toLong()
+        pool.awaitTermination(waitSec, java.util.concurrent.TimeUnit.SECONDS)
+        futures.forEach { runCatching { it.get() } }
+        return drafts
+    }
+
+    /**
      * 把底层错误串归类成给用户看的原因（2026-11-13 加）。
      *
      * 分类依据是 `LlmClient` 里 `friendly(code, body)` 产出的中文文案，
@@ -307,6 +323,8 @@ object Solver {
     private fun classifyFailure(err: String?): String {
         val e = err ?: return "other"
         return when {
+            e.contains("额度") || e.contains("quota", true) || e.contains("AllocationQuota", true) ->
+                "rateLimited"
             e.contains("超时") || e.contains("timeout", true) || e.contains("timed out", true) ->
                 "timeout"
             e.contains("限流") || e.contains("429") || e.contains("频率") || e.contains("过多") ->
@@ -335,7 +353,12 @@ object Solver {
     }
 
     /** 单题视觉作答：把**全部**题干图（题干+选项）发给视觉模型，先转写再作答。 */
-    private fun solveImageOne(client: LlmClient, cfg: LlmConfig, q: SolveQuestion): AnswerDraft {
+    private fun solveImageOne(
+        client: LlmClient,
+        cfg: LlmConfig,
+        q: SolveQuestion,
+        fallbacks: List<LlmConfig> = emptyList(),
+    ): AnswerDraft {
         val started = System.currentTimeMillis()
         val images = if (q.stemImageBase64List.isNotEmpty()) {
             q.stemImageBase64List
@@ -364,28 +387,34 @@ object Solver {
             ),
         )
         /**
-         * **OVH 链式轮换**（2026-11-14 加）：当前模型 429/失败 → 换链里下一个
-         * （匿名配额按 IP+模型分桶）。只在 baseUrl 是 OVH 时启用。
+         * **多端点兜底**（2026-11-27 加）：主视觉配置整条链失败 → 依次试 fallbacks。
+         * 每个配置内部仍按各自的模型链轮换（OVH / 百炼）。
+         * 去重：同 baseUrl+model 的配置只试一次。
          */
-        val chain: List<String> = if (cfg.baseUrl.contains("ovh.net", ignoreCase = true)) {
-            listOf(cfg.model) + OVH_VISION_CHAIN.filter { it != cfg.model }
-        } else {
-            listOf(cfg.model)
+        val candidates = ArrayList<LlmConfig>()
+        (listOf(cfg) + fallbacks).forEach { c ->
+            if (candidates.none { it.normalizedBase == c.normalizedBase && it.model == c.model }) {
+                candidates.add(c)
+            }
         }
         var r: LlmResult = LlmResult.Err(LlmErrorKind.Network, "未调用")
         var usedModel = cfg.model
-        for (model in chain) {
-            val stepCfg = if (model == cfg.model) cfg else cfg.copy(model = model)
-            usedModel = stepCfg.model
-            r = client.chat(stepCfg, msgs, jsonMode = true, maxTokens = 500)
-            if (r is LlmResult.Ok) break
-            val msg = (r as LlmResult.Err).message
-            /** 只有配额/限流/服务端/网络类错误才换模型；鉴权/参数错误换了也没用。 */
-            if (r is LlmResult.Err && r.kind in listOf(LlmErrorKind.Unauthorized, LlmErrorKind.BadRequest)) break
+        val diag = StringBuilder()
+        for ((idx, cand) in candidates.withIndex()) {
+            val (res, model, d) = attemptVisionChain(client, cand, msgs)
+            usedModel = model
+            if (idx > 0) diag.append(" || 兜底#$idx: ")
+            diag.append(d)
+            r = res
+            if (res is LlmResult.Ok) break
         }
+        android.util.Log.d("XXT", "[llm] $diag")
         val latency = System.currentTimeMillis() - started
         if (r is LlmResult.Err) {
-            return AnswerDraft(q.qid, "", "manual", "unknown", model = usedModel, error = r.message)
+            return AnswerDraft(
+                q.qid, "", "manual", "unknown", model = usedModel,
+                error = r.message + "（" + diag.toString().take(160) + "）",
+            )
         }
         val ok = r as LlmResult.Ok
         /**
@@ -434,16 +463,70 @@ object Solver {
         if (answer.isEmpty()) {
             return AnswerDraft(
                 q.qid, "", "manual", "unknown",
-                model = cfg.model, tokens = ok.completionTokens,
+                model = usedModel, tokens = ok.completionTokens,
                 error = "视觉模型没给出答案（原文：" +
                     ok.content.trim().take(60).replace("\n", " ") + "）",
             )
         }
         val bad = checkShape(q, answer)
         if (bad != null) {
-            return AnswerDraft(q.qid, answer, "manual", "unknown", model = cfg.model, tokens = ok.completionTokens, error = bad)
+            return AnswerDraft(q.qid, answer, "manual", "unknown", model = usedModel, tokens = ok.completionTokens, error = bad)
         }
-        return AnswerDraft(q.qid, answer, "ai", "medium", model = cfg.model, tokens = ok.completionTokens)
+        return AnswerDraft(q.qid, answer, "ai", "medium", model = usedModel, tokens = ok.completionTokens)
+    }
+
+    /**
+     * **单配置视觉链尝试**（2026-11-27 从 solveImageOne 拆出）。
+     *
+     * 按端点类型选模型链：
+     *  - OVH（含本机 8788 转发）→ OVH 匿名链（IP+模型分桶，429 换桶）
+     *  - 百炼（含本机 8787 转发）→ omni 视觉链（账号×模型独立免费额度，
+     *    403 Quota / 429 换下一个模型）
+     *  - 其它 → 只试配置里那一个模型
+     *
+     * 返回 (结果, 实际用的模型, 诊断串)。
+     */
+    private fun attemptVisionChain(
+        client: LlmClient,
+        cfg: LlmConfig,
+        msgs: List<ChatMessage>,
+    ): Triple<LlmResult, String, String> {
+        val chain: List<String> = when {
+            isOvhEndpoint(cfg.baseUrl) ->
+                listOf(cfg.model) + OVH_VISION_CHAIN.filter { it != cfg.model }
+            isDashscopeEndpoint(cfg) ->
+                listOf(cfg.model) + DASHSCOPE_VISION_CHAIN.filter { it != cfg.model }
+            else -> listOf(cfg.model)
+        }
+        val diag = StringBuilder()
+        val keyHint = if (cfg.apiKey.isBlank()) "空" else "有"
+        diag.append("视觉链: base=${cfg.baseUrl.take(70)} key=$keyHint 链长=${chain.size}")
+        var r: LlmResult = LlmResult.Err(LlmErrorKind.Network, "未调用")
+        var usedModel = cfg.model
+        for (model in chain) {
+            val stepCfg = if (model == cfg.model) cfg else cfg.copy(model = model)
+            usedModel = stepCfg.model
+            /**
+             * **token 预算按模型类型给**（2026-11-14）。
+             * OVH 的 Qwen3.x 推理型要给足；百炼 omni 非推理但转写+作答较长，给 1500。
+             */
+            val budget = when {
+                isOvhEndpoint(cfg.baseUrl) && stepCfg.model.contains("Qwen3", ignoreCase = true) ->
+                    OVH_REASONING_MAX_TOKENS
+                isDashscopeEndpoint(cfg) -> 1500
+                else -> 500
+            }
+            r = client.chat(stepCfg, msgs, jsonMode = true, maxTokens = budget)
+            if (r is LlmResult.Ok) {
+                diag.append(" | $model OK")
+                break
+            }
+            val err = r as LlmResult.Err
+            diag.append(" | $model ${err.kind}(${err.message.take(50)})")
+            /** 配额/限流/服务端/网络类错误才换模型；鉴权/参数错误换了也没用。 */
+            if (err.kind in listOf(LlmErrorKind.Unauthorized, LlmErrorKind.BadRequest)) break
+        }
+        return Triple(r, usedModel, diag.toString())
     }
 
     /** 文本题求解（并发分块）。 */
@@ -516,12 +599,106 @@ object Solver {
      * 匿名配额按 IP+模型各算一份 —— 一个模型 429 就换下一个（独立桶），
      * 不再让整题掉进低质量的 OCR 兜底。
      */
+    /**
+     * **判断是不是走 OVH（含本机转发）**（2026-11-14 加）。
+     *
+     * ## 为什么不能只看域名
+     *
+     * 实际配置是 `http://127.0.0.1:8788/v1` —— 手机上跑的本机转发服务，
+     * 它再转到 `oai.endpoints.kepler.ai.cloud.ovh.net`。
+     * **URL 里没有 "ovh.net"**，老判断永远 false → 链式轮换从不触发。
+     *
+     * 现在识别两种：
+     * 1. 域名含 `ovh.net`（直连 OVH）
+     * 2. 主机是本机 + 端口 8788（本机转发到 OVH）
+     */
+    private fun isOvhEndpoint(baseUrl: String): Boolean {
+        val b = baseUrl.trim()
+        if (b.contains("ovh.net", ignoreCase = true)) return true
+        return Regex("^(?:https?://)?(?:127\\.0\\.0\\.1|localhost|0\\.0\\.0\\.0)(?::(\\d+))?").find(b)
+            ?.groupValues?.getOrNull(1) == "8788"
+    }
+
+    /**
+     * **OVH 视觉链**（2026-11-14 实测校正）。
+     *
+     * ## 实测结果（同一张验证码图，OVH 匿名端点）
+     *
+     * | 模型 | max_tokens | 耗时 | 结果 |
+     * |---|---|---|---|
+     * | `Qwen2.5-VL-72B-Instruct` | 500 | 1.2s | ✅ `answer='A'`（非推理模型，直接输出） |
+     * | `Qwen3.6-27B` | 4000 | 11.0s | ✅ `answer='A'`（推理型，要给足 token） |
+     * | `Qwen3.5-9B` | 4000 | 104.3s | ❌ 推理烧光 token，`content` 空 |
+     * | `Qwen3.5-397B-A17B` | 4000 | 58.7s | ❌ 同上 |
+     *
+     * ## 为什么移除两个
+     *
+     * Qwen3.5 系列是**推理模型**，OVH **不支持关思考**
+     * （`enable_thinking=false` / `thinking.type=disabled` 都返回 400
+     * 「extra arguments not currently supported」）。
+     * 只能靠加大 `max_tokens` 让它推理完 —— 但 `Qwen3.5-9B` 要 104 秒还没完，
+     * **慢到不可用**，而且空 `content` 会拖垮整份作业。
+     *
+     * ⇒ 链里只留两个真正能出答案的。
+     */
     private val OVH_VISION_CHAIN = listOf(
         "Qwen2.5-VL-72B-Instruct",
-        "Qwen3.5-397B-A17B",
         "Qwen3.6-27B",
-        "Qwen3.5-9B",
     )
+
+    /**
+     * **百炼国内直连视觉链**（2026-11-27 加，修「图片题一直识别不了」）。
+     *
+     * ## 为什么加这条链
+     *
+     * OVH 匿名端点在海外 —— 手机走国内网络直连经常超时/连不上，
+     * 图片题于是整份掉进 OCR 兜底甚至全空。dsh 插件在 PC 上一直在线
+     * 是因为 PC 有代理，手机没有。
+     *
+     * ## 实测（2026-11-27，真 key + 真实截图转写全对）
+     *
+     * | 模型 | 视觉 | json_object | enable_thinking=false | 免费额度 |
+     * |---|---|---|---|---|
+     * | qwen3.8-omni-flash | ✅ | ✅ | ✅ | 有 |
+     * | qwen3.5-omni-flash | ✅ | ✅ | ✅ | 有 |
+     * | qwen3-omni-flash | ✅ | ✅ | ✅ | 有 |
+     * | qwen3-vl-plus / qwen-vl-ocr / gui-plus | ✅ | — | — | 本账号已耗尽 |
+     *
+     * 百炼额度按「账号×模型」独立计 —— 一个 403 Quota 就换下一个。
+     * 国内直连不需要任何代理，手机有网就能用。
+     */
+    val DASHSCOPE_VISION_CHAIN = listOf(
+        "qwen3.8-omni-flash",
+        "qwen3.5-omni-flash",
+        "qwen3-omni-flash",
+    )
+
+    /** 百炼端点判断（含 USB 桥本机 8787 转发）。 */
+    fun isDashscopeEndpoint(cfg: LlmConfig): Boolean {
+        if (cfg.providerId == "dashscope") return true
+        val b = cfg.baseUrl.trim()
+        if (b.contains("dashscope.aliyuncs.com", ignoreCase = true)) return true
+        return Regex("^(?:https?://)?(?:127\\.0\\.0\\.1|localhost|0\\.0\\.0\\.0)(?::(\\d+))?").find(b)
+            ?.groupValues?.getOrNull(1) == "8787"
+    }
+
+    /**
+     * **百炼文本题额度兜底链**（2026-11-27 加）。
+     * 主模型 403 Quota（如 qwen3.8-flash 额度耗尽）→ 换还有额度的模型重答，
+     * 不再整块标人工。deepseek-v4.1-flash 实测仍有额度且准确率 89%。
+     */
+    private val DASHSCOPE_TEXT_FALLBACKS = listOf(
+        "deepseek-v4.1-flash",
+        "qwen3.8-omni-flash",
+    )
+
+    /**
+     * **推理型模型需要的 token 预算**（2026-11-14 实测）。
+     *
+     * `Qwen3.6-27B` 用 500 tokens 时 `finish_reason=length`（推理没结束就被截断，
+     * `content` 空）；给到 4000 就能正常输出 `{"answer":"A",...}`，耗时 11 秒。
+     */
+    private const val OVH_REASONING_MAX_TOKENS = 4000
 
     /**
      * **图片题并发上限**（2026-11-13 加）。
@@ -542,7 +719,21 @@ object Solver {
     ): SolveOutcome {
         val user = buildUserPrompt(questions)
         // 输出上限按题数估：每题答案+理由 ~150 tokens，留 200 余量 —— 防止模型跑飞
-        val r = client.chatJson(cfg, SYSTEM_PROMPT, user, maxTokens = questions.size * 150 + 200)
+        val budget = questions.size * 150 + 200
+        var usedCfg = cfg
+        var r = client.chatJson(cfg, SYSTEM_PROMPT, user, maxTokens = budget)
+        /**
+         * **额度耗尽自动换模型**（2026-11-27 加）：百炼按模型独立计免费额度，
+         * 主模型 403 Quota 时换还有额度的模型重答本块，不让整块题标人工。
+         */
+        if (r is LlmResult.Err && r.kind == LlmErrorKind.Quota && isDashscopeEndpoint(cfg)) {
+            for (m in DASHSCOPE_TEXT_FALLBACKS.filter { it != cfg.model }) {
+                usedCfg = cfg.copy(model = m)
+                android.util.Log.d("XXT", "[llm] 文本块额度耗尽 → 换 $m 重试")
+                r = client.chatJson(usedCfg, SYSTEM_PROMPT, user, maxTokens = budget)
+                if (r is LlmResult.Ok || (r as LlmResult.Err).kind != LlmErrorKind.Quota) break
+            }
+        }
         if (r is LlmResult.Err) {
             // 解析失败要说人话：用户看到的是"解析失败"而不是"找不到 JSON"
             val msg = if (r.kind == LlmErrorKind.Parse) {
@@ -574,7 +765,7 @@ object Solver {
             )
         }
 
-        val drafts = validate(questions, parsed, cfg.model, ok)
+        val drafts = validate(questions, parsed, usedCfg.model, ok)
         return SolveOutcome(
             drafts = drafts,
             complete = drafts.all { it.source == "ai" && it.answer.isNotBlank() },

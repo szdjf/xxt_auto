@@ -139,6 +139,14 @@ class PaperCache(context: Context) {
     }
 
     /** 全部清空。 */
+    /**
+     * 列出缓存里的所有作业（诊断用）。
+     *
+     * ⚠️ 缓存在 **SharedPreferences** 里（不是文件目录）——
+     * 一行一条 JSON，所以要按 `\n` 拆。
+     */
+    fun listAll(): List<Entry> = loadAll()
+
     fun clear() {
         sp.edit().putString(KEY, "").apply()
     }

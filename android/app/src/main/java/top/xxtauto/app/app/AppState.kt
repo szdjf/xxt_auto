@@ -126,8 +126,21 @@ data class HomeworkItem(
      * ⚠️ 这一档**必须单独显示**（实测 2026-11-04）：
      *    之前它落到 unknown，在总览页混在"已交"里 → 用户以为没机会了。
      */
-    /** 可重做（2026-11-14 收窄）：老师打回 或 详情页确认有「重做」入口。交后可改走「低分」过滤。 */
-    val isRedo: Boolean get() = statusKind == "redo" || modifiable == "redo"
+    /**
+     * 可重做（2026-11-14 二次收窄）。
+     *
+     * ## 现在的归属
+     *
+     * | 状态 | 归到哪 | 理由 |
+     * |---|---|---|
+     * | `statusKind == "redo"`（列表页就标重做） | **「重做」** | 列表页明说能重做 |
+     * | `modifiable == "redo"`（老师打回） | **「低分」** | 打回就是要重做提分 |
+     * | `modifiable == "edit"`（交后还能改） | **「低分」** | 能改分就值得再看 |
+     *
+     * ⚠️ 用户反馈：截图里「老师已打回，可以重新作答」的作业出现在「重做」，
+     *    但应该进「低分」—— 打回本质是"分不够，重做提分"。
+     */
+    val isRedo: Boolean get() = statusKind == "redo"
 
     /** 24 小时内截止（已在倒计时文本上做过一次判定，这里再兜一层）。 */
     val isUrgent: Boolean get() = isTodo && leftMinutes in 1..(24 * 60)
@@ -141,6 +154,26 @@ data class HomeworkItem(
 class AppState {
     var tab by mutableStateOf(AppTab.Overview)
     var currentUrl by mutableStateOf("")
+
+    /**
+     * **最近一次看到的 taskrefId**（2026-11-15 加）。
+     *
+     * ## 为什么需要单独记
+     *
+     * 采集是在**答题页**（`doHomeWork?courseId=...`）完成的，
+     * 而那个 URL **没有 taskrefId**，只有 `courseId`。
+     *
+     * 详情页（`task-work?taskrefId=58252448&...`）才有。
+     *
+     * 所以：看到详情页时把这个 id 记下来，采集时用它当缓存 key。
+     *
+     * 不记的话日志就是：
+     * ```
+     * [paper] 拿不到 taskrefId，这份作业的题目没能缓存
+     * ```
+     * → 重启后题目数又归零，用户看到「0 题能自动做」。
+     */
+    var lastTaskrefId by mutableStateOf("")
 
     /**
      * **空课名单**（2026-11-06 新增）。
@@ -179,6 +212,20 @@ class AppState {
 
     /** 宿主注入：把 courseId 持久化到 SettingsStore。 */
     var onMarkCourseEmpty: ((String) -> Unit)? = null
+
+    /**
+     * **章节拉到且全部完成 → 通知宿主自动归档**（2026-12-01 加，需求二）。
+     *
+     * 参数：`courseId`、章节数。
+     *
+     * ⚠️ 只在 `list.isNotEmpty() && list.all { it.finished }` 时触发。
+     * 章节数 > 0 是硬条件：章节拉取失败 / 反爬页在上游就被拦掉了
+     * （`text2.length > 2000` 才解析），不会产出「假的全完成」；
+     * 但这里再守一道，空列表绝不归档。
+     *
+     * 记不记最终由宿主决定（用户已手动移回过的课不再自动归档）。
+     */
+    var onMarkCourseDone: ((String, Int) -> Unit)? = null
 
     /** WebView 能不能返回（顶栏「‹ 返回」按钮用）。 */
     var canGoBack by mutableStateOf(false)
@@ -223,6 +270,14 @@ class AppState {
      * 用途：冷启动时自动去拉一次作业列表（否则重启后总览页一直是空的）。
      */
     var onAutoSession: (() -> Unit)? = null
+
+    /**
+     * **列表持久化钩子**（2026-11-27 加，冷启动缓存优先）。
+     * 宿主注入 ListCache 的写入；每次成功解析列表顺手存一份，
+     * 下次启动立刻恢复显示，不用干等网络。
+     */
+    var onHomeworksPersist: ((List<HomeworkItem>) -> Unit)? = null
+    var onCoursesPersist: ((List<top.xxtauto.app.shuake.ShuakeCourse>) -> Unit)? = null
 
     /**
      * **宿主注入的钩子：课程列表拉完后触发后台预检**（2026-11-07 加）。
@@ -572,6 +627,14 @@ class AppState {
     /** AI 产出的答案草稿（还没写进页面、也没提交）。 */
     var drafts by mutableStateOf<List<AnswerDraft>>(emptyList())
 
+    /**
+     * **隐藏说明小字（响应式镜像）**（2026-11-28）。
+     *
+     * 真值在 SettingsStore.hideHints；这里存一份 Compose 可观察的镜像，
+     * 设置页切换时同步写两边，各页据此收起帮助文案。启动时从 store 回填。
+     */
+    var hideHints by mutableStateOf(false)
+
     /** 正在生成答案。 */
     var solving by mutableStateOf(false)
 
@@ -614,6 +677,37 @@ class AppState {
 
     /** 是否已有草稿可预览。 */
     val hasDrafts: Boolean get() = drafts.isNotEmpty()
+
+    /**
+     * **本次提交会不会真的交分**（2026-11-15 加）。
+     *
+     * ## 用户反馈
+     * 「这个重做和低分的保存是直接提交了吧，你要写对按钮上的字呀，
+     *   还有点完保存的弹窗也要写明白呀，怎么还是复用的总览里未交中保存的弹窗？
+     *   保存但不消耗提交次数」
+     *
+     * ## 根因
+     *
+     * UI 只读 `settings.submitForReal`（设置页那个开关），
+     * **完全不知道**代码里还有一条「已交/可重做的作业强制转正式提交」的逻辑
+     * （`MainActivity.onSubmitImpl` 里的 `alreadySubmitted`）。
+     *
+     * 于是出现矛盾：
+     * - 按钮写「保存答案（不占次数）」
+     * - 实际执行的是正式提交（**会消耗一次重做机会**）
+     *
+     * ## 现在
+     *
+     * 把「这份作业已交过 → 会强制转正式提交」暴露给 UI，
+     * 让按钮和弹窗都能说真话。
+     */
+    val forceRealSubmit: Boolean
+        get() {
+            val cur = homeworks.firstOrNull { h ->
+                pageTitle?.contains(h.title) == true || h.title == pageTitle
+            } ?: return false
+            return cur.modifiable == "edit" || cur.modifiable == "redo" || cur.isRedo
+        }
 
     // ── 整卷采集（M2.4 的输入）──────────────────────────────
     /** 采集到的整卷题目。 */
@@ -663,6 +757,27 @@ class AppState {
 
     /** 上次提交是否全部成功。 */
     var submitOk by mutableStateOf(false)
+
+    /**
+     * **本次提交的结果是否已到达**（2026-11-27 加，修「批量队列做完一份就停」）。
+     *
+     * 提交会触发页面跳转/重载 → 探针回调随时可能触发 queueRunner.step()。
+     * 若结果还没回来，step() 在「暂存中」阶段读到的是**上一次的** submitOk，
+     * 会把正在提交的作业误判失败、整个队列停掉（用户看到第一份保存成功，
+     * 后面选中的作业却再也不动）。
+     *
+     * 现在：发起提交时置 false，onSubmitted 里置 true；
+     * 队列在「暂存中」阶段必须等本标志为 true 才评估结果。
+     */
+    var submitResultArrived by mutableStateOf(false)
+
+    /**
+     * **一次性「直接提交」**（2026-11-27 加，用户需求）。
+     *
+     * 用户在预览页点「直接提交」按钮时置 true —— 本次提交走正式交分
+     * （适合有多次重写机会的作业），用完即清，不影响设置里的全局开关。
+     */
+    var oneShotRealSubmit by mutableStateOf(false)
 
     /** 失败明细。 */
     var submitDetails by mutableStateOf<List<String>>(emptyList())
@@ -732,6 +847,34 @@ class AppState {
     var bgTaskReturnTab by mutableStateOf<AppTab?>(null)
 
     /**
+     * **任务的「发起页」快照**（2026-11-29 需求 R4-1 加）。
+     *
+     * ## 用户原话
+     *
+     * 「我的意思是任务完成后我在哪儿，在总览刷新之后拉取作业，我去别的页面了，
+     * 然后过一会儿回来刚好干完刷新拉取作业，这时候就不要弹了」
+     *
+     * ## 为什么要有这个
+     *
+     * 老逻辑判断的是「**跳转目标页** != 当前页」：
+     * ```kotlin
+     * if (target != null && tab != target) { taskDoneDialog = ... }
+     * ```
+     * 扫描设的是 `bgTaskStart("正在扫描作业", AppTab.Scan)`，
+     * 用户在**总览页**（tab=Overview）→ `Overview != Scan` → **弹窗**。
+     *
+     * 但用户要的语义是：「**任务在我所在的这个页面上完成的，就别弹**」。
+     *
+     * ## 语义
+     *
+     * 快照**任务开始那一刻**用户所在的 tab。
+     * 任务干完时：
+     * - 用户还在这个页 → **不弹**（他就在这儿看着呢）
+     * - 用户跑到别的页 → **弹**（告诉他有个东西好了）
+     */
+    var bgTaskOriginTab by mutableStateOf<AppTab?>(null)
+
+    /**
      * 任务完成的弹窗（2026-11-05 需求1）。
      *
      * 用户原话：「答完发弹窗，点弹窗一键跳转」。
@@ -748,6 +891,8 @@ class AppState {
         bgTaskLabel = label
         bgTaskDetail = null
         bgTaskReturnTab = returnTab
+        /** 快照发起页（R4-1）：任务完成时用户若还在这个页，就不弹窗。 */
+        bgTaskOriginTab = tab
     }
 
     /** 更新后台任务细节进度。 */
@@ -758,10 +903,35 @@ class AppState {
     /** 任务结束（正常完成）。 */
     fun bgTaskFinish(dialogTitle: String, dialogBody: String) {
         val target = bgTaskReturnTab
+        /** 发起页快照（R4-1）：任务开始时用户在哪。 */
+        val origin = bgTaskOriginTab
         bgTaskLabel = null
         bgTaskDetail = null
         bgTaskReturnTab = null
-        if (target != null) {
+        bgTaskOriginTab = null
+        /**
+         * ⚠️⚠️ **判据改成「发起页」而不是「跳转目标页」**（2026-11-29 需求 R4-1 修）。
+         *
+         * ## 老逻辑的问题
+         *
+         * ```kotlin
+         * if (target != null && tab != target) { ... }   // target = 跳转目标页
+         * ```
+         *
+         * 扫描设 `bgTaskStart("正在扫描作业", AppTab.Scan)`，
+         * 用户在**总览页** → `Overview != Scan` → 弹窗。
+         * 用户原话：「我现在在总览页面，扫描完作业怎么还有跳转弹窗」。
+         *
+         * ## 现在的语义
+         *
+         * 用户原话：「任务完成后我在哪儿……去别的页面了，然后过一会儿回来
+         * 刚好干完刷新拉取作业，这时候就不要弹了」
+         *
+         * ⇒ **任务在用户所在的这个页面上完成的，就不弹**。
+         *
+         * 规则集中在 [shouldShowTaskDoneDialogFor]（纯函数，有单测）。
+         */
+        if (target != null && shouldShowTaskDoneDialogFor(tab, origin, target)) {
             taskDoneDialog = TaskDoneDialog(dialogTitle, dialogBody, target)
         }
     }
@@ -771,6 +941,7 @@ class AppState {
         bgTaskLabel = null
         bgTaskDetail = null
         bgTaskReturnTab = null
+        bgTaskOriginTab = null
     }
 
     // ── 已作答记录（2026-11-05 需求2）──────────────────────────
@@ -825,6 +996,48 @@ class AppState {
             auditStore?.upsertBlankWork(line, item.workKey, item.blankCount)
         } catch (_: Exception) {
             // 存不进去也不影响本次结果
+        }
+    }
+
+    /**
+     * **从题目缓存恢复某份作业的 triage 状态**（2026-11-15 加）。
+     *
+     * ## 为什么需要
+     *
+     * 用户反馈：「这个也还是有问题」—— App 重启后，
+     * 明明采集过 16 题的作业又显示「0 题能自动做 · 1 题要你自己做」。
+     *
+     * ## 根因
+     *
+     * `triageAuto` / `triageManual` / `paperQuestions` 全是**内存状态**，
+     * App 一退出就归零。而 `paper_cache` 里其实**存着完整题目**，
+     * 只是启动时没人去读它。
+     *
+     * ## 现在
+     *
+     * 启动时（以及切换筛选时）调用本方法：命中缓存 → 直接把
+     * `paperQuestions` + `triageAuto/Manual` 填回来，UI 立刻显示正确数字。
+     */
+    fun restoreTriageFromCache(workKey: String, cacheEntry: Any?) {
+        if (workKey.isBlank() || cacheEntry == null) return
+        try {
+            /** cacheEntry 是 PaperCache.Entry，用反射取字段避免跨包依赖。 */
+            val cls = cacheEntry.javaClass
+            val qsField = cls.getDeclaredField("questions").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val qs = qsField.get(cacheEntry) as? List<QuestionInfo> ?: return
+            if (qs.isEmpty()) return
+            paperQuestions = qs
+            val auto = qs.count { it.auto }
+            triageAuto = auto
+            triageManual = qs.size - auto
+            triageByType = qs.groupingBy { it.type }.eachCount()
+            triageSource = "paper"
+            triageStable = true
+            paperTotal = qs.size
+            addLog("triage", "info", "从缓存恢复：${qs.size} 题（可自动 $auto）")
+        } catch (e: Exception) {
+            addLog("triage", "warn", "缓存恢复失败：${e.message?.take(60)}")
         }
     }
 
@@ -887,6 +1100,39 @@ class AppState {
     }
 
     fun clearLogs() = logs.clear()
+
+    /**
+     * **把题目缓存里的选项打出来**（2026-11-29 诊断「选项只显示 A. B. 没内容」）。
+     *
+     * 目的：判断 label 为空是**采集时就空**（页面 DOM 里就没选项文字，
+     * 题干+选项都在图片里）还是**后来丢的**。
+     *
+     * 缓存存的是采集时的原样，所以这里最权威。
+     */
+    fun dumpCachedOptions(paperCache: top.xxtauto.app.scan.PaperCache) {
+        try {
+            val all = paperCache.listAll()
+            if (all.isEmpty()) {
+                addLog("diag", "warn", "题目缓存为空，没有可查的选项")
+                return
+            }
+            for (e in all.take(8)) {
+                addLog("diag", "warn", "缓存《${e.title.take(20)}》：${e.questions.size} 题")
+                for (q in e.questions.take(4)) {
+                    val opts = q.options.joinToString(" ") {
+                        "{值=${it.value} 文本=[${it.label.take(40)}]}"
+                    }
+                    addLog(
+                        "diag", "warn",
+                        "  题${q.qid} 型=${q.typeText.take(16)} 题干长=${q.stem.length} " +
+                            "图=${q.stemImages.size} 选项数=${q.options.size} :: $opts",
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            addLog("diag", "warn", "查缓存选项失败：${e.message}")
+        }
+    }
 
     /**
      * 把探针结果整份打到 logcat（分段，Log 单条有长度上限）。
@@ -1080,6 +1326,13 @@ class AppState {
                             loggedIn = true
                             sessionChecked = true
                             addLog("login", "info", "检测到业务页面（$kind），判定为已登录")
+                            /**
+                             * **直达列表页也要走启动流程**（2026-11-27 加）。
+                             * 冷启动现在跳过 home 直达作业列表页（省一次整页加载），
+                             * 登录判定落在 homework-list 上 —— 这里同样触发
+                             * onAutoSession（切总览 / 启动即扫），否则启动流程断链。
+                             */
+                            onAutoSession?.invoke()
                         }
                     }
                 }
@@ -1225,17 +1478,52 @@ class AppState {
      *
      * 上报结构见 `src/main.ts` 的 `kind: "paper"`。
      */
+    /**
+     * **学习通「提示页」的文字**（2026-11-29 加）。
+     *
+     * 采集 0 题时，如果服务端返回的是提示页（而不是题目页），
+     * 这里存着提示文字（如「已过时效，不能操作!」），UI 用它告诉用户真相。
+     */
+    var paperTip by mutableStateOf<String?>(null)
+
     private fun onPaper(obj: JSONObject) {
         val count = obj.optInt("count", 0)
         val expected = if (obj.isNull("expected")) null else obj.optInt("expected", 0)
 
-        // ⚠️ 采集到 0 题 = 没采到东西（页面不是答题页 / 参数不对）→ 当失败处理
+        // ⚠️ 采集到 0 题 = 没采到东西（页面不是答题页 / 参数不对 / 作业已失效）→ 当失败处理
         if (count == 0) {
             collecting = false
-            addLog("paper", "warn", "整卷采集到 0 题（页面可能不是答题页）")
+            /**
+             * ⚠️⚠️ **把学习通「提示页」的文字带出来**（2026-11-29 修「AI 作答好久没显示完成」）。
+             *
+             * ## 实测
+             *
+             * 《大数据编程技术作业二》的答题页不是题目页，是学习通的提示页：
+             * **「信息提示 已过时效，不能操作!」**
+             *
+             * 列表页还显示「未提交 · 剩余20小时8分钟」，但**服务端已经不让答了**
+             * （老师关了提交入口 / 过了有效期）—— 列表状态和实际状态不一致。
+             *
+             * 不把这个提示带出来的话，用户看到的就是「AI 作答了好久都没显示完成」，
+             * 以为是 App 卡住了，反复点、反复等。
+             */
+            val warns = mutableListOf<String>()
+            obj.optJSONArray("warnings")?.let { w ->
+                for (i in 0 until w.length()) warns.add(w.optString(i))
+            }
+            val tip = warns.firstOrNull { it.startsWith("学习通提示页：") }
+                ?.removePrefix("学习通提示页：")
+                ?.trim()
+            if (!tip.isNullOrBlank()) {
+                paperTip = tip
+                addLog("paper", "warn", "学习通提示：$tip")
+            } else {
+                addLog("paper", "warn", "整卷采集到 0 题（页面可能不是答题页）")
+            }
             onPaperReady?.invoke()
             return
         }
+        paperTip = null
 
         val questions = mutableListOf<QuestionInfo>()
         obj.optJSONArray("questions")?.let { arr ->
@@ -1284,14 +1572,36 @@ class AppState {
          * ⚠️ 必须放在 `paperWorkRef = triageWorkRef` **之后** ——
          * 之前放在前面，那一刻 `paperWorkRef` 还是 null，缓存根本没写进去。
          * 扫描器那边按 `hw.ref.taskrefId` 查这张表。
+         *
+         * ⚠️⚠️ **2026-11-15 修：三级兜底拿 taskrefId**。
+         *
+         * 实测日志：`[paper] 拿不到 taskrefId，这份作业的题目没能缓存`
+         * —— 用户**直接点作业**（不经过「看题型」/扫描）时，
+         * `triageWorkRef` 和 `paperWorkRef` **都是 null**，
+         * 老代码 `?.let` 直接跳过 → 缓存根本没写 → 重启后题目数又归零。
+         *
+         * 现在三级兜底：
+         * 1. `triageWorkRef.taskrefId`
+         * 2. `paperWorkRef.taskrefId`
+         * 3. **从 `currentUrl` 的 query 里抠 `taskrefId=`**（最可靠，页面就在那儿）
          */
-        triageWorkRef?.taskrefId?.let { key ->
+        val cacheKey = triageWorkRef?.taskrefId?.takeIf { it.isNotBlank() }
+            ?: paperWorkRef?.taskrefId?.takeIf { it.isNotBlank() }
+            ?: lastTaskrefId.takeIf { it.isNotBlank() }
+            ?: Regex("[?&]taskrefId=(\\d+)").find(currentUrl)?.groupValues?.getOrNull(1)
+        cacheKey?.let { key ->
             paperByWork[key] = questions
             /**
              * **落盘题目缓存**（2026-11-13 加）：下次同一份作业直接读，不再爬。
              * 标题用 `pageTitle`（页面标题，最接近作业名）。
              */
             onPaperCollected?.invoke(key, pageTitle, questions)
+            addLog("paper", "info", "已缓存这份作业的 ${questions.size} 题（key=$key）")
+        } ?: run {
+            addLog(
+                "paper", "warn",
+                "拿不到 taskrefId，这份作业的题目没能缓存（url=${currentUrl.take(80)}）",
+            )
         }
         /**
          * 记下"当前在做哪份作业" —— 真提交审计要用。
@@ -1300,11 +1610,33 @@ class AppState {
         if (pageTitle.isNotBlank() && pageTitle != "学习通") currentWorkTitle = pageTitle
         paperTokens = obj.optString("encWork") ?: ""
         if (expected != null && expected > 0) paperTotal = expected
+        /**
+         * ⚠️ **采集到的实际题数也要写进 paperTotal**（2026-11-15 加）。
+         *
+         * 之前只在 `expected > 0`（详情页报的题数）时赋值。
+         * 但很多时候详情页没给 `expected`，`paperTotal` 一直是 0，
+         * 于是下面「排除单题探测」的判断（`paperTotal > 1`）失效，
+         * 单题结果又能把整卷结论覆盖成「0 可自动 / 1 需人工」。
+         *
+         * 采到 N 题就是 N 题，这是最硬的事实。
+         */
+        if (questions.isNotEmpty()) paperTotal = questions.size
 
         val auto = questions.count { it.auto }
         triageAuto = auto
         triageManual = questions.size - auto
         triageByType = questions.groupingBy { it.type }.eachCount()
+        /**
+         * ⚠️ **标记为「整卷级结果」**（2026-11-15 加）。
+         *
+         * 有了这个标记，`onTriage` 里的**详情页估算就不会再覆盖**它
+         * （见 `hasPaperResult` 判断）。
+         *
+         * 之前这里没设，导致：
+         * 整卷采到 16 题 → 详情页估算「1 题需人工」→ 覆盖成 0 可自动 → 按钮消失。
+         */
+        triageSource = "paper"
+        triageStable = true
 
         obj.optJSONArray("warnings")?.let { w ->
             for (i in 0 until w.length()) {
@@ -1357,6 +1689,7 @@ class AppState {
         val removed = list.size - visible.size
 
         shuake.courses = visible
+        onCoursesPersist?.invoke(visible)
         shuake.phase = "选课程"
         shuake.statusText = buildString {
             append("共 ${visible.size} 门课，选一门开始")
@@ -1420,6 +1753,7 @@ class AppState {
                         title = c.optString("title"),
                         index = c.optString("index"),
                         unit = c.optString("unit"),
+                        finished = c.optBoolean("finished", false),
                     ),
                 )
             }
@@ -1467,8 +1801,22 @@ class AppState {
                 addLog("shuake", "info", "《$ctitle》确认没章节，已记入空课名单（下次拉取不再显示）")
             }
         }
+        val openCount = list.count { !it.finished }
+        val doneCount = list.size - openCount
+        /**
+         * **全完成 → 交给宿主自动归档**（2026-12-01 加，需求二）。
+         *
+         * 硬条件 `list.isNotEmpty()`：章节数为 0 的课永远不归档，
+         * 只可能进空课名单（上面那一段）。
+         */
+        if (list.isNotEmpty() && openCount == 0) {
+            shuake.selectedCourse?.courseId?.takeIf { it.isNotBlank() }?.let { cid ->
+                onMarkCourseDone?.invoke(cid, list.size)
+            }
+        }
         shuake.statusText = when {
-            list.isNotEmpty() -> "${list.size} 个章节，选一个（可能需要过验证码）"
+            list.isNotEmpty() ->
+                "${list.size} 个章节 · 未完成 $openCount" + if (doneCount > 0) " · 已完成 $doneCount" else ""
             isEmptyCourse -> "这门课没有可刷章节 —— 已记住，下次拉取不再显示它"
             else -> "拉到 0 章节（可能是解析问题，请把日志反馈）"
         }
@@ -1520,9 +1868,11 @@ class AppState {
          * 现在按 `empty` 标记给准确文案（该标记由注入脚本传上来）。
          */
         val isEmptyChapter = obj.optBoolean("empty", false)
+        val doneCount = list.count { it.finished }
+        val activeCount = list.size - doneCount
         shuake.statusText = when {
             list.isNotEmpty() ->
-                "${list.size} 个任务，其中 ${list.count { it.autoable }} 个可自动"
+                "${list.size} 个任务 · 未完成 $activeCount · 已完成 $doneCount"
             isEmptyChapter ->
                 "这一章没有任务点（纯讲义/无视频）—— 已自动跳过"
             else ->
@@ -1531,7 +1881,7 @@ class AppState {
         addLog(
             "shuake",
             "info",
-            "拉到 ${list.size} 个任务（可自动 ${list.count { it.autoable }}）" +
+            "拉到 ${list.size} 个任务（未完成 $activeCount / 已完成 $doneCount）" +
                 if (isEmptyChapter) "，本章 attachments 为空" else "",
         )
 
@@ -1612,7 +1962,8 @@ class AppState {
         val chapters = shuake.chapters
         val curId = shuake.selectedChapter?.chapterId
         val idx = chapters.indexOfFirst { it.chapterId == curId }
-        val next = chapters.getOrNull(idx + 1)
+        /** 下一章：向后找第一个未完成章节，已完成章节直接跳过（2026-11-28 加）。 */
+        val next = chapters.drop(idx + 1).firstOrNull { !it.finished }
         if (next == null) {
             addLog("shuake", "info", "已是最后一章 —— 自动刷课完成 ✅")
             shuake.autoRunning = false
@@ -1630,9 +1981,15 @@ class AppState {
         // 实测有效倍速（进度增量÷墙钟，EMA 平滑）—— 极速档跳秒也算进去
         shuake.effRate = obj.optDouble("effRate", 0.0)
         shuake.videoCount = obj.optInt("videoCount", 0)
+        shuake.docBlocked = obj.optBoolean("docBlocked", false)
         shuake.playing = obj.optBoolean("playing", false)
         shuake.currentTime = obj.optInt("currentTime", 0)
         shuake.duration = obj.optInt("duration", 0)
+        shuake.docProgress = obj.optInt("docProgress", 0)
+        shuake.sectionDone = obj.optBoolean("sectionDone", false)
+        obj.optString("autoAction", "").takeIf { it.isNotBlank() }?.let {
+            shuake.autoActionText = it
+        }
     }
 
     /** 接收提交结果。
@@ -1643,6 +2000,7 @@ class AppState {
         val ok = obj.optInt("ok", 0)
         val tempSave = obj.optBoolean("tempSave", true)
         submitting = false
+        submitResultArrived = true
 
         val details = mutableListOf<String>()
         var needCaptcha = false
@@ -1776,7 +2134,25 @@ class AppState {
         obj.optJSONObject("triageEstimate")?.let { est ->
             val auto = est.optInt("auto", 0)
             val manual = est.optInt("manual", 0)
-            if (auto > 0 || manual > 0) {
+            /**
+             * ⚠️⚠️ **已有整卷结果时，估算不许覆盖**（2026-11-15 修）。
+             *
+             * ## 用户看到的 bug
+             * 截图「这份作业：**0 题能自动做 · 1 题要你自己做**」，
+             * 而日志明确有 `整卷已采集：16 题（可自动 16 / 需人工 0）`。
+             *
+             * ## 根因
+             * 原来的判断只看 `auto > 0 || manual > 0` → 无条件覆盖。
+             *
+             * 而这份作业是**纯图片题**：详情页只解析到「简答题 1 道」这类
+             * 不完整信息（或解析到 0 题），于是把整卷的 16 题覆盖成「1 题需人工」。
+             *
+             * ## 现在
+             * `triageSource == "paper"`（已经有了整卷级结果）→ **估算一律不覆盖**。
+             * 整卷解析永远比详情页估算准。
+             */
+            val hasPaperResult = triageSource == "paper" && triageStable
+            if ((auto > 0 || manual > 0) && !hasPaperResult) {
                 triageAuto = auto
                 triageManual = manual
                 // ⚠️ 详情页只有题型构成，没有 byType 明细 —— 保留已有的 byType，
@@ -1810,8 +2186,33 @@ class AppState {
          *  - pageTotal == 1 且还没有结论 → 可以采纳（至少有个起点）
          *  - pageTotal == 1 但已有结论 → **忽略**，单题不改整卷
          */
+        /**
+         * ⚠️⚠️ **单题探测绝不能被当成整卷结论**（2026-11-15 二次修）。
+         *
+         * ## 用户反馈
+         * 截图：「这份作业：**0 题能自动做 · 1 题要你自己做**」
+         * 但这份卷子实际有 **15~16 题**，而且刚采集成功过
+         * （`整卷已采集：15 题（可自动 15 / 需人工 0）`）。
+         *
+         * ## 根因
+         *
+         * 老逻辑 `!triageKnown -> true` 意味着：**只要还没有结论，
+         * 第一道单题探测就被采纳**，于是 `triageAuto=0, triageManual=1`。
+         *
+         * 之后整卷结果想覆盖它 —— 但 UI 上「让 AI 做」按钮的条件是
+         * `triageKnown && triageAuto > 0`，`triageAuto=0` 直接**不显示按钮**，
+         * 用户看到的就是「0 题能自动做」，无从下手。
+         *
+         * ## 现在
+         *
+         * 1. **`paperTotal > 1`（详情页已知总题数）时，单题结果一律不采纳**
+         *    —— 等整卷解析结果。
+         * 2. 只有「确实不知道这份卷子有几题」时才用单题兜底。
+         */
         val accept = when {
             pageTotal > 1 -> true
+            /** 已知这份卷子不止 1 题 → 单题结果没资格当整卷结论。 */
+            paperTotal > 1 -> false
             !triageKnown -> true
             else -> false
         }
@@ -1878,6 +2279,103 @@ class AppState {
         }
     }
 
+    /**
+     * **把新列表里的「最新参数」合并进旧列表**（2026-11-29 加，修「AI 作答卡住」）。
+     *
+     * ## 背景
+     *
+     * 学习通的 `taskrefId` / `encTask` **每次刷新都会变** ——
+     * 它们是「这条消息」的临时标识，不是作业的稳定标识。实测同一份作业：
+     * - 缓存旧 id：`58852549`
+     * - 新列表 id：`59025879`
+     *
+     * 用旧 id 打开作业 → 打开的是**另一个已失效的页面** → 采集 0 题 →
+     * 「无可自动作答的题，跳过模型调用」→ 用户看到「AI 作答了好久都没显示完成」。
+     *
+     * ## 为什么以前会拿到旧 id
+     *
+     * 「防止作业变少」的保护（[onWorklist] 里的 `suspiciousShrink`）
+     * 在页面只加载了一半时会**整个丢弃新列表** ——
+     * 连同已经刷新的参数一起丢了。
+     *
+     * ## 现在的策略
+     *
+     * **按「标题 + 课程」匹配**（这两项是稳定的，id 不是）：
+     * - 匹配上 → 用**新**的 taskrefId/encTask/url/ref/status 覆盖旧的
+     * - 没匹配上 → 保留旧条目（它可能只是这次没拉到，不代表已删除）
+     *
+     * ⇒ 列表条数不会因为这次上报不完整而减少，
+     * 但**每条的参数始终是最新的**。
+     *
+     * @param old 旧列表
+     * @param fresh 新解析出的列表
+     */
+    private fun mergeFreshParams(
+        old: List<HomeworkItem>,
+        fresh: List<HomeworkItem>,
+    ): List<HomeworkItem> {
+        if (old.isEmpty()) return fresh
+        if (fresh.isEmpty()) return old
+
+        /** key = 标题 + 课程（稳定的身份；taskrefId 不是）。 */
+        fun keyOf(h: HomeworkItem): String = "${h.title.trim()} ${h.course.trim()}"
+
+        val freshByKey = HashMap<String, HomeworkItem>()
+        for (f in fresh) {
+            // 同 key 有多条时，保留**没交过的**那条（待做的那份才是用户关心的）
+            val prev = freshByKey[keyOf(f)]
+            if (prev == null || (f.isTodo && !prev.isTodo)) {
+                freshByKey[keyOf(f)] = f
+            }
+        }
+
+        /** 旧列表里没匹配上的 → 原样保留（附在末尾）。 */
+        val unmatched = ArrayList<HomeworkItem>()
+        val merged = ArrayList<HomeworkItem>(maxOf(old.size, fresh.size))
+        var refreshed = 0
+
+        for (o in old) {
+            val f = freshByKey.remove(keyOf(o))
+            if (f == null) {
+                unmatched.add(o)
+                continue
+            }
+            refreshed++
+            /**
+             * **只覆盖「参数」，不覆盖「探测结果」**。
+             *
+             * `modifiable` / `redoLeft` / `score` 是**详情页探测**出来的，
+             * 列表页刷新不会带来新值 —— 覆盖会把已探测的信息清空
+             * （用户会看到「交后可改」标签突然消失）。
+             */
+            merged.add(
+                f.copy(
+                    index = merged.size,
+                    modifiable = o.modifiable ?: f.modifiable,
+                    redoLeft = o.redoLeft ?: f.redoLeft,
+                    score = o.score ?: f.score,
+                ),
+            )
+        }
+        /** 新列表里多出来的（新作业）→ 接在后面。 */
+        for (f in freshByKey.values) {
+            merged.add(f.copy(index = merged.size))
+        }
+        /** 旧列表里没匹配上的 → 追加到末尾。 */
+        for (o in unmatched) {
+            merged.add(o.copy(index = merged.size))
+        }
+
+        if (refreshed > 0 && old.any { it.taskrefId != null }) {
+            addLog(
+                "worklist",
+                "info",
+                "刷新了 $refreshed 份作业的打开参数（taskrefId 每次都会变，必须用新的）",
+            )
+        }
+        return merged
+    }
+
     /** 把注入脚本解析好的作业数组收进状态（只读，不改页面）。 */
     private fun onWorklist(arr: org.json.JSONArray) {
         val list = ArrayList<HomeworkItem>(arr.length())
@@ -1931,20 +2429,46 @@ class AppState {
                     "列表从 ${old.size} 项缩到 ${list.size} 项，疑似页面未加载完 —— " +
                         "保留旧列表。再点一次「拉取作业列表」可强制刷新",
                 )
+                /**
+                 * ⚠️⚠️⚠️ **但仍然要更新「匹配到的那几条」的参数**（2026-11-29 修「AI 作答卡住」）。
+                 *
+                 * ## 为什么不能直接 return
+                 *
+                 * 学习通的 `taskrefId` **每次刷新都会变** —— 它是「这条消息」的 id，
+                 * 不是作业的稳定标识。实测：
+                 * - 缓存里的旧 id：`58852549`
+                 * - 同一份《大数据编程技术作业二》的新 id：`59025879`
+                 *
+                 * 用旧 id 打开作业 → 打开的是**另一个（已失效的）页面** →
+                 * 采集 0 题 → 「无可自动作答的题，跳过模型调用」→
+                 * **用户看到「AI 作答了好久都没显示完成」**。
+                 *
+                 * 所以「保留旧列表」不能是「原封不动地保留」——
+                 * 必须把**新列表里已经刷新的参数**（taskrefId/encTask/url）灌回旧条目。
+                 */
+                mergeFreshParams(old, list)
                 return
             }
         } else {
             lastShrinkAt = 0L
         }
 
-        homeworks = list
+        /**
+         * ⚠️ **新列表也可能不完整**（滚动懒加载 / 页面被抢占），
+         * 但**参数必须用新的** —— 见 [mergeFreshParams] 的说明。
+         *
+         * 先合并参数，再决定用哪份列表。
+         */
+        val merged = mergeFreshParams(old, list)
+        homeworks = merged
         worklistLoadedAt = System.currentTimeMillis()
-        val todo = list.count { it.isTodo }
-        val urgent = list.count { it.isUrgent }
+        onHomeworksPersist?.invoke(merged)
+        val todo = merged.count { it.isTodo }
+        val urgent = merged.count { it.isUrgent }
         addLog(
             "worklist",
             "info",
-            "作业列表已解析：共 ${list.size} 项，未提交 ${todo} 项（其中 24h 内截止 ${urgent} 项）",
+            "作业列表已解析：共 ${merged.size} 项，未提交 ${todo} 项（其中 24h 内截止 ${urgent} 项）",
         )
 
         /**
@@ -2273,16 +2797,26 @@ class SettingsStore(context: Context) {
         if (saved.isEmpty()) return 0
         var restored = 0
         saved.forEach { (pid, key) ->
+            // 视觉专用 Key 走单独槽位，不进主厂商 apiKey_<pid>
+            if (pid == CAPTCHA_BACKUP_ID) return@forEach
             // 只在 SP 里没有时才回填，绝不覆盖用户刚填的
             if (apiKeyFor(pid).isBlank()) {
                 sp.edit().putString("apiKey_$pid", key).apply()
                 restored++
             }
         }
-        // 当前厂商如果还是空，用恢复到的第一份
-        if (apiKey.isBlank() && saved.isNotEmpty()) {
+        // 视觉（验证码）Key：SP 为空才回填，不覆盖新值
+        saved[CAPTCHA_BACKUP_ID]?.let { v ->
+            if (v.isNotBlank() && captchaApiKey.isBlank()) {
+                sp.edit().putString("captchaApiKey", v).apply()
+                restored++
+            }
+        }
+        // 当前厂商如果还是空，用恢复到的第一份（排除合成视觉槽位）
+        val realKeys = saved.filterKeys { it != CAPTCHA_BACKUP_ID }
+        if (apiKey.isBlank() && realKeys.isNotEmpty()) {
             val pid = providerId
-            val k = saved[pid] ?: saved.values.first()
+            val k = realKeys[pid] ?: realKeys.values.first()
             if (k.isNotBlank()) {
                 sp.edit().putString("apiKey", k).apply()
             }
@@ -2385,10 +2919,24 @@ class SettingsStore(context: Context) {
         get() = sp.getString("captchaModel", CAPTCHA_DEFAULT_MODEL) ?: CAPTCHA_DEFAULT_MODEL
         set(v) = sp.edit().putString("captchaModel", v).apply()
 
-    /** 验证码专用 Key（留空则复用作答模型的 Key）。 */
+    /**
+     * 验证码专用 Key（留空则复用作答模型的 Key）。
+     *
+     * 跟主模型 Key 一样双写公共目录备份（2026-11-28 补）：
+     * 之前只写私有 SP，卸载/清数据就丢；现在写 `__captcha__` 槽位，
+     * 重装后 `restoreKeysFromBackup()` 自动回填。
+     */
     var captchaApiKey: String
         get() = sp.getString("captchaApiKey", "") ?: ""
-        set(v) = sp.edit().putString("captchaApiKey", v).apply()
+        set(v) {
+            sp.edit().putString("captchaApiKey", v).apply()
+            if (v.isNotBlank()) {
+                KeyBackup.save(appContext, CAPTCHA_BACKUP_ID, v)
+            } else {
+                // 显式清空 → 备份里也删掉这一项
+                KeyBackup.save(appContext, CAPTCHA_BACKUP_ID, "")
+            }
+        }
 
     /** 验证码专用 Base URL（留空则复用作答模型的 Base）。 */
     var captchaBaseUrl: String
@@ -2538,8 +3086,14 @@ class SettingsStore(context: Context) {
     fun clearEmptyCourses() {
         sp.edit().remove("emptyCourseIds").apply()
     }
+    /**
+     * 两份作业之间的最小间隔（毫秒）。
+     * 默认 2026-11-28 从 1200 降到 800（用户反馈扫描慢）：
+     * 扫描/队列本来就是串行开页，页面加载自身就有秒级间隔，
+     * 800ms 额外缓冲足够；用户手动设过的值不受影响。
+     */
     var minIntervalMs: Int
-        get() = safeInt("minIntervalMs", 1200)
+        get() = safeInt("minIntervalMs", 800)
         set(v) = sp.edit().putInt("minIntervalMs", v).apply()
 
     var timeoutSeconds: Int
@@ -2570,6 +3124,17 @@ class SettingsStore(context: Context) {
     var showDebugLogs: Boolean
         get() = safeBool("showDebugLogs", false)
         set(v) = sp.edit().putBoolean("showDebugLogs", v).apply()
+
+    /**
+     * **隐藏各页说明性小字**（2026-11-28 加）。
+     *
+     * 用户上手后觉得顶部引导、勾选规则、图片题提醒等小字碍眼，
+     * 给一个总开关一键收起；默认显示（false），关掉才隐藏。
+     * 只影响帮助文案，不隐藏按钮/题目/答案/正式提交等关键风险确认。
+     */
+    var hideHints: Boolean
+        get() = safeBool("hideHints", false)
+        set(v) = sp.edit().putBoolean("hideHints", v).apply()
 
     /**
      * **是否已同意首次启动的使用说明/风险告知**（2026-11-04 加）。
@@ -2614,6 +3179,12 @@ class SettingsStore(context: Context) {
          */
         const val CAPTCHA_DEFAULT_MODEL = "hy-vision-2.0-instruct"
         const val CAPTCHA_DEFAULT_BASE = "https://tokenhub.tencentmaas.com/v1"
+
+        /**
+         * 视觉（验证码）专用 Key 在 KeyBackup `keys` 映射里用的合成厂商 id。
+         * 不能跟真实厂商 id 重名；备份/回填都用它这一个槽位。
+         */
+        const val CAPTCHA_BACKUP_ID = "__captcha__"
 
         /** 「有空题的作业」记录（2026-11-05 需求2）。 */
         const val BLANK_KEY = "blank_works"
@@ -2677,6 +3248,75 @@ class SettingsStore(context: Context) {
         sp.edit().remove(BLANK_KEY).apply()
     }
 
+    // ── 答案草稿持久化（2026-11-28，修「重启后确认页 0/0」）──────────
+    //
+    // 草稿原来只存内存，App 重启/切后台被杀就丢，确认页回到 0/0、
+    // 用户没法保存提交。这里按 workKey 各存一行 JSON，打开作业时回填。
+
+    private val DRAFT_KEY = "draft_cache"
+    private val DRAFT_MAX = 40
+
+    /** 读某份作业的草稿（没有则 null）。 */
+    fun loadDrafts(workKey: String): List<top.xxtauto.app.llm.AnswerDraft>? {
+        if (workKey.isBlank()) return null
+        val raw = sp.getString(DRAFT_KEY, "") ?: ""
+        val line = raw.split("\n").firstOrNull {
+            it.isNotBlank() && it.startsWith("{") && it.contains("\"k\":\"$workKey\"")
+        } ?: return null
+        return try {
+            val o = org.json.JSONObject(line)
+            val arr = o.optJSONArray("ds") ?: return null
+            val out = ArrayList<top.xxtauto.app.llm.AnswerDraft>(arr.length())
+            for (i in 0 until arr.length()) {
+                val d = arr.optJSONObject(i) ?: continue
+                out.add(
+                    top.xxtauto.app.llm.AnswerDraft(
+                        qid = d.optString("q"),
+                        answer = d.optString("a"),
+                        source = d.optString("s", "manual"),
+                        confidence = d.optString("c", "unknown"),
+                        reason = d.optString("r").takeIf { it.isNotBlank() },
+                        model = d.optString("m").takeIf { it.isNotBlank() },
+                        tokens = d.optInt("t", 0),
+                        error = d.optString("e").takeIf { it.isNotBlank() },
+                    ),
+                )
+            }
+            out.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 存某份作业的草稿（覆盖旧的）。 */
+    fun saveDrafts(workKey: String, drafts: List<top.xxtauto.app.llm.AnswerDraft>) {
+        if (workKey.isBlank()) return
+        val old = (sp.getString(DRAFT_KEY, "") ?: "")
+            .split("\n")
+            .filter { it.isNotBlank() && it.startsWith("{") }
+            .filterNot { it.contains("\"k\":\"$workKey\"") }
+        val o = org.json.JSONObject()
+        o.put("k", workKey)
+        o.put("at", System.currentTimeMillis())
+        val arr = org.json.JSONArray()
+        drafts.forEach { d ->
+            arr.put(
+                org.json.JSONObject()
+                    .put("q", d.qid)
+                    .put("a", d.answer)
+                    .put("s", d.source)
+                    .put("c", d.confidence)
+                    .put("r", d.reason ?: "")
+                    .put("m", d.model ?: "")
+                    .put("t", d.tokens)
+                    .put("e", d.error ?: ""),
+            )
+        }
+        o.put("ds", arr)
+        val merged = (listOf(o.toString()) + old).take(DRAFT_MAX).joinToString("\n")
+        sp.edit().putString(DRAFT_KEY, merged).apply()
+    }
+
     /** 清空本地数据（不含设置）。 */
     fun clearLogsAndBank() {
         sp.edit().remove("bankDummy").apply()
@@ -2705,4 +3345,95 @@ class SettingsStore(context: Context) {
     var scanOnStart: Boolean
         get() = safeBool("scanOnStart", true)
         set(v) = sp.edit().putBoolean("scanOnStart", v).apply()
+}
+
+/**
+ * **是否要弹「任务完成」弹窗**（2026-11-29 需求 R4-1，纯函数便于单测）。
+ *
+ * @param currentTab 用户当前所在 tab
+ * @param originTab 任务**开始那一刻**用户所在的 tab（发起页）
+ * @param targetTab 完成后「一键跳转」的目标 tab；null = 不跳
+ *
+ * ## 规则
+ *
+ * - `targetTab == null` → **不弹**（没有跳转目标，弹了也没意义）
+ * - `currentTab == originTab` → **不弹**（用户就在任务发起的这个页面上看着）
+ * - `currentTab == targetTab` → **不弹**（用户已经在目标页亲眼看到完成）
+ * - 其余 → **弹**
+ *
+ * ## 用户原话
+ *
+ * 「我的意思是任务完成后我在哪儿，在总览刷新之后拉取作业，我去别的页面了，
+ * 然后过一会儿回来刚好干完刷新拉取作业，这时候就不要弹了」
+ *
+ * ## 为什么是顶层函数
+ *
+ * 放顶层才能在 JVM 单测里直接调（AppState 依赖 Compose，无法在纯 JVM 测）。
+ */
+/**
+ * **选项内容是不是在图片里**（2026-11-29 加，纯函数，有单测）。
+ *
+ * ## 为什么需要
+ *
+ * 用户反馈「确认答案页的选择题只显示 A. B.，没有选项内容」。
+ *
+ * ## 根因（真机 logcat + CDP 取的活 DOM）
+ *
+ * ```
+ * [paper] [collectOpts] index=0 qid=215435174 选项数=2 {值=A 文本=""} {值=B 文本="B"}
+ * [paper] [collect] index=0 qid=215435174 type=0 stemLen=0 imgs=3 hasImage=true
+ *
+ * 活 DOM：
+ * { "v": "A", "cls": "choose check", "aria": "选项A.",
+ *   "own": "A", "centerSpan": "", "p": "" }
+ * ```
+ *
+ * `aria` 就到「选项A.」为止，后面**没有内容**；
+ * 选项文本容器 `div.centerSpan` 是**空的**；
+ * 同时该题 `stemLen=0`（题干没文字）、`imgs=3`（有 3 张图）。
+ *
+ * ⇒ **题干和选项内容全在图片里**，DOM 只有 `<label>A.</label>` 占位。
+ * 这**不是解析失败**，是页面本来就没有文字。
+ *
+ * ## 判据
+ *
+ * 页面没有选项文字时，`parseChoiceOptions` 会回退：
+ * - 找不到 `div.centerSpan`、aria 里也没内容 → `label = ""`
+ * - 或者直接回退到选项字母 → `label = "A"`（和 `value` 一样）
+ *
+ * 两种都算「选项内容在图里」：
+ * - `label` 去空白后**为空**
+ * - `label` 去空白后**长度 ≤ 2 且等于 value**（忽略大小写）
+ *
+ * 正常选项文本不可能这么短，所以这个判据是安全的。
+ *
+ * @param label 选项文本（采集到的）
+ * @param value 选项字母（A / B / true）
+ */
+fun optionTextLivesInImage(label: String, value: String): Boolean {
+    val l = label.trim()
+    if (l.isEmpty()) return true
+    return l.length <= 2 && l.equals(value.trim(), ignoreCase = true)
+}
+
+/**
+ * 这道题的**全部选项**是不是都在图里。
+ *
+ * 只要有**一个**选项有真实文本，就说明页面有文字（混合情况），
+ * 这时提示就不该出现 —— 所以这里用 `every`。
+ */
+fun allOptionsLiveInImage(options: List<Pair<String, String>>): Boolean {
+    if (options.isEmpty()) return false
+    return options.all { (label, value) -> optionTextLivesInImage(label, value) }
+}
+
+fun shouldShowTaskDoneDialogFor(
+    currentTab: AppTab?,
+    originTab: AppTab?,
+    targetTab: AppTab?,
+): Boolean {
+    if (targetTab == null) return false
+    if (currentTab == originTab) return false
+    if (currentTab == targetTab) return false
+    return true
 }

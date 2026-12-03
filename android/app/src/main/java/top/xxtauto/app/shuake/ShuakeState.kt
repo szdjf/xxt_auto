@@ -30,6 +30,8 @@ data class ShuakeChapter(
     val title: String,
     val index: String,
     val unit: String,
+    /** 该章节是否已完成（2026-11-28 加；完成项默认隐藏，「查看全部」才展开）。 */
+    val finished: Boolean = false,
 )
 
 /** 一个任务（视频 / 文档 / 作业）。 */
@@ -202,11 +204,39 @@ class ShuakeState {
     var effRate by mutableStateOf(0.0)
     /** 是否有 video。 */
     var videoCount by mutableStateOf(0)
+    /**
+     * **文档是否卡在跨域隔离帧**（2026-11-28 加）。
+     *
+     * 图片 PDF 阅读器把页面图放在跨域/ origin-keyed 隔离的嵌套帧里，
+     * 注入 JS 读不到、也滚不动；此时由主机层在阅读器区域派发上滑手势兜底。
+     */
+    var docBlocked by mutableStateOf(false)
     /** 是否在播放。 */
     var playing by mutableStateOf(false)
     /** 进度（秒）。 */
     var currentTime by mutableStateOf(0)
     var duration by mutableStateOf(0)
+    /**
+     * **文档类阅读进度 0–100**（2026-12-01）；-1 = 跨域/读不到，视频类恒 0。
+     * UI 靠它给"文档类也没有进度提醒"的情况显示进度。
+     */
+    var docProgress by mutableStateOf(0)
+    /** 本节是否已完成（视频播完 / 文档读完）—— UI 据此显示"本节已刷完"。 */
+    var sectionDone by mutableStateOf(false)
+    /** 最近一次自动动作文案（autoTick 的 action），UI 显示"在干嘛"。 */
+    var autoActionText by mutableStateOf<String?>(null)
+    /**
+     * **本节是否已经被用户点过「开始刷课」**（2026-12-02 加，三态按钮用）。
+     *
+     * 用来区分按钮的两种"没在播"：
+     *  - `false` → 还没开始过，显示「开始刷课」
+     *  - `true` 且没在播 → 中途停下来了，显示「暂停刷课」（点它 = 继续）
+     *
+     * 不能只靠 `playing` 判断：`playing=false` 既可能是"从没点过"，
+     * 也可能是"点过又停了"，两种状态的按钮文案必须不一样。
+     * 进入新章节 / 点「跳下一节」时复位（新的一节重新从头算）。
+     */
+    var chapterStarted by mutableStateOf(false)
 
     // ── 自动推进（2026-11-04 加）─────────────────────────────
     /**
@@ -297,12 +327,54 @@ class ShuakeState {
      */
     var chapterFetchStarted by mutableStateOf(false)
 
+    // ── 课程级归档（2026-12-01 加：需求二 / 需求三）────────────
+    /**
+     * **用户标记「不用刷」的课程 id**（需求三：自己挑哪些课不刷）。
+     *
+     * ⚠️ 这里只放状态，**不碰 Context / SharedPreferences** ——
+     * 持久化在宿主侧 `ListCache`（冷启动回填 + 每次改动回写），
+     * 保持 ShuakeState 脱离 Android 环境仍可单测。
+     */
+    var noBrushCourseIds by mutableStateOf<Set<String>>(emptySet())
+
+    /**
+     * **系统判定「章节全完成」的课程 id**（需求二：刷完的课默认隐藏）。
+     *
+     * 触发点：`AppState.onShuakeChapters` 拿到章节列表且**全部 finished** 时，
+     * 宿主回调把这个 id 记进来。
+     *
+     * 为什么可信：这个 App 只做页面级操作、**不伪造进度**（铁律 5），
+     * 所以服务端返回的 `finished` 就是真实学习进度；
+     * 拉取失败 / 反爬页在上游已被拦掉（`text2.length > 2000` 才解析），
+     * 不会产出假的全完成列表。
+     */
+    var doneCourseIds by mutableStateOf<Set<String>>(emptySet())
+
+    /**
+     * **用户手动移回过的主线课程 id**（2026-12-01 加）。
+     *
+     * 「已刷完」是**可反复重算的事实**（每次拉章节都成立）。
+     * 若每次判定都自动归档，用户刚把一门课移回待刷列表、再点进去看一眼，
+     * 它就被又塞回归档区 —— 用户会觉得「我说过要留着，App 不听」。
+     *
+     * 所以：自动归档**只触发一次**；一旦用户手动移回就记进这里，
+     * 之后即使章节仍全完成也不再自动归档（用户明确表态优先）。
+     */
+    var doneReturnCourseIds by mutableStateOf<Set<String>>(emptySet())
+
+    /** 长按提示条是否已用掉（首次长按触发 / 点「知道了」，持久化）。 */
+    var longPressHintSeen by mutableStateOf(false)
+
     val hasChapterTasks: Boolean get() = tasks.isNotEmpty()
     val autoableCount: Int get() = tasks.count { it.autoable && !it.finished }
 
-    /** 进度百分比（0–100）。 */
+    /** 进度百分比（0–100）：视频按 currentTime/duration，文档按 docProgress。 */
     val progressPercent: Int
-        get() = if (duration > 0) ((currentTime * 100) / duration).coerceIn(0, 100) else 0
+        get() = if (duration > 0) {
+            ((currentTime * 100) / duration).coerceIn(0, 100)
+        } else if (videoCount == 0 && docProgress >= 0) {
+            docProgress.coerceIn(0, 100)
+        } else 0
 
     fun reset() {
         phase = "空闲"
@@ -314,13 +386,38 @@ class ShuakeState {
         captchaInput = ""
         currentRate = 1.0
         videoCount = 0
+        docBlocked = false
         playing = false
         currentTime = 0
         duration = 0
+        docProgress = 0
+        sectionDone = false
+        autoActionText = null
         autoRunning = false
         autoAction = null
         autoNextCount = 0
     }
+}
+
+/**
+ * 课程级归档动作（2026-12-01 加）。
+ *
+ * 主列表 / 两个归档区里的课**都支持长按**，按当前状态给不同动作：
+ *  - `PENDING`（待刷）→ 可标记「不用刷」
+ *  - `DONE`（已刷完）→ 可移回待刷列表
+ *  - `NO_BRUSH`（不用刷）→ 可取消不用刷
+ *
+ * 这样改回来的路径不依赖用户记得自己当初标的是什么。
+ */
+enum class CourseArchiveAction {
+    /** 待刷课 → 不用刷区。 */
+    MARK_NO_BRUSH,
+
+    /** 不用刷课 → 待刷列表。 */
+    UNMARK_NO_BRUSH,
+
+    /** 已刷完课 → 待刷列表（并且记进 `doneReturnCourseIds`，不再自动归档）。 */
+    MOVE_BACK,
 }
 
 /**
