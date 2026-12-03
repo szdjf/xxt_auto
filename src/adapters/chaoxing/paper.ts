@@ -290,15 +290,17 @@ export async function collectPaper(
        * adb 广播在 HyperOS 上被「Greezer Denial」挡了，
        * 所以把诊断挂到**采集流程本来就有的 warnings** 上 —— 那条路走 logcat。
        */
+      /** `RawQuestion.options` 是可选的，采集时先兜底成空数组，避免运行时炸。 */
+      const opts = q.options ?? [];
       warnings.push(
-        `[collectOpts] index=${i} qid=${q.qid} 选项数=${q.options.length} ` +
-          q.options
+        `[collectOpts] index=${i} qid=${q.qid} 选项数=${opts.length} ` +
+          opts
             .map(
               (o) =>
                 `{值=${o.value} 文本="${String(o.label).slice(0, 40)}"}`,
             )
             .join(" ") +
-          (q.options.length === 0 ? " ⚠️一个选项都没读到" : "") +
+          (opts.length === 0 ? " ⚠️一个选项都没读到" : "") +
           /**
            * **选项内容在图里**的标记（2026-11-29）。
            *
@@ -307,8 +309,8 @@ export async function collectPaper(
            * 这时**不是解析失败**，是**页面本来就没有文字** ——
            * 题干和选项内容全在图片里。
            */
-          (q.options.length > 0 &&
-            q.options.every(
+          (opts.length > 0 &&
+            opts.every(
               (o) =>
                 o.label.trim() === "" ||
                 (o.label.trim().length <= 2 &&
