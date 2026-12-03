@@ -1663,18 +1663,19 @@ private fun SpeedPanel(
                          * **自动刷课也做成状态化文案**（2026-12-02，与主按钮三态对齐）。
                          *
                          * 开关本身就是二态，但"没开"有两种含义：从没开过 / 开了又关。
-                         * 用 `state.chapterStarted` 分开写，和主按钮的说法保持一致：
+                         * 用 `state.autoStartedOnce` 分开写（**不能**用 `chapterStarted`，
+                         * 那是主按钮的标记，文档类章节点了会误显示「已暂停」）：
                          *
                          * | 文案 | 条件 |
                          * |---|---|
-                         * | 开始自动刷课 | 没开过 |
+                         * | 开始自动刷课 | 从没开过 |
                          * | 自动刷课中 | 开着 |
                          * | 自动刷课已暂停 | 开过又关掉 |
                          */
                         Text(
                             when {
                                 state.autoRunning -> "自动刷课中"
-                                state.chapterStarted -> "自动刷课已暂停"
+                                state.autoStartedOnce -> "自动刷课已暂停"
                                 else -> "开始自动刷课"
                             },
                             style = MaterialTheme.typography.titleSmall,
@@ -1684,7 +1685,7 @@ private fun SpeedPanel(
                             when {
                                 state.autoRunning && state.autoAction != null -> state.autoAction!!
                                 state.autoRunning -> "每 3 秒检查一次，播完自动进下一节"
-                                state.chapterStarted -> "再打开就继续自动推进"
+                                state.autoStartedOnce -> "再打开就继续自动推进"
                                 else -> "打开后自己播放 + 播完自动下一节"
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -1794,40 +1795,71 @@ private fun SpeedPanel(
          * 只做"播放本节"和"跳下一节"，宽度 1.6 : 1（不是等宽），并去掉 ▶ ⏭ 字符 ——
          * 字符图标和这套纯文字徽标的语言不一致。
          */
+        /**
+         * **三态主按钮的状态判定**（2026-12-02 加，2026-12-03 补文档类）。
+         *
+         * 用户原话：「那个刷课按钮我建议弄三个文字，当打开页面时是开始刷课，
+         * 点击之后是正在刷课，再次点击是暂停刷课」。
+         *
+         * 三态映射（文案 = 当前状态，不是动作；点了之后状态前进一格）：
+         *
+         * | 文案 | 条件 | 点击后 |
+         * |---|---|---|
+         * | 开始刷课 | 本节还没点过 | 开始播 / 开始滚 → 变「正在刷课」 |
+         * | 正在刷课 | 视频在播 / 文档在推进 | 暂停 → 变「暂停刷课」 |
+         * | 暂停刷课 | 点过但当前没在推进 | 继续 → 变「正在刷课」 |
+         *
+         * 为什么需要 `state.chapterStarted`：`playing=false` 有两种含义
+         * （从没点过 / 点了又停），不记这个标记就分不出「开始刷课」和「暂停刷课」。
+         *
+         * ⚠️ **文档类章节没有 `playing`**（`videoCount=0`，`playing` 恒 false）。
+         * 2026-12-03 真机实测：文档类点「开始刷课」后按钮直接跳到「暂停刷课」，
+         * 二态「正在刷课」永远不出现 —— 因为判断条件只看 `state.playing`。
+         * 所以补一个 `docRunning`：文档类（`duration<=0 && videoCount==0`）
+         * 且用户已点过、本节点还没读完、且脚本有自动动作在跑 → 视为「正在刷课」。
+         *
+         * 完成态（本节已刷完）不占用这三态：刷完就显示「重刷本节」，
+         * 避免用户看着一个「暂停刷课」按钮却什么都暂停不了。
+         */
+        val isDocChapter = state.duration <= 0 && state.videoCount == 0
+        /**
+         * 文档类"在推进" = 自动刷课开着（**只有 autoTick 会滚文档**，
+         * 手动 `shuakePlay` 对文档页无效 —— 2026-12-03 真机确认）。
+         */
+        val docRunning = isDocChapter && state.autoRunning && !state.sectionDone
+        val running = state.playing || docRunning
+        /**
+         * 第三态判据（"点过但当前没在推进"）：
+         * - 视频类看 `chapterStarted`（点过播放）
+         * - 文档类看 `autoStartedOnce`（开过自动刷课）
+         */
+        val startedOnce = if (isDocChapter) state.autoStartedOnce else state.chapterStarted
+        val btnText = when {
+            state.sectionDone -> "重刷本节"
+            running -> "正在刷课"
+            startedOnce -> "暂停刷课"
+            else -> "开始刷课"
+        }
+
         Row(
             horizontalArrangement = Arrangement.spacedBy(XxtDimens.spaceSm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            /**
-             * **三态主按钮**（2026-12-02 按用户要求改）。
-             *
-             * 用户原话：「那个刷课按钮我建议弄三个文字，当打开页面时是开始刷课，
-             * 点击之后是正在刷课，再次点击是暂停刷课」。
-             *
-             * 三态映射（文案 = 当前状态，不是动作；点了之后状态前进一格）：
-             *
-             * | 文案 | 条件 | 点击后 |
-             * |---|---|---|
-             * | 开始刷课 | 本节还没点过 | 开始播 → 变「正在刷课」 |
-             * | 正在刷课 | 正在播 | 暂停 → 变「暂停刷课」 |
-             * | 暂停刷课 | 点过但当前没播 | 继续播 → 变「正在刷课」 |
-             *
-             * 为什么需要 `state.chapterStarted`：`playing=false` 有两种含义
-             * （从没点过 / 点了又停），不记这个标记就分不出「开始刷课」和「暂停刷课」。
-             *
-             * 完成态（本节已刷完）不占用这三态：刷完就显示「重刷本节」，
-             * 避免用户看着一个「暂停刷课」按钮却什么都暂停不了。
-             */
-            val btnText = when {
-                state.sectionDone -> "重刷本节"
-                state.playing -> "正在刷课"
-                state.chapterStarted -> "暂停刷课"
-                else -> "开始刷课"
-            }
             Button(
                 onClick = {
-                    /** 正在播 → 暂停；其余三态（开始 / 继续 / 重刷）都是播放。 */
-                    if (state.playing) onPause() else onPlay()
+                    /**
+                     * 点击行为按"这一节是什么类型"分派：
+                     *
+                     * - **文档类**：只有 autoTick 会滚文档，手动 play 无效
+                     *   （2026-12-03 真机确认：点「开始刷课」后进度仍是 0%）。
+                     *   所以文档类直接开关自动刷课。
+                     * - **视频类**：正在播 → 暂停；其余（开始/继续/重刷）→ 播。
+                     */
+                    when {
+                        isDocChapter -> onToggleAuto(!state.autoRunning)
+                        running -> onPause()
+                        else -> onPlay()
+                    }
                 },
                 shape = XxtDimens.pill,
                 colors = ButtonDefaults.buttonColors(
@@ -1851,8 +1883,9 @@ private fun SpeedPanel(
         Text(
             when {
                 state.sectionDone -> "这一节已经刷完了。点「重刷本节」可以再放一遍；「跳下一节」换到下一章。"
-                state.playing -> "正在刷这一节；再点一次按钮就是暂停。「跳下一节」换到下一章。"
-                state.chapterStarted -> "这一节暂停中；再点一次按钮就继续。开着自动刷课时，播完会自己跳。"
+                running && isDocChapter -> "正在读这一节的文档（脚本在逐屏往下滚）；再点一次按钮就暂停。"
+                running -> "正在刷这一节；再点一次按钮就是暂停。「跳下一节」换到下一章。"
+                startedOnce -> "这一节暂停中；再点一次按钮就继续。开着自动刷课时，播完会自己跳。"
                 else -> "点「开始刷课」放这一节；「跳下一节」换到下一章。开着自动刷课时，播完会自己跳。"
             },
             style = MaterialTheme.typography.labelSmall,

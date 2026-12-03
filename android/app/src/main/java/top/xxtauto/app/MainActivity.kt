@@ -2368,6 +2368,8 @@ eadChaptersFromDom 读活的 DOM。
                      */
                     onShuakeToggleAuto = { on ->
                         state.shuake.autoRunning = on
+                        /** 打开过就记下来 —— 关掉之后标题写「自动刷课已暂停」而不是「开始自动刷课」。 */
+                        if (on) state.shuake.autoStartedOnce = true
                         state.shuake.autoAction = null
                         if (!on) state.shuake.autoNextCount = 0
                         syncShuakeKeepAlive(on)
