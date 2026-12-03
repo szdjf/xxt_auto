@@ -15,7 +15,8 @@ export default defineConfig({
       userscript: {
         name: "xxt_auto",
         namespace: "https://github.com/local/xxt-auto",
-        version: "0.1.0",
+        /** 必须与 src/main.ts 的 VERSION 和 App 的 versionName 保持一致（4.1.10）。 */
+        version: "4.1.10",
         description: "学习通作业辅助：列出未交作业、填入答案草稿，由人工核对后自行提交",
         author: "local",
         license: "MIT",
