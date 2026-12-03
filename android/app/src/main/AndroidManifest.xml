@@ -5,6 +5,18 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!--
+        刷课后台保活（2026-11-27）。
+        用户反馈「一退出软件（不清后台）刷课就停了」：Activity 退到后台后
+        Chromium 节流隐藏 WebView 的 JS 定时器，autoTick 不再跑。
+        解法：自动刷课期间跑一个前台服务（通知栏可见）+ _partial WakeLock，
+        宿主侧每 3 秒用 evaluateJavascript 直接驱动一轮 tick（不受定时器节流）。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!--
         API Key 跨卸载备份（2026-11-05）。
         用户需求：「key 能保存到本地，卸载重装也能读到」。
 
@@ -48,6 +60,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 刷课后台保活前台服务（自动刷课开启时运行，关闭即停） -->
+        <service
+            android:name=".shuake.ShuakeKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the user-initiated course auto-play WebView tick running while the app is in background." />
+        </service>
     </application>
 
 </manifest>

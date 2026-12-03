@@ -89,6 +89,15 @@ enum class LlmErrorKind {
     Timeout,
     /** 401/403：Key 错或没权限 */
     Unauthorized,
+    /**
+     * **免费额度耗尽**（2026-11-27 加）。
+     *
+     * 百炼等厂商按「账号 × 模型」独立计免费额度，用完返回
+     * 403 `AllocationQuota.FreeTierOnly` / `insufficient_quota`。
+     * 这不是 Key 坏了 —— **换同厂商另一个模型就能继续**。
+     * 必须与 Unauthorized 区分：后者换模型也没用，前者换模型立刻恢复。
+     */
+    Quota,
     /** 429：限流 */
     RateLimited,
     /** 4xx：请求本身有问题（模型名错、参数不合法） */

@@ -147,17 +147,127 @@ export function extractActionTexts(html: string): string[] {
  * 上次成绩（2026-11-14 加，低分筛选用）。
  * 详情页文案：「上次作业成绩 XX 分」—— 分数只在这里有，列表页没有。
  */
+/**
+ * 从详情页 HTML 里解析「上次成绩」。
+ *
+ * ## 为什么不能只认一种写法（2026-11-14 修）
+ *
+ * 用户反馈：「我有一个做完是满分 100 呀，你查不到分数吗？」
+ * —— 说明实际页面**不只是**「上次作业成绩 XX 分」这一种写法。
+ *
+ * 学习通不同版本/不同作业类型的成绩展示差异很大：
+ * - `上次作业成绩 100 分`（旧版）
+ * - `成绩：100`（新版）
+ * - `得分：100` / `得分 100 分`
+ * - `100 分`（纯数字 + 分）
+ * - `成绩 100.5`
+ *
+ * ## 多模式按优先级尝试
+ *
+ * 从「最具体」到「最泛」，命中即返回，避免把无关数字（题号、时间）当分数。
+ */
 export function parseScore(html: string): number | null {
-  const m = /上次作业成绩\s*(\d+(?:\.\d+)?)\s*分/.exec(html);
-  if (!m) return null;
-  const v = Number(m[1]);
-  return Number.isFinite(v) ? v : null;
+  /** 去掉标签和多余空白，统一成纯文本再匹配（HTML 里常有 <span> 夹在中间）。 */
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ");
+
+  const PATTERNS: RegExp[] = [
+    /** ① 最明确：上次作业成绩 100 分 */
+    /上次作业成绩\s*[:：]?\s*(\d+(?:\.\d+)?)/,
+    /**
+     * ② ⚠️⚠️ **实际页面就是这个格式**（2026-11-14 真机实测确认）。
+     *
+     * 抓到的正文：
+     * ```
+     * 作业 100 分 共15题，客观题15道，主观题0道 查看详情 重做 取消 确定
+     * ```
+     *
+     * 是「作业 **100 分**」——注意「作业」和数字之间有空格，
+     * 数字后面跟「分」。之前的所有模式都没覆盖这个写法，所以全返回 null。
+     */
+    /作业\s*(\d+(?:\.\d+)?)\s*分/,
+    /** ③ 我的成绩 / 本次成绩 / 作业成绩 100 分 */
+    /(?:本次|我的|作业)?成绩\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分?/,
+    /** ④ 得分：100 */
+    /得分\s*[:：]?\s*(\d+(?:\.\d+)?)/,
+    /** ⑤ 分数：100 */
+    /分数\s*[:：]?\s*(\d+(?:\.\d+)?)/,
+    /** ⑥ 兜底：纯「100 分」（放在最后，避免误抓题数） */
+    /(?:^|\s)(\d+(?:\.\d+)?)\s*分(?:\s|$|，|,)/,
+  ];
+
+  for (const p of PATTERNS) {
+    const m = p.exec(text);
+    if (!m) continue;
+    const v = Number(m[1]);
+    /**
+     * ⚠️ **排除「满分」上下文**（2026-11-14）。
+     *
+     * 页面里常同时出现「满分 100 分」和「作业 100 分」，
+     * 但兜底模式可能先命中「满分 100」。这里检查命中位置前 8 个字里
+     * 是否有「满分」，有就跳过（满分不是得分）。
+     */
+    const before = text.slice(Math.max(0, (m.index ?? 0) - 8), m.index ?? 0);
+    if (before.includes("满分")) continue;
+    /** 合理范围：0~150（兼容 100 分制 + 少量超分场景）。 */
+    if (Number.isFinite(v) && v >= 0 && v <= 150) return v;
+  }
+  return null;
+}
+
+/**
+ * 调试用：把页面里所有含「成绩/得分/分数」的片段打出来，
+ * 方便定位新写法（`parseScore` 返回 null 时用）。
+ */
+export function debugScoreFragments(html: string): string[] {
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ");
+  const out: string[] = [];
+  for (const kw of ["成绩", "得分", "分数", "满分"]) {
+    let idx = 0;
+    while (out.length < 12) {
+      const at = text.indexOf(kw, idx);
+      if (at < 0) break;
+      out.push(text.slice(Math.max(0, at - 20), Math.min(text.length, at + 40)).trim());
+      idx = at + kw.length;
+    }
+  }
+  return out;
 }
 
 export function parseRedoLeft(html: string): number | null {
   const m = /redoTimes\s*=\s*parseInt\('(\d+)'\)\s*\+\s*parseInt\('(\d+)'\)\s*-\s*parseInt\('(\d+)'\)/.exec(html);
   if (!m) return null;
-  const limit = parseInt(m[2] ?? "0", 10);
-  const used = parseInt(m[3] ?? "0", 10);
-  return Math.max(0, limit - used);
+  /**
+   * ⚠️⚠️ **必须算完整表达式 `A + B - C`**（2026-11-14 修「重做次数识别不对」）。
+   *
+   * ## 页面的真实 JS
+   * ```js
+   * redoTimes = parseInt('0') + parseInt('1') - parseInt('1')
+   * ```
+   *
+   * ## 原来的 bug
+   *
+   * 只取了后两个数算 `B - C`，**把第一个数 A 丢了**。
+   * A 是「之前已经重做过几次」，一旦非 0，结果就错：
+   * - 页面实际值：`A + B - C`
+   * - 我们算的：  `B - C`
+   * - 差值正是 A —— 用户看到的「可重做 N 次」凭空多出 A 次
+   *
+   * ## 现在
+   *
+   * 直接按页面表达式求值 `A + B - C`，和浏览器里算出来的完全一致。
+   */
+  const a = parseInt(m[1] ?? "0", 10) || 0;
+  const b = parseInt(m[2] ?? "0", 10) || 0;
+  const c = parseInt(m[3] ?? "0", 10) || 0;
+  return Math.max(0, a + b - c);
 }

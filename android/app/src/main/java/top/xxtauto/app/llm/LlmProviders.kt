@@ -102,32 +102,66 @@ object LlmProviders {
     )
 
     /**
-     * 阿里云百炼：2026-11-04 用真 key 实测。
+     * 阿里云百炼（国内直连，不需要梯子）。
      *
-     * ⚠️ **账号差异极大**：同一个 key 下，很多模型报
-     *    `Free quota exhausted`（免费额度用完）或 `FreeTierOnly`（只允许免费档）。
-     *    实测**能用的**只有：
-     *    | 模型 | 准确率 | 耗时 | tokens |
-     *    |---|---|---|---|
-     *    | **deepseek-v4.1-flash** | **89%** | **2.4~3.1s** | 887~957 |
-     *    | qwen3.8-flash | 89% | 10.1s | 1155 |
-     *    | kimi-k3 | 78% | 6.7s | 861 |
-     *    ❌ 用不了的：qwen3.7-flash / qwen3.6-flash / qwen-flash / qwen3.8-max / qwen-plus
-     *    （全报 `Free quota exhausted`）；glm-5.3（不认 `enable_thinking` 参数）
+     * ## 免费额度规则（官方，2026-11）
+     *
+     * - **新用户每个模型送 100 万 tokens**，180 天有效
+     * - **各模型独立计算**：一个用完不影响另一个
+     * - 视觉模型（qwen-vl 系列）额度单独算
+     *
+     * ## 模型能力（2026-11-04 用真 key 在 9 道真题上实测）
+     *
+     * | 模型 | 准确率 | 耗时 | tokens |
+     * |---|---|---|---|
+     * | **deepseek-v4.1-flash** | **89%** | **2.4~3.1s** ⭐ | 887~957 |
+     * | qwen3.8-flash | 89% | 10.1s | 1155 |
+     * | kimi-k3 | 78% | 6.7s | 861 |
+     *
+     * ## ⚠️ 关于「Free quota exhausted」
+     *
+     * 如果某个模型报这个错，是**你账号下该模型的免费额度用完了**，
+     * 不代表所有账号都不能用 —— 换个模型名或换账号即可。
+     * 界面上「拉取模型」能看到你账号当前有哪些。
+     *
+     * ⚠️ 少数模型不认 `enable_thinking` 参数（如 glm-5.3），会直接 400。
      */
     val Bailian = LlmProvider(
         id = "dashscope",
         label = "阿里云百炼（免费额度·最快）",
         baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        /**
+         * **默认 deepseek-v4.1-flash**（实测最快 2.4~3.1s、准确率 89%）。
+         *
+         * ⚠️ 如果这个模型在你账号下额度用完了（报 403 Free quota exhausted），
+         * 改成 `qwen3.8-flash` 即可（同样 89%，但慢一些约 10s）。
+         */
         defaultModel = "deepseek-v4.1-flash",
         cost = LlmProvider.Cost.FREE,
         consoleUrl = "https://bailian.console.aliyun.com/",
-        freeNote = "**实测能用的免费模型**（9 道真题，各测 3 次）：\n" +
-            "  • deepseek-v4.1-flash —— 89%，**2.4~3.1 秒，最快** ⭐\n" +
-            "  • qwen3.8-flash —— 89%，但要 10 秒\n" +
-            "  • kimi-k3 —— 78%，6.7 秒\n" +
-            "⚠️ 同一个 key 下，qwen3.7-flash / qwen3.8-max / qwen-plus 等**免费额度已用完**，\n" +
-            "会报 `Free quota exhausted`。⚠️ Key 与地域绑定，用错地域报 401。",
+        /**
+         * ⚠️ **这段说明必须写「通用规则」，不能写某个账号的实测结果**（2026-11-15 修）。
+         *
+         * 原来写的是：「这把 key 下 deepseek-v4.1-flash 免费额度已耗尽（403）」——
+         * 那是**开发者自己账号**的状态（额度被用光了）。
+         * 新用户刚注册、额度是满的，看到这句会以为这模型永远不能用，反而不去试。
+         *
+         * 用户明确指出：「别人刚装上配好 apikey 也显示 ds4.1flash 已耗尽？不能吧」
+         *
+         * ## 阿里云百炼免费额度的真实规则（官方）
+         *
+         * - **新用户每个模型送 100 万 tokens**，180 天有效
+         * - 各模型**独立计算**：qwen3.8-flash 用完不影响 deepseek-v4.1-flash
+         * - 视觉模型（qwen-vl 系列）另有自己的额度
+         *
+         * 所以正确说法是：「新账号一般都能用，用完了才报 Free quota exhausted」。
+         */
+        freeNote = "**国内直连，不需要梯子**。\n" +
+            "阿里云百炼给新用户**每个模型 100 万 tokens**（180 天有效，各模型独立计算），\n" +
+            "所以 deepseek-v4.1-flash / qwen3.8-flash 一般都能直接跑。\n" +
+            "⚠️ 若看到「Free quota exhausted / 403」，是**该模型在你账号下额度用完了**，\n" +
+            "换个模型名试试（点上方「拉取模型」看还有哪些），或换个账号。\n" +
+            "⚠️ 视觉模型（qwen-vl 系列）额度单独计算；图片题也可用「CF-Vision」预设。",
     )
 
     /** OpenRouter：有 `:free` 后缀的免费模型。 */

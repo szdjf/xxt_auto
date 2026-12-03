@@ -117,14 +117,74 @@ fun OverviewScreen(
         when (filter) {
             TaskFilter.Todo -> state.homeworks.filter { it.isTodo }
             TaskFilter.Urgent -> state.homeworks.filter { it.isUrgent }
-            TaskFilter.Redo -> state.homeworks.filter { it.isRedo }
             /**
-             * **低分过滤**（2026-11-14 加）：交过、还能改（edit/redo）、
-             * 上次成绩 < 75 分。分数来自「交完能否修改」探测（详情页解析）。
+             * **「重做」= 真的需要重做的作业**（2026-11-15 三修）。
+             *
+             * ## 用户反馈
+             * 「满分且没打回也让我重做？」—— 截图里《非参数统计·平时考核2》
+             * **上次 100 分**（满分）、状态「已完成」，却出现在「重做」筛选里。
+             *
+             * ## 为什么之前会这样
+             *
+             * 老逻辑是「技术上能重做就进重做」：
+             * ```kotlin
+             * val canRedo = isRedo || modifiable == "redo" || modifiable == "edit"
+             * sc == null || sc >= 75.0    // ← 满分 100 也满足！
+             * ```
+             * 学习通给**所有已交作业**都挂「重做」按钮（`redoTimes`），
+             * 所以 `modifiable == "redo"` 是常态 —— 不代表老师要求重做。
+             *
+             * ## 现在的语义
+             *
+             * 「重做」= **需要重新做的**，两个条件之一：
+             * 1. **分数不理想**（`< 75`，但那些归「低分」了）
+             * 2. **分数未知** —— 可能没批完，值得点进去看
+             *
+             * **满分（≥ 90）一律不进「重做」** —— 已经做得很好了，
+             * 塞进「重做」只会让用户去点不该点的东西（万一覆盖了 100 分呢）。
+             *
+             * 用户仍能在「全部」和「已完成」里找到它。
              */
-            TaskFilter.LowScore -> state.homeworks.filter {
-                val sc = it.score
-                sc != null && sc < 75.0 && (it.modifiable == "edit" || it.modifiable == "redo" || it.isRedo)
+            TaskFilter.Redo -> state.homeworks.filter { h ->
+                val canRedo = h.isRedo || h.modifiable == "redo" || h.modifiable == "edit"
+                if (!canRedo) return@filter false
+                val sc = h.score
+                when {
+                    /** 分数未知 —— 可能没批完，列出来让用户判断。 */
+                    sc == null -> true
+                    /** 90 分以上视为「做得很好」，不进重做（用户明确反馈）。 */
+                    sc >= 90.0 -> false
+                    /** 75~90：分数够但不算优秀，可重做也可不动 —— 保留在重做里。 */
+                    sc >= 75.0 -> true
+                    /** < 75 归「低分」。 */
+                    else -> false
+                }
+            }
+            /**
+             * **低分过滤**（2026-11-14 加，同日两改）。
+             *
+             * ## 谁能进「低分」
+             *
+             * 1. **有分数且 < 75** —— 明确的低分（真机实测 31.1 分那份）
+             * 2. **打回但分数未知** —— 也算（要重做提分）
+             *
+             * ## 为什么第 2 条要加
+             *
+             * 用户反馈：「老师已打回，可以重新作答」的作业被放进了「重做」，
+             * 应该进「低分」—— 打回本身就意味着要重做提分，
+             * 而且它的 `score` 经常是 `null`，老条件 `sc != null && sc < 75`
+             * 直接把它排除了。
+             */
+            TaskFilter.LowScore -> state.homeworks.filter { h ->
+                val sc = h.score
+                val canRedo = h.modifiable == "edit" || h.modifiable == "redo" || h.isRedo
+                when {
+                    /** 明确低分。 */
+                    sc != null && sc < 75.0 && canRedo -> true
+                    /** 老师打回、分数未知 —— 也算低分（要重做提分）。 */
+                    h.modifiable == "redo" && sc == null -> true
+                    else -> false
+                }
             }
             TaskFilter.All -> state.homeworks
         }
@@ -372,7 +432,13 @@ fun OverviewScreen(
         //    ① 批量勾选/队列运行 → 只显示批量按钮/进度
         //    ② **已生成草稿（AI 做过这份）→ 只显示「查看答案预览」**
         //    ③ 还没做过 → 让 AI 做 + 查看题型检测
-        if (!state.queueRunning && selectedForQueue.isEmpty() && state.triageKnown && state.triageAuto > 0 && !state.hasDrafts) {
+        //
+        // ⚠️ **2026-11-15 修「依旧让我动手」**：
+        //    老条件 `state.triageAuto > 0` —— 只要 AI 一题都做不了，
+        //    按钮就**整个消失**，用户只能干瞪眼。
+        //    现在改成 `triageKnown`（知道有题就行），哪怕全是人工题，
+        //    也让他能进「确认答案」页看到题目、手动填。
+        if (!state.queueRunning && selectedForQueue.isEmpty() && state.triageKnown && !state.hasDrafts) {
             Spacer(Modifier.height(XxtDimens.spaceXs))
             Button(
                 onClick = onSolve,
@@ -405,7 +471,15 @@ fun OverviewScreen(
                     val stage = state.solvingStage.ifBlank { "准备中" }
                     Text("作答中：$stage（已用 ${sec}s）")
                 } else {
-                    Text("让 AI 做这 ${state.triageAuto} 道题")
+                    /**
+                     * 有可自动题 → 「让 AI 做这 N 道题」；
+                     * 全是人工题 → 「打开答题页（人工填）」（按钮不该消失，2026-11-15）。
+                     */
+                    if (state.triageAuto > 0) {
+                        Text("让 AI 做这 ${state.triageAuto} 道题")
+                    } else {
+                        Text("打开答题页（全部人工）")
+                    }
                 }
             }
             state.solveError?.let {
@@ -426,7 +500,7 @@ fun OverviewScreen(
              * 最多 6 条 + 「还有 X 题」。
              * ⚠️ 视觉/交互（是否折叠、是否弹窗、配色）**待 Kimi 出方案后替换**。
              */
-            if (state.solveFailures.isNotEmpty()) {
+            if (state.solveFailures.isNotEmpty() && !state.hideHints) {
                 Spacer(Modifier.height(XxtDimens.spaceXs))
                 Column(
                     modifier = Modifier.padding(horizontal = XxtDimens.spaceMd),
@@ -452,17 +526,6 @@ fun OverviewScreen(
                     }
                 }
             }
-            if (state.hasDrafts) {
-                Spacer(Modifier.height(XxtDimens.spaceXs))
-                OutlinedButton(
-                    onClick = { state.tab = AppTab.Preview },
-                    shape = XxtDimens.pill,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = XxtDimens.spaceMd)
-                        .height(48.dp),
-                ) { Text("查看已生成的答案预览") }
-            }
             /**
              * 「查看题型检测」入口（2026-11-05 需求4）。
              *
@@ -478,6 +541,28 @@ fun OverviewScreen(
                     .padding(horizontal = XxtDimens.spaceMd)
                     .height(44.dp),
             ) { Text("查看题型检测（哪题 AI 能做）") }
+        }
+        /**
+         * **已有草稿 → 直接进确认页**（2026-11-28 修「重启后没法保存提交」）。
+         *
+         * 原来「查看答案预览」嵌在「!hasDrafts」块里，有草稿时反而整块不渲染，
+         * 用户找不到入口。这里独立出来：只要 AI 做过这份（有草稿），
+         * 就给一个显式入口去确认/保存/提交。
+         */
+        if (!state.queueRunning && selectedForQueue.isEmpty() && state.hasDrafts) {
+            Spacer(Modifier.height(XxtDimens.spaceXs))
+            Button(
+                onClick = { state.tab = AppTab.Preview },
+                shape = XxtDimens.pill,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = XxtDimens.spaceMd)
+                    .height(52.dp),
+            ) { Text("查看已生成的答案（${state.drafts.size} 题）· 去确认") }
         }
         if (state.worklistLoadedAt > 0) {
             Text(
@@ -537,6 +622,69 @@ private fun QueueProgress(state: AppState) {
 
 @Composable
 private fun TriageBanner(state: AppState) {
+    /**
+     * ⚠️⚠️ **没有真实采集数据时，不要报「0 题能自动做」**（2026-11-15 修）。
+     *
+     * ## 用户反馈
+     * 「这个也还是有问题」—— 截图显示「这份作业：**0 题能自动做 · 1 题要你自己做**」，
+     * 而这明明是份 16 题全可自动的作业。
+     *
+     * ## 为什么会这样
+     *
+     * `triageAuto` / `triageManual` 是**内存状态**，App 重启后归零。
+     * 然后单题探测（或缓存外的残留）给出 `0/1`，UI 就直接显示了。
+     *
+     * ## 现在
+     *
+     * - `paperQuestions` 有数据（真采过）→ 显示真实统计
+     * - 没有数据 → 显示「还没采集题目」而不是误导性的 0/1
+     */
+    val hasPaper = state.paperQuestions.isNotEmpty()
+    val total = state.paperQuestions.size
+    val autoCount = state.paperQuestions.count { it.auto }
+
+    /**
+     * ⚠️⚠️ **学习通提示页优先显示**（2026-11-29 加，修「AI 作答好久没显示完成」）。
+     *
+     * 实测《大数据编程技术作业二》：答题页返回的是学习通的**提示页**，
+     * 文字是「信息提示 已过时效，不能操作!」——
+     * 也就是**服务端已经不让答这份作业了**（老师关了提交入口 / 过了有效期），
+     * 但列表页还显示「未提交 · 剩余20小时8分钟」。
+     *
+     * 这个提示是**唯一能告诉用户真相**的信息，必须压在最上面。
+     */
+    val tip = state.paperTip
+    if (!tip.isNullOrBlank()) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = XxtDimens.shapeMd,
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.xxt.urgentBg,
+            ),
+        ) {
+            Column(Modifier.padding(XxtDimens.spaceMd)) {
+                Text(
+                    "这份作业现在做不了",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.xxt.urgentFg,
+                )
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                Text(
+                    "学习通提示：$tip",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.xxt.urgentFg,
+                )
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                Text(
+                    "（作业列表里还显示着「未提交」，那是列表状态没更新 —— 以这里的提示为准）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.xxt.urgentFg,
+                )
+            }
+        }
+        return
+    }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -546,7 +694,11 @@ private fun TriageBanner(state: AppState) {
     ) {
         Column {
             Text(
-                "这份作业：${state.triageAuto} 题能自动做 · ${state.triageManual} 题要你自己做",
+                if (hasPaper) {
+                    "这份作业：$autoCount 题能自动做 · ${total - autoCount} 题要你自己做"
+                } else {
+                    "这份作业还没采集题目 —— 点「看题型」或直接点作业名打开"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
@@ -561,13 +713,15 @@ private fun TriageBanner(state: AppState) {
                     color = MaterialTheme.xxt.containerMuted,
                 )
             }
-            state.typeSummaryText?.let {
-                Spacer(Modifier.height(XxtDimens.spaceXs))
-                Text(
-                    it,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.xxt.containerMuted,
-                )
+            if (!state.hideHints) {
+                state.typeSummaryText?.let {
+                    Spacer(Modifier.height(XxtDimens.spaceXs))
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.xxt.containerMuted,
+                    )
+                }
             }
         }
     }
@@ -754,12 +908,14 @@ private fun ConclusionCard(state: AppState, today: String) {
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
-                Spacer(Modifier.height(XxtDimens.spaceXs))
-                Text(
-                    "点下面「拉取作业列表」，App 会在后台打开学习通作业页并把结果解析回来。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.xxt.containerMuted,
-                )
+                if (!state.hideHints) {
+                    Spacer(Modifier.height(XxtDimens.spaceXs))
+                    Text(
+                        "点下面「拉取作业列表」，App 会在后台打开学习通作业页并把结果解析回来。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.xxt.containerMuted,
+                    )
+                }
             } else {
                 // 数字与标题基线对齐（Kimi 评审第 4 条）
                 Row(verticalAlignment = Alignment.Bottom) {
@@ -932,7 +1088,7 @@ private fun HomeworkRow(
                      * 用户需求：「这个可不可以修改答案能不能也显示到每个作业上面，到时候我能知道
                      * 要不要让ai全权负责，他写得不好就算我交了也有挽回的余地」。
                      */
-                    ModifiablePill(hw.modifiable, hw.redoLeft)
+                    ModifiablePill(hw.modifiable, hw.redoLeft, hw.score)
                     Spacer(Modifier.width(XxtDimens.spaceSm))
                     StatusPill(hw.status.ifBlank { "未知" }, bg, fg, border)
                 }
@@ -1037,7 +1193,19 @@ private fun StatusPill(text: String, bg: Color, fg: Color, border: Color) {
  *  - 「未提交」→ 填充主色 + 白字（这才是本页最该被看见的状态）
  */
 @Composable
-private fun ModifiablePill(level: String?, redoLeft: Int?) {
+private fun ModifiablePill(level: String?, redoLeft: Int?, score: Double?) {
+    /**
+     * ⚠️ **满分不显示「可重做 N 次」**（2026-11-15 加）。
+     *
+     * 用户反馈：「满分且没打回也让我重做？」
+     * 截图：《平时考核2》**上次 100 分**却挂着「可重做 4 次」徽标。
+     *
+     * 学习通给所有已交作业都挂「重做」按钮（`redoTimes` 是个纯技术值），
+     * 但**满分作业显示「可重做」是在误导用户去做无用功**（甚至可能覆盖掉满分）。
+     *
+     * 现在：`score >= 90` 时不显示重做徽标（显示「已完成」即可，由别的 pill 负责）。
+     */
+    val perfect = score != null && score >= 90.0
     when (level) {
         "edit" -> StatusPill(
             "可改",
@@ -1046,12 +1214,14 @@ private fun ModifiablePill(level: String?, redoLeft: Int?) {
             Color(0xFFF0D5DE),
         )
 
-        "redo" -> StatusPill(
-            if (redoLeft != null && redoLeft > 0) "可重做 $redoLeft 次" else "重做次数已用完",
-            MaterialTheme.xxt.pendingBg,
-            MaterialTheme.xxt.pendingFg,
-            MaterialTheme.xxt.pendingBorder,
-        )
+        "redo" -> if (!perfect) {
+            StatusPill(
+                if (redoLeft != null && redoLeft > 0) "可重做 $redoLeft 次" else "重做次数已用完",
+                MaterialTheme.xxt.pendingBg,
+                MaterialTheme.xxt.pendingFg,
+                MaterialTheme.xxt.pendingBorder,
+            )
+        }
 
         "lock" -> StatusPill(
             "已锁定",

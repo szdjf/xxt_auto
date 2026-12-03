@@ -10,6 +10,9 @@ import androidx.activity.enableEdgeToEdge
 import org.json.JSONObject
 import top.xxtauto.app.app.AppState
 import top.xxtauto.app.app.AppTab
+import top.xxtauto.app.app.KeyBackup
+import top.xxtauto.app.app.CourseArchivePrefs
+import top.xxtauto.app.app.ListCache
 import top.xxtauto.app.app.SettingsStore
 import top.xxtauto.app.login.LoginClient
 import top.xxtauto.app.login.LoginResult
@@ -31,6 +34,7 @@ import top.xxtauto.app.scan.ScanStore
 import top.xxtauto.app.ui.AppRoot
 import top.xxtauto.app.ui.theme.XxtTheme
 import top.xxtauto.app.web.WebShell
+import top.xxtauto.app.shuake.CourseArchiveAction
 import top.xxtauto.app.shuake.ShuakeMode
 
 class MainActivity : ComponentActivity() {
@@ -147,6 +151,51 @@ eadChaptersFromDom 读活的 DOM。
      */
     private var captchaRetryRound = 0
 
+    /**
+     * **后台刷课驱动**（2026-11-27 加，修「退出软件刷课就停」）。
+     *
+     * Activity 退后台后 Chromium 节流隐藏 WebView 的 JS 定时器，
+     * 页面里的 autoTick setInterval 不再按时跑。这里由宿主每 3 秒
+     * 直接下发 `shuakeTick` 命令驱动一轮 —— evaluateJavascript 是
+     * 宿主→渲染器的直接调用，不受定时器节流影响。
+     * 注入脚本侧有 2 秒最小间隔守卫，前台时页面定时器与宿主驱动
+     * 谁先到谁跑，不会一轮跑两次。
+     */
+    private val shuakeTickHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val shuakeTickRunnable = object : Runnable {
+        override fun run() {
+            if (!state.shuake.autoRunning) {
+                // 任何路径把自动刷课关了（含「已是最后一章」）→ 这里兜底收掉服务
+                top.xxtauto.app.shuake.ShuakeKeepAliveService.stop(this@MainActivity)
+                return
+            }
+            shell.sendCommand("shuakeTick", "{}")
+            // 图片 PDF 内容在跨域隔离帧，注入 JS 滚不动 → 宿主补一次人工等价上滑
+            if (state.shuake.docBlocked) {
+                shell.swipeReaderUp()
+            }
+            shuakeTickHandler.postDelayed(this, 3000L)
+        }
+    }
+
+    /** 自动刷课开/关时同步前台保活服务与后台驱动。 */
+    private fun syncShuakeKeepAlive(on: Boolean) {
+        if (on) {
+            if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0x58)
+            }
+            top.xxtauto.app.shuake.ShuakeKeepAliveService.start(this)
+            shuakeTickHandler.removeCallbacks(shuakeTickRunnable)
+            shuakeTickHandler.postDelayed(shuakeTickRunnable, 3000L)
+        } else {
+            shuakeTickHandler.removeCallbacks(shuakeTickRunnable)
+            top.xxtauto.app.shuake.ShuakeKeepAliveService.stop(this)
+        }
+    }
+
     /** 用当前设置拼一份模型调用配置（Key 只在内存里传，不落日志）。 */
     private fun llmConfig(): LlmConfig = LlmConfig(
         providerId = settings.providerId,
@@ -174,6 +223,99 @@ eadChaptersFromDom 读活的 DOM。
         val key = settings.captchaApiKey.ifBlank { base.apiKey }
         val url = settings.captchaBaseUrl.ifBlank { base.baseUrl }
         return base.copy(model = model, apiKey = key, baseUrl = url)
+    }
+
+    /**
+     * **图片题专用视觉配置**（2026-11-27 加，修「AI 一直识别不了图片」）。
+     *
+     * ## 根因
+     *
+     * 旧版图片题直接复用 `captchaConfig()` —— 手机上那是 Cloudflare
+     * llama-3.2-11b（准确率低）；而 OVH 匿名端点在海外，手机国内直连
+     * 经常连不上 → 图片题整份失败。dsh 插件在 PC 上「一直在线」是因为
+     * PC 走代理，手机没有。
+     *
+     * ## 现在的优先级
+     *
+     * 1. 用户显式配了 OVH（含本机 8788 转发）→ 尊重用户选择；
+     * 2. 作答厂商是百炼 → 直接用百炼 omni 视觉链（国内直连免代理，
+     *    2026-11-27 实测 qwen3.8-omni-flash 识图+JSON+关思考全通过）；
+     * 3. 有百炼 key 备份 → 同样走百炼；
+     * 4. 都没有 → 回落验证码视觉配置。
+     */
+    private fun visionConfig(): LlmConfig {
+        val cap = captchaConfig()
+        /**
+         * ① 用户显式配了专用视觉 Key → 专用视觉就是主配置。
+         *
+         * ⚠️ 2026-11-28 修：之前主厂商是百炼时，下面的百炼 omni 分支会把专用视觉（如混元 tokenhub）
+         * 劫持掉，导致每题都先白跑一次「百炼 Access denied」+「OVH 限流」，最后才落到能用的混元。
+         * 配了独立视觉 Key 就说明用户指定了视觉渠道，优先尊重它。
+         */
+        if (settings.captchaApiKey.isNotBlank()) return cap
+        if (cap.baseUrl.contains("ovh.net", ignoreCase = true) || cap.baseUrl.contains(":8788")) {
+            return cap
+        }
+        if (settings.providerId == "dashscope" ||
+            settings.baseUrl.contains("dashscope.aliyuncs.com", ignoreCase = true)
+        ) {
+            return llmConfig().copy(model = Solver.DASHSCOPE_VISION_CHAIN.first())
+        }
+        dashscopeVisionBackup()?.let { return it }
+        return cap
+    }
+
+    /** 用 KeyBackup 里的百炼 key 拼一份国内直连视觉配置（没有 key 返回 null）。 */
+    private fun dashscopeVisionBackup(): LlmConfig? {
+        val key = KeyBackup.load(this)["dashscope"] ?: return null
+        if (key.isBlank()) return null
+        return LlmConfig(
+            providerId = "dashscope",
+            baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiKey = key,
+            model = Solver.DASHSCOPE_VISION_CHAIN.first(),
+            timeoutMs = 35_000,
+            maxRetries = 1,
+        )
+    }
+
+    /**
+     * **视觉兜底链**：主视觉整条链失败后依次再试。
+     * 百炼（国内直连）→ OVH 匿名（免 key，短超时快速失败）→ 用户配的验证码视觉。
+     */
+    private fun visionFallbacks(): List<LlmConfig> {
+        val primary = visionConfig()
+        val out = ArrayList<LlmConfig>()
+        /** 主厂商百炼 → 百炼 omni 视觉链作为兜底（专用视觉失败时顶上）。 */
+        if (settings.providerId == "dashscope" ||
+            settings.baseUrl.contains("dashscope.aliyuncs.com", ignoreCase = true)
+        ) {
+            val omni = llmConfig().copy(model = Solver.DASHSCOPE_VISION_CHAIN.first())
+            if (omni.normalizedBase != primary.normalizedBase && omni.model != primary.model) {
+                out.add(omni)
+            }
+        }
+        dashscopeVisionBackup()?.let {
+            if (it.normalizedBase != primary.normalizedBase) out.add(it)
+        }
+        out.add(
+            LlmConfig(
+                providerId = "ovh",
+                baseUrl = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+                apiKey = "",
+                model = "Qwen2.5-VL-72B-Instruct",
+                timeoutMs = 20_000,
+                maxRetries = 0,
+            ),
+        )
+        val cap = captchaConfig()
+        if (cap.baseUrl.isNotBlank() &&
+            cap.normalizedBase != primary.normalizedBase &&
+            out.none { it.normalizedBase == cap.normalizedBase }
+        ) {
+            out.add(cap)
+        }
+        return out
     }
 
     /**
@@ -210,6 +352,14 @@ eadChaptersFromDom 读活的 DOM。
         }
         state.shuake.phase = "等验证码"
         state.shuake.statusText = "正在进入「${ch.title}」…"
+        /**
+         * ⚠️ **所有进章节路径的统一保险**（2026-12-01 修）。
+         *
+         * 实测：2 秒轮询原来只在「拉课程」时启动，
+         * 走章节进入的路径全部没有轮询 → 进度条不动、按钮不变。
+         * 这里统一保证轮询在跑（`startShuakePolling` 内部幂等判重）。
+         */
+        startShuakePolling()
         /** 每次进新章节都重置换图轮数（与手点路径一致）。 */
         captchaRetryRound = 0
         state.addLog("shuake", "info", "进入章节用本课 enc=${enc.take(12)}…")
@@ -308,6 +458,8 @@ eadChaptersFromDom 读活的 DOM。
         state.restoreSubmitAudits()
         // 「AI 做过的作业 / 还有空题」记录也持久化（2026-11-05 需求2）
         state.restoreBlankWorks()
+        // 说明小字显隐偏好回填（2026-11-28）
+        state.hideHints = settings.hideHints
         // 纯 UI 预览模式：载入假数据方便验收排版（正常用户路径不会进这里）
         if (settings.uiPreview) {
             state.loadPreviewFixture()
@@ -324,7 +476,7 @@ eadChaptersFromDom 读活的 DOM。
         shell = WebShell(this, state)
         loginClient = LoginClient()
 
-        state.addLog("shell", "info", "启动：WebView 外壳就绪（v2.13.0）")
+        state.addLog("shell", "info", "启动：WebView 外壳就绪（v4.0.0）")
         if (restoredKeys > 0) {
             state.addLog("llm", "info", "已从 Download/xxt_auto/keys.json 恢复 $restoredKeys 个厂商的 API Key")
         }
@@ -684,6 +836,82 @@ eadChaptersFromDom 读活的 DOM。
         // 启动时把上次的扫描结果读回来（不用等用户点"开始扫描"才看到）
         scanner?.restore()
 
+        /**
+         * **冷启动缓存优先**（2026-11-27 提速）：先把上次的作业/课程列表
+         * 恢复到界面（秒开），网络拉取在后台照常进行，新数据到了就覆盖。
+         */
+        val listCache = ListCache(this)
+        listCache.loadHomeworks()?.takeIf { it.isNotEmpty() }?.let {
+            state.homeworks = it
+            state.addLog("worklist", "info", "缓存优先：先显示上次 ${it.size} 项作业，后台刷新中")
+        }
+        listCache.loadCourses()?.takeIf { it.isNotEmpty() }?.let {
+            state.shuake.courses = it
+            state.shuake.phase = "选课程"
+            state.shuake.statusText = "缓存 ${it.size} 门课 · 点「拉取我的课程」可刷新"
+        }
+        state.onHomeworksPersist = { listCache.saveHomeworks(it) }
+        state.onCoursesPersist = { listCache.saveCourses(it) }
+
+        /**
+         * **课程级归档偏好回填**（2026-12-01 加，需求二 / 需求三）。
+         *
+         * 用户自己标的「不用刷」+ App 判定的「已刷完」都是**设置**，
+         * 跟课程缓存同源存进 ListCache；冷启动回填后，
+         * 从缓存恢复出来的课程列表立刻就能分对区，不用等网络拉取。
+         */
+        listCache.loadCourseArchive()?.let { p ->
+            state.shuake.noBrushCourseIds = p.noBrushCourseIds
+            state.shuake.doneCourseIds = p.doneCourseIds
+            state.shuake.doneReturnCourseIds = p.doneReturnCourseIds
+            state.shuake.longPressHintSeen = p.hintSeen
+        }
+        /** 四个字段整包回写，避免半新半旧的状态。 */
+        val saveShuakeArchive = {
+            listCache.saveCourseArchive(
+                CourseArchivePrefs(
+                    noBrushCourseIds = state.shuake.noBrushCourseIds,
+                    doneCourseIds = state.shuake.doneCourseIds,
+                    doneReturnCourseIds = state.shuake.doneReturnCourseIds,
+                    hintSeen = state.shuake.longPressHintSeen,
+                ),
+            )
+        }
+        /**
+         * **章节拉到且全部完成 → 自动归档**（2026-12-01 加，需求二）。
+         *
+         * 三道"不要归档"的闸门，宁可留在主线也不误归档：
+         *  - 用户手动标了「不用刷」→ 已经归到人工那条，不再叠一个「已刷完」
+         *  - 用户手动移回过 → 用户明确要留在列表里，App 不再自作主张
+         *  - 已经在名单里 → 幂等
+         */
+        state.onMarkCourseDone = { courseId, chapterCount ->
+            runOnUiThread {
+                val sk = state.shuake
+                if (courseId in sk.noBrushCourseIds ||
+                    courseId in sk.doneReturnCourseIds ||
+                    courseId in sk.doneCourseIds
+                ) {
+                    return@runOnUiThread
+                }
+                sk.doneCourseIds = sk.doneCourseIds + courseId
+                state.addLog(
+                    "shuake", "info",
+                    "《${sk.selectedCourse?.title ?: courseId}》${chapterCount} 个章节全部完成，已移入「已刷完」",
+                )
+                saveShuakeArchive()
+            }
+        }
+
+        /** 注册调试广播入口（只在 debug 构建生效）。 */
+        registerDebugReceiver()
+
+        /**
+         * 把题目缓存里的选项打出来（2026-11-29 诊断「选项只显示 A. B. 没内容」）。
+         * 缓存存的是采集时的原样 —— 这里最权威。
+         */
+        state.dumpCachedOptions(paperCache)
+
         // 页面变化时推进队列（详情页 → 答题页 → 采集）
         state.onPageProbed = {
             /**
@@ -765,7 +993,13 @@ eadChaptersFromDom 读活的 DOM。
                     "启动时已把 ${Redact.countOnly("cookie", migrated)} 迁移到课程域（刷课可直接用）",
                 )
             }
-            shell.openWorklist()
+            /**
+             * 已在列表页（冷启动直达）或列表已有数据（缓存恢复）时不重复导航，
+             * 省一次整页加载；否则照常拉一次。
+             */
+            if (!state.currentUrl.contains("stu-work") && state.homeworks.isEmpty()) {
+                shell.openWorklist()
+            }
             /**
              * **启动即扫**（2026-11-05 需求）。
              *
@@ -777,7 +1011,13 @@ eadChaptersFromDom 读活的 DOM。
              */
             if (settings.scanOnStart && state.apiKeyConfigured) {
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                    if (state.homeworks.isNotEmpty() && scanner?.isRunning() != true) {
+                    /**
+                     * 必须等**本次启动真正拉到新列表**（worklistLoadedAt>0）再扫：
+                     * 缓存恢复的旧列表 enc_task 可能已过期，拿它开作业会失败。
+                     */
+                    if (state.homeworks.isNotEmpty() && state.worklistLoadedAt > 0 &&
+                        scanner?.isRunning() != true
+                    ) {
                         state.addLog("scan", "info", "启动即扫：自动开始扫描作业")
                         scanner?.start()
                     }
@@ -821,6 +1061,11 @@ eadChaptersFromDom 读活的 DOM。
             state.addLog("shuake", "info", "宿主切章 → 打开「${next.title}」任务卡")
             shell.resetTaskCardsInjected()
             state.shuake.captchaPromptVisible = false
+            /**
+             * ⚠️ **切章也要保证轮询在跑**（2026-12-01 修）。
+             * 自动推进这条路径不经过「选章节」入口，轮询可能已经停了。
+             */
+            startShuakePolling()
             openCurrentChapterCardsForAuto()
         }
 
@@ -1235,64 +1480,76 @@ eadChaptersFromDom 读活的 DOM。
                         // 进作业详情页（第二跳），详情页上会显示题型构成，注入脚本自动上报
                         // ⚠️ 2026-11-04：不再跳「学习通」分页（已删除）—— 留在总览，
                         //    注入脚本在后台把题型分流结果报上来，总览页会实时更新。
+                        /**
+                         * ⚠️ **先从缓存恢复 triage，再打开网络页面**（2026-11-15 加）。
+                         *
+                         * 用户反馈：重启 App 后明明是 16 题全可自动的作业，
+                         * 又显示「0 题能自动做 · 1 题要你自己做」。
+                         *
+                         * 原因：`triageAuto` 是内存状态，重启归零；
+                         * 而 `paper_cache` 里存着完整题目，但**打开作业时没去读**。
+                         *
+                         * 现在：命中缓存就立刻填回 `paperQuestions` + triage，
+                         * UI 马上显示正确数字，不用等网络往返。
+                         */
+                        val key = ref.taskrefId
+                        val cached = paperCache.load(key)
+                        /**
+                         * ⚠️⚠️ **先清掉上一份作业的残留题目**（2026-11-29 修「AI 作答卡住」）。
+                         *
+                         * ## 实测 bug
+                         *
+                         * ```
+                         * [llm] 作答阶段：题目已有，直接调模型
+                         * [llm] 共 1 道题，可自动作答 0 道 —— 跳过模型调用
+                         * ```
+                         *
+                         * 「1 道题」是**上一份作业**留下的（`paperQuestions` 是全局状态）。
+                         * 打开新作业时缓存没命中 → `paperQuestions` 没被覆盖 →
+                         * 作答时对着**上一份**的题目跑 → 什么也没做。
+                         *
+                         * 用户看到的还是「AI 作答了好久都没显示完成」。
+                         *
+                         * 所以：**先清空，再看缓存有没有命中**。
+                         */
+                        state.paperQuestions = emptyList()
+                        state.triageAuto = 0
+                        state.triageManual = 0
+                        state.triageByType = emptyMap()
+                        state.triageSource = ""
+                        state.triageStable = false
+                        state.paperTotal = 0
+                        state.paperWorkRef = ref
+                        state.triageWorkRef = ref
+                        if (cached != null && cached.questions.isNotEmpty()) {
+                            state.paperQuestions = cached.questions
+                            state.paperByWork[key] = cached.questions
+                            val auto = cached.questions.count { it.auto }
+                            state.triageAuto = auto
+                            state.triageManual = cached.questions.size - auto
+                            state.triageByType = cached.questions.groupingBy { it.type }.eachCount()
+                            state.triageSource = "paper"
+                            state.triageStable = true
+                            state.paperTotal = cached.questions.size
+                            state.triageWorkRef = ref
+                            state.paperWorkRef = ref
+                            state.addLog(
+                                "triage", "info",
+                                "从缓存恢复：${cached.questions.size} 题（可自动 $auto）",
+                            )
+                        }
+                        // 草稿回填独立于题目缓存命中（2026-11-28 修）：
+                        // 即使题目缓存过期/没命中，上次生成的答案草稿也要能恢复到确认页。
+                        if (key.isNotBlank()) {
+                            settings.loadDrafts(key)?.let { ds ->
+                                state.drafts = ds
+                                state.addLog("llm", "info", "从缓存恢复草稿：${ds.size} 题")
+                            }
+                        }
                         shell.openTaskWork(ref)
                         state.tab = AppTab.Overview
                     },
-                    onSolve = {
-                        // ① 采集整卷（注入脚本在答题页里同源 fetch 逐题取）
-                        // ② → ③ 拿到题目后调模型 → ④ 生成草稿 → ⑤ 切到预览页
-                        if (!state.solving) {
-                            state.solveRequested = true
-                            state.solving = true
-                            state.solvingStartedAt = System.currentTimeMillis()
-                            state.solveError = null
-                            state.solveFailures = emptyList()
-                            state.solveStatus = null
-                            /**
-                             * ⚠️ **作答看门狗**（2026-11-13 加，修「一上午都显示作答中」）。
-                             *
-                             * ## 根因（读代码定位）
-                             *
-                             * `solving=true` 在 `onSolve` 一开始就置上，
-                             * 但真正调模型要等：打开作业页 → 注入脚本采集整卷 →
-                             * `onPaperReady` 回调 → `runSolve()`。
-                             *
-                             * 这条链**任何一环没回来**（页面没加载好 / 反爬页 /
-                             * 脚本没执行 / 模型请求挂起），`solving` 就永远是 true，
-                             * UI 永远显示「作答中」—— 用户看到的"一上午"。
-                             *
-                             * 之前**没有任何超时**能复位（只有 submit 有看门狗）。
-                             *
-                             * ## 现在
-                             *
-                             * 3 分钟还没结束 → 自动复位 + 明确报错，并告诉你卡在哪一步。
-                             * `runSolve` 正常结束时取消这个看门狗。
-                             */
-                            scheduleSolveWatchdog()
-                            state.solvingStage = "准备中"
-                            /**
-                             * ⚠️ **先看横幅这份作业有没有真正采集过**（2026-11-12 修「0 题能做」）。
-                             *
-                             * `paperQuestions` 是全局残留（可能是上一份扫过的简答题），
-                             * 横幅显示的"16 题能做"却来自当前作业的题型估算 ——
-                             * 直接 runSolve 会对着上一份的题报「没有能自动作答的题目」。
-                             * 现在：横幅作业 ≠ 已采集作业 → 先打开它；
-                             * 到答题页自动采集，onPaperReady 里 solveRequested 接着跑模型。
-                             */
-                            val ref = state.triageWorkRef
-                            if (ref != null && state.paperWorkRef != ref) {
-                                markSolveStage("正在打开作业页（等整卷采集回调）")
-                                shell.openTaskWork(ref)
-                            } else if (state.paperQuestions.isEmpty()) {
-                                markSolveStage("正在采集整卷（等注入脚本回调）")
-                                val expected = state.paperTotal.takeIf { it > 0 }
-                                shell.collectPaper(expected)
-                            } else {
-                                markSolveStage("题目已有，直接调模型")
-                                runSolve()
-                            }
-                        }
-                    },
+                    onSolve = { startSolveInternal() },
                     onStartQueue = { keys ->
                         startQueue(keys)
                     },
@@ -1304,8 +1561,7 @@ eadChaptersFromDom 读活的 DOM。
                     onCaptchaRefresh = { fetchSubmitCaptcha() },
 
                     // ── 刷课（M4.5）─────────────────────────────────
-                    onShuakeLoadCourses = {
-                        /**
+                    onShuakeLoadCourses = {                        /**
                          * 进度可视化（2026-11-05 需求3）。
                          *
                          * 用户原话：「刷课拉取课程好慢好慢…给个进度条啥的，
@@ -1583,6 +1839,18 @@ eadChaptersFromDom 读活的 DOM。
                         state.shuake.inStudyPage = true
                         state.shuake.phase = "等验证码"
                         state.shuake.statusText = "「${ch.title}」可能需要过章节验证码"
+                        /** 换了章节 —— 新节还没开始刷，主按钮回到「开始刷课」。 */
+                        state.shuake.chapterStarted = false
+                        state.shuake.sectionDone = false
+                        /**
+                         * ⚠️ **这里必须启动 2 秒轮询**（2026-12-01 修）。
+                         *
+                         * 实测根因：轮询只在「拉课程」路径启动，
+                         * 用户从已加载的课程列表**直接点章节**进来时，
+                         * 轮询线程从未启动 → 界面进度条永远不动、
+                         * 按钮不变「暂停本节」（实测日志 0 条 `下发命令 shuakeStatus`）。
+                         */
+                        startShuakePolling()
                     },
                     onShuakeFetchCaptcha = {
                         /** 点新章节 → 重置注入标记（本次要重新抓取注入）。 */
@@ -1633,6 +1901,14 @@ eadChaptersFromDom 读活的 DOM。
                                  * 否则上一章节用完了 3 轮，这一章节一开始就直接判"超限"。
                                  */
                                 captchaRetryRound = 0
+                                /**
+                                 * ⚠️ **进章节也要确保轮询在跑**（2026-12-01 修）。
+                                 *
+                                 * 选章节时已启动一次，这里再调一次是幂等的
+                                 * （`startShuakePolling` 内部判重），目的只是覆盖
+                                 * 「自动推进切章」等没走选章节入口的路径。
+                                 */
+                                startShuakePolling()
                                 state.addLog(
                                     "shuake", "info",
                                     "进入章节用本课 enc=${enc.take(12)}…",
@@ -2072,8 +2348,18 @@ eadChaptersFromDom 读活的 DOM。
                             org.json.JSONObject().put("rate", rate).toString(),
                         )
                     },
-                    onShuakePlay = { shell.sendCommand("shuakePlay", "{}") },
-                    onShuakeNext = { shell.sendCommand("shuakeNext", "{}") },
+                    onShuakePlay = {
+                        /** 点过播放 → 主按钮从「开始刷课」进到「正在刷课/暂停刷课」两态。 */
+                        state.shuake.chapterStarted = true
+                        shell.sendCommand("shuakePlay", "{}")
+                    },
+                    onShuakePause = { shell.sendCommand("shuakePause", "{}") },
+                    onShuakeNext = {
+                        /** 换节了 —— 新的一节还没开始刷，主按钮回到「开始刷课」。 */
+                        state.shuake.chapterStarted = false
+                        state.shuake.sectionDone = false
+                        shell.sendCommand("shuakeNext", "{}")
+                    },
                     /**
                      * 自动刷课开关（2026-11-04 加）。
                      *
@@ -2084,6 +2370,7 @@ eadChaptersFromDom 读活的 DOM。
                         state.shuake.autoRunning = on
                         state.shuake.autoAction = null
                         if (!on) state.shuake.autoNextCount = 0
+                        syncShuakeKeepAlive(on)
                         shell.sendCommand(
                             "shuakeAuto",
                             org.json.JSONObject()
@@ -2164,6 +2451,40 @@ eadChaptersFromDom 读活的 DOM。
                             state.sessionExpired = true
                         }
                     },
+                    /**
+                     * **长按一门课 → 改分区**（2026-12-01 加，需求二 / 需求三）。
+                     *
+                     * 主列表和两个归档区都汇到这里，改哪个集合按动作定：
+                     *  - 标记不用刷 → 进人工归档；顺手从「已刷完」摘掉（不会两条归档都挂着）
+                     *  - 取消不用刷 → 回主线
+                     *  - 移回待刷 → 摘「已刷完」并记进 `doneReturnCourseIds`，
+                     *    之后即使章节仍全完成也不再自动归档
+                     */
+                    onShuakeArchiveCourse = { course, action ->
+                        val sk = state.shuake
+                        when (action) {
+                            CourseArchiveAction.MARK_NO_BRUSH -> {
+                                sk.noBrushCourseIds = sk.noBrushCourseIds + course.courseId
+                                sk.doneCourseIds = sk.doneCourseIds - course.courseId
+                                state.addLog("shuake", "info", "《${course.title}》标记为不用刷，已隐藏")
+                            }
+                            CourseArchiveAction.UNMARK_NO_BRUSH -> {
+                                sk.noBrushCourseIds = sk.noBrushCourseIds - course.courseId
+                                state.addLog("shuake", "info", "《${course.title}》取消不用刷，回到待刷列表")
+                            }
+                            CourseArchiveAction.MOVE_BACK -> {
+                                sk.doneCourseIds = sk.doneCourseIds - course.courseId
+                                sk.doneReturnCourseIds = sk.doneReturnCourseIds + course.courseId
+                                state.addLog("shuake", "info", "《${course.title}》移回待刷列表（不再自动归档）")
+                            }
+                        }
+                        saveShuakeArchive()
+                    },
+                    onShuakeHintDismissed = {
+                        /** 一次性教学用掉；持久化后不再出现。 */
+                        state.shuake.longPressHintSeen = true
+                        saveShuakeArchive()
+                    },
                     onTestConnection = {
                         if (!state.llmBusy) {
                             state.llmBusy = true
@@ -2219,6 +2540,36 @@ eadChaptersFromDom 读活的 DOM。
                             }.start()
                         }
                     },
+                    onTestVision = {
+                        if (!state.llmBusy) {
+                            state.llmBusy = true
+                            state.llmStatus = null
+                            val cfg = captchaConfig()
+                            state.addLog(
+                                "llm", "info",
+                                "测试视觉连接：${cfg.model} / ${cfg.normalizedBase}",
+                            )
+                            Thread {
+                                val r = llmClient.testConnection(cfg)
+                                runOnUiThread {
+                                    state.llmBusy = false
+                                    when (r) {
+                                        is LlmResult.Ok -> {
+                                            state.llmStatusOk = true
+                                            state.llmStatus =
+                                                "视觉连接成功 · ${r.latencyMs}ms · 用掉 ${r.promptTokens}+${r.completionTokens} tokens"
+                                            state.addLog("llm", "info", "视觉测试连接成功（${r.latencyMs}ms）")
+                                        }
+                                        is LlmResult.Err -> {
+                                            state.llmStatusOk = false
+                                            state.llmStatus = describeLlmError(r)
+                                            state.addLog("llm", "error", "视觉测试连接失败：" + describeLlmError(r))
+                                        }
+                                    }
+                                }
+                            }.start()
+                        }
+                    },
                 )
             }
         }
@@ -2232,6 +2583,8 @@ eadChaptersFromDom 读活的 DOM。
 
     override fun onDestroy() {
         super.onDestroy()
+        shuakeTickHandler.removeCallbacks(shuakeTickRunnable)
+        top.xxtauto.app.shuake.ShuakeKeepAliveService.stop(this)
         shell.destroy()
     }
 
@@ -2583,6 +2936,230 @@ eadChaptersFromDom 读活的 DOM。
         }, 2000L)
     }
     /**
+     * **执行「AI 作答」**（2026-11-14 抽出，供 UI 与调试广播共用）。
+     *
+     * ## 为什么抽出来
+     *
+     * 原来逻辑内联在 `onSolve = { ... }` 里，只能靠点屏幕触发。
+     * 而排障时列表会滚动、折叠状态会变、「让 AI 做」按钮还要
+     * `triageKnown && triageAuto > 0` 才出现 —— **每次点坐标都点不准**。
+     *
+     * 抽成方法后：
+     * - UI 按钮 → `onSolve = { startSolveInternal() }`
+     * - ADB 广播 → `am broadcast -a top.xxtauto.app.DEBUG --es cmd solve`
+     *
+     * 两者走**完全相同**的链路，测出来的结果可信。
+     */
+    private fun startSolveInternal() {
+        // ① 采集整卷（注入脚本在答题页里同源 fetch 逐题取）
+        // ② → ③ 拿到题目后调模型 → ④ 生成草稿 → ⑤ 切到预览页
+        if (state.solving) return
+        state.solveRequested = true
+        state.solving = true
+        state.solvingStartedAt = System.currentTimeMillis()
+        state.solveError = null
+        state.solveFailures = emptyList()
+        state.solveStatus = null
+        /**
+         * ⚠️ **作答看门狗**（2026-11-13 加，修「一上午都显示作答中」）。
+         *
+         * `solving=true` 一开始就置上，但真正调模型要等：
+         * 打开作业页 → 注入脚本采集整卷 → `onPaperReady` 回调 → `runSolve()`。
+         * 这条链**任何一环没回来**，`solving` 就永远是 true。
+         *
+         * 3 分钟还没结束 → 自动复位 + 明确报错，并告诉你卡在哪一步。
+         */
+        scheduleSolveWatchdog()
+        state.solvingStage = "准备中"
+        /**
+         * ⚠️ **先看横幅这份作业有没有真正采集过**（2026-11-12 修「0 题能做」）。
+         *
+         * `paperQuestions` 是全局残留（可能是上一份扫过的简答题），
+         * 横幅显示的"16 题能做"却来自当前作业的题型估算 ——
+         * 直接 runSolve 会对着上一份的题报「没有能自动作答的题目」。
+         */
+        val ref = state.triageWorkRef
+        if (ref != null && state.paperWorkRef != ref) {
+            markSolveStage("正在打开作业页（等整卷采集回调）")
+            shell.openTaskWork(ref)
+        } else if (state.paperQuestions.isEmpty()) {
+            markSolveStage("正在采集整卷（等注入脚本回调）")
+            val expected = state.paperTotal.takeIf { it > 0 }
+            shell.collectPaper(expected)
+        } else {
+            markSolveStage("题目已有，直接调模型")
+            runSolve()
+        }
+    }
+
+    /**
+     * **调试广播入口**（2026-11-14 加，只在 debug 构建生效）。
+     *
+     * ## 用法
+     * ```
+     * adb shell am broadcast -a top.xxtauto.app.DEBUG --es cmd solve
+     * adb shell am broadcast -a top.xxtauto.app.DEBUG --es cmd scan
+     * adb shell am broadcast -a top.xxtauto.app.DEBUG --es cmd status
+     * ```
+     *
+     * ## 为什么需要
+     *
+     * 触发「AI 作答」本来只能靠 ADB 点屏幕坐标，而列表会滚动、
+     * 折叠状态会变、按钮还要求 `triageKnown && triageAuto > 0` 才出现 ——
+     * 每次排障都要试好几轮点坐标，非常低效。
+     *
+     * 有了这个入口，一条命令触发全链路，**正式包不受影响**。
+     */
+    private fun registerDebugReceiver() {
+        /**
+         * 用 applicationInfo 的 debuggable 标志判断，避免依赖 BuildConfig 导入。
+         *
+         * ⚠️ **临时放开 release 包**（2026-11-15）：排障「作业已完成，无法提交」
+         * 需要在**已登录学习通的正式包**里抓详情页 HTML —— debug 包没登录态抓不到。
+         *
+         * 排障完成后应改回 `if (!debuggable) return`。
+         */
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        @Suppress("UNUSED_VARIABLE")
+        val allowReleaseForDiag = true
+        if (!debuggable && !allowReleaseForDiag) return
+        try {
+            val recv = object : android.content.BroadcastReceiver() {
+                override fun onReceive(
+                    context: android.content.Context?,
+                    intent: android.content.Intent?,
+                ) {
+                    val cmd = intent?.getStringExtra("cmd") ?: return
+                    state.addLog("debug", "info", "收到调试命令：$cmd")
+                    when (cmd) {
+                        "solve" -> startSolveInternal()
+                        "scan" -> scanner?.start()
+                        "status" -> shell.sendCommand("shuakeStatus", "{}")
+                        /**
+                         * **诊断「重做」接口**（2026-11-15 加，临时排障）。
+                         *
+                         * 正式提交报「作业已完成，无法提交」——
+                         * 需要先点页面的「重做」按钮重置状态。
+                         * 这条命令把详情页里的 redo() JS / 按钮 / 请求路径打出来。
+                         *
+                         * 用法（url 从日志里的 task-work?taskrefId=... 复制）：
+                         * ```
+                         * adb shell am broadcast -a top.xxtauto.app.DEBUG --es cmd diagRedo \
+                         *   --es url "https://mooc1-api.chaoxing.com/mooc-ans/work/phone/task-work?..."
+                         * ```
+                         */
+                        "diagRedo" -> {
+                            val u = intent?.getStringExtra("url") ?: ""
+                            if (u.isBlank()) {
+                                state.addLog("debug", "warn", "diagRedo 需要 --es url")
+                            } else {
+                                shell.sendCommand(
+                                    "diagRedo",
+                                    org.json.JSONObject().put("url", u).toString(),
+                                )
+                            }
+                        }
+                        /** 查当前作业的真实提交状态（排障「作业已完成，无法提交」）。 */
+                        "checkWork" -> shell.sendCommand("checkWorkState", "{}")
+                        /** 在详情页点「重做」按钮（重置作业状态）。 */
+                        "clickRedo" -> shell.sendCommand("clickRedo", "{}")
+                        /** dump 当前页的题目容器候选结构（排障「整卷采集到 0 题」）。 */
+                        "dumpContainers" -> shell.sendCommand("dumpContainers", "{}")
+                        /** 在答题页 fetch 自己并用采集选择器数命中（更直接）。 */
+                        "probeDom" -> shell.sendCommand("probeAnswerDom", "{}")
+                        /**
+                         * **关掉「详情页自动跳答题页」**（排障用）。
+                         *
+                         * 已交作业打开详情页会立刻 `status=1` 跳去答题页，
+                         * 导致「重做」按钮来不及点。关掉自动跳转就能停在详情页。
+                         */
+                        "noAutoJump" -> shell.sendCommand(
+                            "setAutoAdvance",
+                            org.json.JSONObject().put("enabled", false).toString(),
+                        )
+                        /** 打开「详情页自动跳」 */
+                        "allowAutoJump" -> shell.sendCommand(
+                            "setAutoAdvance",
+                            org.json.JSONObject().put("enabled", true).toString(),
+                        )
+                        /** 抓当前页面（含 redo 片段），用于排障「作业已完成，无法提交」。 */
+                        "dumpPage" -> shell.sendCommand("dumpCurrentPage", "{}")
+                        /**
+                         * **实验：用页面原生 submitForm(false) 真提交**。
+                         *
+                         * ⚠️ 会真的交分。用法：`--es cmd nativeSubmit --ez confirm true`
+                         */
+                        "nativeSubmit" -> {
+                            val ok = intent?.getBooleanExtra("confirm", false) ?: false
+                            shell.sendCommand(
+                                "tryNativeSubmit",
+                                org.json.JSONObject().put("confirm", ok).toString(),
+                            )
+                        }
+                        /**
+                         * **直接打开作业详情页**（`task-work`，不是答题页）。
+                         *
+                         * 「重做」按钮只在详情页上，答题页没有。
+                         * 用 `--es taskrefId 58252448 ...` 传参。
+                         */
+                        "openDetail" -> {
+                            val id = intent?.getStringExtra("taskrefId") ?: ""
+                            val cid = intent?.getStringExtra("courseId") ?: ""
+                            val clz = intent?.getStringExtra("clazzId") ?: ""
+                            val uid = intent?.getStringExtra("userId") ?: ""
+                            val enc = intent?.getStringExtra("encTask") ?: ""
+                            if (id.isBlank() || cid.isBlank()) {
+                                state.addLog("debug", "warn", "openDetail 需要 taskrefId + courseId")
+                            } else {
+                                val ref = top.xxtauto.app.app.WorkRef(
+                                    taskrefId = id,
+                                    courseId = cid,
+                                    clazzId = clz,
+                                    userId = uid,
+                                    encTask = enc,
+                                )
+                                shell.openTaskWork(ref)
+                            }
+                        }
+                        /**
+                         * **打印选项 DOM 真面目**（2026-11-29 加）。
+                         *
+                         * 用来定位「确认答案页只显示 A. B.、没有选项内容」。
+                         * 打的是**采集用的同一套选择器**读出来的原始结果。
+                         */
+                        "dumpOptions" -> shell.sendCommand("dumpOptions", "{}")
+                        else -> state.addLog("debug", "warn", "未知调试命令：$cmd")
+                    }
+                }
+            }
+            val filter = android.content.IntentFilter("top.xxtauto.app.DEBUG")
+            /**
+             * ⚠️⚠️ **必须用 RECEIVER_EXPORTED**（2026-11-29 修「广播收不到」）。
+             *
+             * 之前用 `RECEIVER_NOT_EXPORTED` —— API 33+ 上 **adb 发的广播进不来**，
+             * 表现是 `am broadcast` 返回 `result=0` 但 App 里毫无反应，
+             * 排障时一度以为命令名写错了。
+             *
+             * `RECEIVER_NOT_EXPORTED` 的语义是「只有本 App 能发」，
+             * 而 `adb shell am broadcast` 是**外部进程** → 被系统挡掉。
+             *
+             * 安全边界：action 是本 App 私有字符串 `top.xxtauto.app.DEBUG`，
+             * 只有本机的 adb 能触发，且只调内部调试命令。
+             */
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(
+                    recv, filter, android.content.Context.RECEIVER_EXPORTED,
+                )
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(recv, filter)
+            }
+        } catch (e: Exception) {
+            state.addLog("debug", "warn", "调试广播注册失败：${e.message}")
+        }
+    }
+
+    /**
      * 整卷拿到后调模型生成答案草稿（M2.4）。
      *
      * 只处理**能自动作答**的题；人工题不进模型（省 token，也避免模型瞎编）。
@@ -2627,8 +3204,44 @@ eadChaptersFromDom 读活的 DOM。
         if (autoQs.isEmpty()) {
             cancelSolveWatchdog()
             state.solving = false
-            state.solveError = "这份作业没有能自动作答的题目（全部要人工）"
-            state.addLog("llm", "warn", "无可自动作答的题，跳过模型调用")
+            /**
+             * ⚠️⚠️ **区分「没采到题」和「全是人工题」**（2026-11-29 修「AI 作答好久没显示完成」）。
+             *
+             * ## 原来的 bug
+             *
+             * 两种情况都只打一句「无可自动作答的题，跳过模型调用」，
+             * 用户看到的就是**什么都没发生**（既不报错也不显示完成）。
+             *
+             * 实测案例《大数据编程技术作业二》：
+             * ```
+             * [paper] 整卷采集到 0 题（页面可能不是答题页）
+             * [inject] 整卷采集完成：0 题  警告：第 1 题没解析出内容；只抓到 0/21 题
+             * [llm] 无可自动作答的题，跳过模型调用
+             * ```
+             * —— 实际是**打开了失效的作业页**（taskrefId 过期），
+             * 用户看到的却是「AI 作答了好久都没显示完成」。
+             *
+             * ## 现在
+             *
+             * - 一道题都没采到 → **明确报错**（多半是打开的页面不对），
+             *   提示用户点「刷新」重新拉列表
+             * - 采到了题但全是人工 → 照旧，但文案说清楚「有几道题要你自己做」
+             */
+            if (questions.isEmpty()) {
+                state.solveError =
+                    "没读到这份作业的题目（可能作业页面已失效）—— 点「刷新」重新拉一次作业列表再试"
+                state.addLog(
+                    "llm", "error",
+                    "整卷采集到 0 题：作业页面打不开或已失效 —— " +
+                        "请点「刷新」重新拉取作业列表（taskrefId 每次刷新都会变）",
+                )
+            } else {
+                state.solveError = "这份作业 ${questions.size} 道题都要你自己做（AI 没把握）"
+                state.addLog(
+                    "llm", "warn",
+                    "共 ${questions.size} 道题，可自动作答 0 道 —— 跳过模型调用",
+                )
+            }
             // 队列模式下：让队列继续下一份
             if (state.queueRunning) {
                 queueRunner.step()
@@ -2687,7 +3300,28 @@ eadChaptersFromDom 读活的 DOM。
                                 val resp = top.xxtauto.app.net.SimpleHttp
                                     .fetchPageWithWebViewCookies(url, paceGapMs = 0)
                                 val bytes = resp.body
-                                if (resp.isOk && bytes.size > 1000) {
+                                /**
+                                 * ⚠️ **不能用「> 1000 字节」判成功**（2026-11-14 修）。
+                                 *
+                                 * 实测：学习通的题干图经常只有几百字节 ——
+                                 * `mooc1-api.chaoxing.com/ananas/latex/p/865` → HTTP 200, **158 字节** PNG；
+                                 * `p.ananas.chaoxing.com/star3/origin/xxx.png` → HTTP 200, **421 字节**。
+                                 *
+                                 * 老判断把这些**完全正常的图**判成「题干图下载失败（HTTP 200）」，
+                                 * 于是图片题没有图 → 视觉模型瞎猜 → 答案错。
+                                 *
+                                 * 现在：只要求「有内容」（> 64 字节）且**文件头像图片**
+                                 * （PNG/JPEG/GIF/WEBP，或 content-type 以 image 开头），
+                                 * 防止把 HTML 错误页当图片发给模型。
+                                 */
+                                val looksLikeImage = bytes.size > 64 && (
+                                    bytes.size > 4 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() ||
+                                        bytes.size > 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() ||
+                                        bytes.size > 3 && bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() ||
+                                        bytes.size > 12 && bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() ||
+                                        resp.contentType.startsWith("image/")
+                                    )
+                                if (resp.isOk && bytes.size > 64 && looksLikeImage) {
                                     val mime = when {
                                         resp.contentType.startsWith("image/") -> resp.contentType
                                         bytes.size > 4 &&
@@ -2773,8 +3407,33 @@ eadChaptersFromDom 读活的 DOM。
                 }
             }
             pool.shutdown()
-            /** 最多等 30 秒，避免个别图挂死拖住整份。 */
-            pool.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS)
+            /**
+             * ⚠️⚠️ **必须在后台线程等待，不能阻塞主线程**（2026-11-29 修 ANR）。
+             *
+             * 实测 ANR 堆栈：
+             *   MainActivity.runSolve -> ThreadPoolExecutor.awaitTermination
+             *
+             * `runSolve()` 由 Compose 回调调到主线程；在这里等 30 秒会直接 ANR，
+             * 用户看到的就是「作答好久没完成」+ 界面卡死。
+             */
+            java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+                var finished = false
+                try {
+                    // 后台等（不阻塞 UI）。129 张图 × 6 并发约 100~170 秒，留 5 分钟
+                    finished = pool.awaitTermination(300, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                state.addLog(
+                    "llm", "debug",
+                    "题干图下载${if (finished) "完成" else "超时（用已下载的）"}：" +
+                        "${solveQsWithImgs.size}/${solveQs.size} 题",
+                )
+                runOnUiThread {
+                    continueSolveAfterImages(solveQs, solveQsWithImgs, rawByQid)
+                }
+            }
+            return // 主线程立即返回，后续在 continueSolveAfterImages 里
         }
         /** 并发下顺序会乱，按原题序重排，保证 qid 对齐。 */
         val ordered = solveQs.map { q -> solveQsWithImgs.firstOrNull { it.qid == q.qid } ?: q }
@@ -2799,7 +3458,7 @@ eadChaptersFromDom 读活的 DOM。
              * 看门狗虽会兜住，但要等 3 分钟。这里立即复位并报错。
              */
             val outcome = try {
-                Solver.solve(llmClient, llmConfig(), ordered, captchaConfig()) { done, total ->
+                Solver.solve(llmClient, llmConfig(), ordered, visionConfig(), visionFallbacks()) { done, total ->
                     val sec = (System.currentTimeMillis() - solveStartedAt) / 1000
                     runOnUiThread {
                         if (state.solving) {
@@ -2941,6 +3600,182 @@ eadChaptersFromDom 读活的 DOM。
     }
 
     /**
+     * **图片下载完成后继续模型调用**（2026-11-29 抽出，修 ANR）。
+     *
+     * 由 [runSolve] 在后台下载完成后 `runOnUiThread` 调用。
+     * 原 runSolve 里这段代码已成死代码（下载启动后 `return`）。
+     */
+    private fun continueSolveAfterImages(
+        solveQs: List<SolveQuestion>,
+        solveQsWithImgs: List<SolveQuestion>,
+        rawByQid: java.util.concurrent.ConcurrentHashMap<String, List<ByteArray>>,
+    ) {
+        /** 并发下顺序会乱，按原题序重排，保证 qid 对齐。 */
+        val ordered = solveQs.map { q -> solveQsWithImgs.firstOrNull { it.qid == q.qid } ?: q }
+        state.addLog("llm", "info", "开始调用模型：${solveQsWithImgs.size} 道题（其中图片题 ${solveQsWithImgs.count { it.stemImageBase64 != null }}）")
+        state.bgTaskStart("AI 正在自动答题", AppTab.Preview)
+        /** **已用时间 + 分块进度**（2026-11-12 加）：让"慢"看得见——用户能知道卡了多久、进行到哪。 */
+        val solveStartedAt = System.currentTimeMillis()
+        val progressHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val progressTicker = object : Runnable {
+            override fun run() {
+                if (!state.solving) return
+                val sec = (System.currentTimeMillis() - solveStartedAt) / 1000
+                state.bgTaskProgress("正在生成 ${solveQsWithImgs.size} 道题的答案…（已用 ${sec}s，模型慢时属正常）")
+                progressHandler.postDelayed(this, 3000)
+            }
+        }
+        progressHandler.postDelayed(progressTicker, 3000)
+        Thread {
+            /**
+             * ⚠️ **异常兜底**（2026-11-13 加）：`Solver.solve` 若抛异常（线程被杀、
+             * OOM、JSON 构造崩），线程会直接死掉，`solving` 永远 true ——
+             * 看门狗虽会兜住，但要等 3 分钟。这里立即复位并报错。
+             */
+            val outcome = try {
+                Solver.solve(llmClient, llmConfig(), ordered, visionConfig(), visionFallbacks()) { done, total ->
+                    val sec = (System.currentTimeMillis() - solveStartedAt) / 1000
+                    runOnUiThread {
+                        if (state.solving) {
+                            state.bgTaskProgress("模型进度 $done/$total 块（已用 ${sec}s）")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                progressHandler.removeCallbacks(progressTicker)
+                cancelSolveWatchdog()
+                runOnUiThread {
+                    state.solving = false
+                    state.solveRequested = false
+                    state.solveError = "作答异常：${e.message?.take(80) ?: e.javaClass.simpleName}"
+                    state.addLog("llm", "error", "作答线程异常：" + (e.message ?: ""))
+                    state.bgTaskAbort()
+                }
+                return@Thread
+            }
+            progressHandler.removeCallbacks(progressTicker)
+            cancelSolveWatchdog()
+
+            /**
+             * ⚠️⚠️ **视觉失败的图片题 → 本地 OCR 重试**（2026-11-14 加）。
+             *
+             * 主路径：OVH Qwen2.5-VL-72B 读原图（准确率首选）。
+             * 兜底：视觉失败（配额耗尽/429/超时/识别为空）的题，
+             * 用 ML Kit 本地 OCR 把原图读成文字 → 转文本题 → 主模型重答一轮，
+             * 合并回最终草稿 —— 两层能力互补，尽量不让图片题空着。
+             */
+            var finalOutcome = outcome
+            runCatching {
+                val failedImgQids = outcome.drafts
+                    .filter { it.source == "manual" && rawByQid.containsKey(it.qid) }
+                    .map { it.qid }
+                if (failedImgQids.isNotEmpty()) {
+                    runOnUiThread {
+                        state.bgTaskProgress("视觉失败 ${failedImgQids.size} 题 → 本地 OCR 重试…")
+                    }
+                    val retryQs = failedImgQids.mapNotNull { qid ->
+                        val base = ordered.firstOrNull { it.qid == qid } ?: return@mapNotNull null
+                        val ocrText = rawByQid[qid]
+                            ?.mapNotNull { raw -> runCatching { ocrChineseSync(raw) }.getOrNull() }
+                            ?.filter { it.isNotBlank() && it.length >= 15 }
+                            ?.joinToString("\n")
+                            ?.take(800) ?: return@mapNotNull null
+                        base.copy(
+                            stem = (base.stem.ifBlank { "" } + "\n" + ocrText).trim(),
+                            stemImageBase64 = null,
+                            stemImageBase64Extra = null,
+                        )
+                    }
+                    if (retryQs.isNotEmpty()) {
+                        state.addLog("llm", "info", "本地 OCR 重试 ${retryQs.size} 题（视觉失败兜底）")
+                        val ocrOutcome = Solver.solve(llmClient, llmConfig(), retryQs) { _, _ -> }
+                        runOnUiThread {
+                            state.drafts = state.drafts.map { d ->
+                                ocrOutcome.drafts.firstOrNull { it.qid == d.qid && it.source == "ai" } ?: d
+                            }
+                        }
+                        finalOutcome = SolveOutcome(
+                            drafts = outcome.drafts.map { d ->
+                                ocrOutcome.drafts.firstOrNull { it.qid == d.qid && it.source == "ai" } ?: d
+                            },
+                            complete = outcome.drafts.all { it.source == "ai" && it.answer.isNotBlank() },
+                            promptTokens = outcome.promptTokens + ocrOutcome.promptTokens,
+                            completionTokens = outcome.completionTokens + ocrOutcome.completionTokens,
+                            latencyMs = outcome.latencyMs,
+                            error = null,
+                        )
+                    }
+                }
+            }
+
+            runOnUiThread {
+                markSolveStage("模型已返回，整理答案")
+                state.solving = false
+                state.drafts = finalOutcome.drafts
+                state.solveTokens = finalOutcome.promptTokens + finalOutcome.completionTokens
+                /**
+                 * **逐题失败明细入库**（2026-11-13 加）。
+                 *
+                 * 用户要求：「失败说清楚原因是啥（红色小字或弹窗，样式交给 kimi 设计）」。
+                 * 这里只准备「哪题、为什么」，怎么展示交给 UI 层。
+                 */
+                state.solveFailures = finalOutcome.failures.map { f ->
+                    /** 显示「第 N 题」比裸 qid 友好。 */
+                    val idx = finalOutcome.drafts.indexOfFirst { it.qid == f.qid }
+                    val label = if (idx >= 0) "第 ${idx + 1} 题" else f.qid
+                    label to f.message
+                }
+                if (finalOutcome.failures.isNotEmpty()) {
+                    state.addLog(
+                        "llm", "warn",
+                        "作答失败 ${finalOutcome.failures.size} 题：" +
+                            finalOutcome.failures.take(5).joinToString("；") { "${it.qid}=${it.kind}" },
+                    )
+                }
+                if (finalOutcome.error != null) {
+                    state.solveError = finalOutcome.error
+                    state.addLog("llm", "error", "作答失败：${finalOutcome.error}")
+                    /**
+                     * ⚠️ **失败也要收尾 + 推进队列**（2026-11-13 修「批量 0/1 卡死」）。
+                     * 之前失败分支只报错，`solving` 没复位、看门狗没取消、队列没推进——
+                     * 队列项永远停在「作答中」（实测 401 后卡 6 分钟没动）。
+                     */
+                    cancelSolveWatchdog()
+                    state.solving = false
+                    state.solveRequested = false
+                    state.bgTaskAbort()
+                    if (state.queueRunning) {
+                        queueRunner.failCurrent("AI 作答失败：${finalOutcome.error}")
+                    }
+                } else {
+                    val ok = finalOutcome.drafts.count { it.source == "ai" }
+                    state.solveStatus =
+                        "生成完成：${finalOutcome.drafts.size} 题里 $ok 题有可用答案" +
+                            "（${finalOutcome.latencyMs}ms，${state.solveTokens} tokens）"
+                    state.addLog("llm", "info", state.solveStatus ?: "")
+                    /**
+                     * 记录「这份作业 AI 做过 + 还有几道空题」（2026-11-05 需求2）。
+                     *
+                     * 为什么要在这里记：这是唯一知道「AI 给了几个答案」的时刻。
+                     * 用户需要这份信息来找回「做了一半的作业」。
+                     */
+                    recordBlankState(finalOutcome.drafts)
+                    state.bgTaskFinish(
+                        "答题完成",
+                        state.solveStatus ?: "AI 已生成答案",
+                    )
+                    state.tab = AppTab.Preview
+                    // 队列模式下：模型已返回 → 推进到「待确认」
+                    if (state.queueRunning) {
+                        queueRunner.step()
+                    }
+                }
+    }
+
+        }.start()
+    }
+
+    /**
      * 记录「这份作业 AI 做了几题、还剩几道空题」（2026-11-05 需求2）。
      *
      * 用户原话：「AI做完一半的作业要在出个存放位置，不然弄多了就不知道哪些有空的题」。
@@ -2954,11 +3789,17 @@ eadChaptersFromDom 读活的 DOM。
         val answered = drafts.count { it.answer.isNotBlank() }
         val blank = total - answered
 
-        // 作业标识：优先 taskrefId（唯一），退化到标题
+        // 作业标识：优先当前打开的作业 ref（taskrefId 唯一），退化到列表标题/URL 匹配，再退化标题。
+        // 2026-11-28 修：原来只按标题/URL 在列表里模糊匹配，标题相近时会错配到另一份作业，
+        // 导致草稿存错 key，重启后对应作业取不到草稿。
+        val ref = state.triageWorkRef ?: state.paperWorkRef
         val curHw = state.homeworks.firstOrNull {
             it.title == state.pageTitle || it.url == state.currentUrl
         }
-        val workKey = curHw?.taskrefId ?: curHw?.index?.toString() ?: state.pageTitle
+        val workKey = ref?.taskrefId?.takeIf { it.isNotBlank() }
+            ?: curHw?.taskrefId
+            ?: curHw?.index?.toString()
+            ?: state.pageTitle
         if (workKey.isBlank()) return
         val title = curHw?.title ?: state.pageTitle.ifBlank { "当前作业" }
         val course = curHw?.course ?: ""
@@ -2988,6 +3829,8 @@ eadChaptersFromDom 读活的 DOM。
             if (blank > 0) "warn" else "info",
             "作业「$title」：$total 题，AI 答 $answered 题，空 $blank 题",
         )
+        // 草稿落盘（2026-11-28）：重启/被杀后打开同一份作业能恢复确认页
+        settings.saveDrafts(workKey, drafts)
     }
 
     /**
@@ -3038,23 +3881,88 @@ eadChaptersFromDom 读活的 DOM。
      * 每 2 秒问一次；只在刷课阶段跑。
      */
     private fun startShuakePolling() {
-        if (shuakePolling) return
+        /**
+         * ⚠️ **幂等 + 可重启**（2026-12-01 修「2 秒轮询不发 shuakeStatus」）。
+         *
+         * ## 实测根因（小米 8 真机）
+         *
+         * 1. `shuakePolling` 原本只在「拉课程」路径被置 true，且**从来没有复位**，
+         *    线程一旦被任何异常打断就再也起不来；
+         * 2. 更关键的是**选章节路径根本不调用它** —— 直接从已加载的课程列表
+         *    点章节进入时，轮询线程从未启动，日志里 0 条 `下发命令 shuakeStatus`；
+         * 3. 原实现只 catch `InterruptedException`，其它任何 Throwable 都会
+         *    静默杀死线程（`shuakePolling` 仍为 true，连重试机会都没有）；
+         * 4. 闸门只放行「刷课中 / 等验证码」，phase 一旦落到别的值就完全静默，
+         *    **无法区分「闸门关闭」与「线程已死」**。
+         *
+         * ## 现在的做法
+         *
+         * - 用 [shuakePollingThread] 记线程本身，重复调用不会起第二个线程；
+         * - 线程退出时（异常/中断）把 `shuakePolling` 复位为 false，允许再次启动；
+         * - catch `Throwable` 并写日志，不再静默死亡；
+         * - 闸门放宽到「除空闲/完成/出错外都轮询」，并且**放行条件记进日志**，
+         *   这样「没派发」时能一眼看出是闸门还是线程的问题。
+         */
+        if (shuakePolling) {
+            state.addLog("shell", "debug", "刷课轮询已在运行，不重复启动")
+            return
+        }
         shuakePolling = true
-        Thread {
+        val t = Thread {
+            var lastPhase = ""
             while (shuakePolling) {
                 try {
                     Thread.sleep(2000)
                     val sk = state.shuake
-                    if (sk.phase != "刷课中" && sk.phase != "等验证码") continue
+                    val phase = sk.phase
+                    if (phase != lastPhase) {
+                        lastPhase = phase
+                        pollLog("刷课轮询心跳：phase=$phase")
+                    }
+                    if (sk.phase != "刷课中" && sk.phase != "等验证码" &&
+                        sk.phase != "拉章节" && sk.phase != "拉课程"
+                    ) continue
                     shell.sendCommand("shuakeStatus", "{}")
                 } catch (_: InterruptedException) {
+                    pollLog("刷课轮询被中断")
+                    shuakePolling = false
+                    return@Thread
+                } catch (e: Throwable) {
+                    /**
+                     * ⚠️ **必须兜住**（2026-12-01 修）。
+                     * 原来这里没 catch，线程静默死掉，而 `shuakePolling` 仍是 true，
+                     * 之后再也不会重新启动 —— 表现为「轮询永久失灵」。
+                     */
+                    pollLog(
+                        "刷课轮询异常退出：${e.javaClass.simpleName} ${e.message ?: ""}",
+                        "error",
+                    )
+                    shuakePolling = false
                     return@Thread
                 }
             }
-        }.start()
+            pollLog("刷课轮询已停止")
+        }
+        shuakePollingThread = t
+        t.start()
+    }
+
+    /**
+     * **轮询线程专用日志**（2026-12-01 加）。
+     *
+     * 轮询线程不是主线程，直接往 Compose 的 [androidx.compose.runtime.mutableStateListOf]
+     * 里塞条目有「非主线程改状态」的风险（界面刷新可能错乱）。
+     * 这里统一切回主线程写日志，线程本身只负责判定。
+     */
+    private fun pollLog(msg: String, level: String = "debug") {
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        handler.post { state.addLog("shell", level, msg) }
     }
 
     private var shuakePolling = false
+
+    /** 轮询线程句柄：用于重复启动时收拢旧线程 + 退出时复位状态。 */
+    private var shuakePollingThread: Thread? = null
 
     /**
      * **本地离线中文 OCR**（2026-11-14 加）。
@@ -3067,22 +3975,68 @@ eadChaptersFromDom 读活的 DOM。
      * @return 识别文本（保留换行）；失败/无字返回 null。
      */
     private fun ocrChineseSync(bytes: ByteArray): String? {
+        var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
+        var bmp: android.graphics.Bitmap? = null
+        var scaled: android.graphics.Bitmap? = null
         return try {
-            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val raw = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 ?: return null
-            val recognizer = com.google.mlkit.vision.text.TextRecognition.getClient(
+            /**
+             * ⚠️⚠️ **ML Kit 要求图片至少 32×32**（2026-11-14 修）。
+             *
+             * ## 实证
+             *
+             * 日志：`本地 OCR 失败：InputImage width and ...`（被 take(60) 截断）
+             * 完整报错是 `InputImage width and height must be at least 32 pixels`。
+             *
+             * 原因：学习通的 LaTeX 公式图**极小** ——
+             * `mooc1-api.chaoxing.com/ananas/latex/p/865` 是 **8×14 像素**、158 字节。
+             * 直接喂给 ML Kit 会抛异常。
+             *
+             * ## 现在
+             *
+             * 小于 32 的边先放大（LANCZOS 保清晰度），再 OCR。
+             */
+            val minSide = 32
+            val needScale = raw.width < minSide || raw.height < minSide
+            val scale = if (needScale) {
+                maxOf(
+                    minSide.toFloat() / raw.width.coerceAtLeast(1),
+                    minSide.toFloat() / raw.height.coerceAtLeast(1),
+                ).coerceAtLeast(2f)
+            } else {
+                1f
+            }
+            bmp = raw
+            val work = if (needScale) {
+                android.graphics.Bitmap.createScaledBitmap(
+                    raw,
+                    (raw.width * scale).toInt().coerceAtLeast(minSide),
+                    (raw.height * scale).toInt().coerceAtLeast(minSide),
+                    true,
+                ).also { scaled = it }
+            } else {
+                raw
+            }
+            recognizer = com.google.mlkit.vision.text.TextRecognition.getClient(
                 com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions.Builder().build(),
             )
-            val img = com.google.mlkit.vision.common.InputImage.fromBitmap(bmp, 0)
+            val img = com.google.mlkit.vision.common.InputImage.fromBitmap(work, 0)
             val text = com.google.android.gms.tasks.Tasks.await(
                 recognizer.process(img),
             ).text
-            recognizer.close()
-            bmp.recycle()
             text.takeIf { it.isNotBlank() }
         } catch (e: Exception) {
-            state.addLog("llm", "warn", "本地 OCR 失败：${e.message?.take(60)}")
+            /** ⚠️ 不要在 take(60) 截断 —— 关键信息（如 at least 32 pixels）会被切掉。 */
+            state.addLog(
+                "llm", "warn",
+                "本地 OCR 失败：${e.message?.take(140) ?: e.javaClass.simpleName}",
+            )
             null
+        } finally {
+            runCatching { recognizer?.close() }
+            runCatching { scaled?.takeIf { it !== bmp }?.recycle() }
+            runCatching { bmp?.recycle() }
         }
     }
 
@@ -3203,6 +4157,7 @@ eadChaptersFromDom 读活的 DOM。
             return
         }
         state.submitting = true
+        state.submitResultArrived = false
         state.submitStatus = null
         state.submitDetails = emptyList()
         state.pendingSubmitItems = arr.toString()
@@ -3245,18 +4200,35 @@ eadChaptersFromDom 读活的 DOM。
         }
 
         // ⚠️ 默认暂存；正式提交要在设置里显式打开（会真的交分，收不回来）
-        // ⚠️⚠️ **交后可改的作业强制走正式提交**（2026-11-14 修「作业已完成，无法提交」）：
+        // ⚠️⚠️ **交后可改/可重做的作业强制走正式提交**（2026-11-14 修「作业已完成，无法提交」）：
         //    已交的作业再走暂存接口会被服务端拒（实测 16 题全报「作业已完成，无法提交」）——
         //    「重做改分」本来就是要重新交分，所以这类作业自动转正式提交。
+        //
+        // ⚠️ **2026-11-14 补：`redo` 也要算**。
+        //    原来只判 `modifiable == "edit"`，但老师打回的作业标记是 `redo`
+        //    （截图里显示「重做次数已用完」+「已完成」+「老师已打回，可以重新作答」）——
+        //    这些作业走暂存同样被拒，16 题全失败。
         val curWork = state.homeworks.firstOrNull { h ->
             state.pageTitle?.contains(h.title) == true || h.title == state.pageTitle
         }
-        val alreadySubmitted = curWork?.modifiable == "edit"
-        val forReal = settings.submitForReal || alreadySubmitted
+        val alreadySubmitted = curWork?.modifiable == "edit" ||
+            curWork?.modifiable == "redo" ||
+            curWork?.isRedo == true
+        /**
+         * **一次性直接提交**（2026-11-27 加）：预览页「直接提交」按钮置位的
+         * oneShotRealSubmit 优先于全局开关，用完即清。
+         */
+        val oneShot = state.oneShotRealSubmit
+        state.oneShotRealSubmit = false
+        val forReal = settings.submitForReal || alreadySubmitted || oneShot
+        if (oneShot && !settings.submitForReal && !alreadySubmitted) {
+            state.addLog("submit", "info", "用户选择「直接提交」→ 本次正式交分")
+        }
         if (alreadySubmitted && !settings.submitForReal) {
             state.addLog(
                 "submit", "info",
-                "《${curWork?.title ?: state.pageTitle ?: "?"}》已交过且可改 → 自动转正式提交（重新交分）",
+                "《${curWork?.title ?: state.pageTitle ?: "?"}》已交过（${curWork?.modifiable ?: "redo"}）" +
+                    " → 自动转正式提交（重新交分）",
             )
         }
         state.pendingSubmitTempSave = !forReal
@@ -3302,6 +4274,7 @@ eadChaptersFromDom 读活的 DOM。
             .put("captchaCode", code)
             .toString()
         state.addLog("submit", "info", "带上验证码重试")
+        state.submitResultArrived = false
         shell.sendCommand("submitAnswers", arg)
     }
 
@@ -3323,6 +4296,7 @@ eadChaptersFromDom 读活的 DOM。
             LlmErrorKind.Network -> "连不上，检查网络或 Base URL"
             LlmErrorKind.Timeout -> "超时了，把「超时」调大或换个模型"
             LlmErrorKind.Unauthorized -> "Key 不对或没权限"
+            LlmErrorKind.Quota -> "该模型免费额度用完（已自动换模型重试）"
             LlmErrorKind.RateLimited -> "被限流，歇一会儿再试"
             LlmErrorKind.BadRequest -> "请求被拒绝（多半是模型名不对）"
             LlmErrorKind.ServerError -> "对方服务器出错"

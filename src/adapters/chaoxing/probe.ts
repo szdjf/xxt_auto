@@ -26,6 +26,8 @@ function triageOne(q: AnswerPageQuestion) {
     options: q.options,
     blanks: q.blanks,
     hasImage: q.hasImage,
+    /** ⚠️ 必须传 stemImages：缺了 hasImgs 恒为 false，带图选择题会跌到「有图但没取到地址」人工分支。 */
+    stemImages: q.stemImages,
     score: q.score,
   });
 }

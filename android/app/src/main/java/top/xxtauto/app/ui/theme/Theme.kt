@@ -44,6 +44,12 @@ data class XxtStateColors(
     val divider: Color,
     val textPrimary: Color,
     val textSecondary: Color,
+    /** 第三级文字（2026-11-28 加）：已完成项 / 辅助说明，比次级更浅。 */
+    val textTertiary: Color,
+    /** 已完成徽标底（淡绿灰，2026-11-28 加）。 */
+    val doneBadgeBg: Color,
+    /** 进度条底槽（2026-11-28 加）。 */
+    val progressTrack: Color,
     /** 输入框填充底（浅粉）。 */
     val inputFill: Color,
     val logDebug: Color,
@@ -70,6 +76,9 @@ private val LightStateColors = XxtStateColors(
     divider = DividerLight,
     textPrimary = TextPrimaryLight,
     textSecondary = TextSecondaryLight,
+    textTertiary = TextTertiaryLight,
+    doneBadgeBg = DoneBadgeBgLight,
+    progressTrack = ProgressTrackLight,
     inputFill = InputFillLight,
     logDebug = LogDebugLight,
     logInfo = LogInfoLight,
@@ -95,6 +104,9 @@ private val DarkStateColors = XxtStateColors(
     divider = DividerDark,
     textPrimary = TextPrimaryDark,
     textSecondary = TextSecondaryDark,
+    textTertiary = TextTertiaryDark,
+    doneBadgeBg = DoneBadgeBgDark,
+    progressTrack = ProgressTrackDark,
     inputFill = InputFillDark,
     logDebug = LogDebugDark,
     logInfo = LogInfoDark,

@@ -32,6 +32,26 @@ export interface SpeedState {
   effRate?: number;
   /** 文档类任务（无 video，靠翻页）。 */
   isDocument: boolean;
+  /**
+   * **文档类阅读进度 0–100**（2026-12-01 加，修「文档类没有进度提醒」）。
+   * 视频类恒为 0；跨域隔离帧读不到高度时为 -1（UI 显示"阅读中"但不显示百分比）。
+   */
+  docProgress: number;
+  /** 本节是否已完成（视频播完 / 文档读完 / 阅读器标了 finished）。 */
+  sectionDone: boolean;
+}
+
+/**
+ * **文档阅读进度**（2026-12-01 加）。
+ * 返回 0–100；跨域/无容器返回 -1；已到底返回 100。
+ */
+export function documentProgress(doc: Document): number {
+  if (findCrossOriginFrame(doc)) return -1;
+  const scroller = docScroller(doc);
+  if (!scroller) return -1;
+  const max = scroller.scrollHeight - scroller.clientHeight;
+  if (max <= 2) return docFinished(doc) ? 100 : -1;
+  return Math.max(0, Math.min(100, Math.round((scroller.scrollTop / max) * 100)));
 }
 
 // ── 实测有效倍速（2026-11-12）────────────────────────────────
@@ -90,6 +110,67 @@ function allDocs(doc: Document, depth = 0): Document[] {
     }
   }
   return out;
+}
+
+/** 同源读不到、但 contentWindow 还在的嵌套帧（跨域隔离阅读器）。 */
+export function hasCrossOriginFrame(doc: Document): boolean {
+  return findCrossOriginFrame(doc) != null
+}
+
+/**
+ * **找到第一个「跨域、同源读不到 contentDocument」的嵌套帧**（2026-11-28 加）。
+ *
+ * 学习通 PDF 图片阅读器把页面图放在 `#panView` 帧里；该帧被浏览器按
+ * 跨域 / origin-keyed 隔离，注入脚本 `contentDocument` 拿不到、读不到
+ * scrollHeight/scrollTop，但 `contentWindow` 的 `scrollBy/scrollTo` 仍是
+ * 跨域安全可用的方法。返回这一帧供滚动兜底。
+ */
+function findCrossOriginFrame(doc: Document, depth = 0): HTMLIFrameElement | null {
+  if (depth > 4) return null;
+  let frames: HTMLIFrameElement[] = [];
+  try {
+    frames = Array.from(doc.querySelectorAll("iframe")) as HTMLIFrameElement[];
+  } catch {
+    return null;
+  }
+  for (const f of frames) {
+    let accessible = false;
+    try {
+      accessible = !!f.contentDocument;
+    } catch {
+      accessible = false;
+    }
+    if (!accessible) {
+      if (f.contentWindow) return f;
+    } else {
+      const inner = findCrossOriginFrame(f.contentDocument as Document, depth + 1);
+      if (inner) return inner;
+    }
+  }
+  return null;
+}
+
+/**
+ * **阅读器自身已上报完成**（2026-11-28 加）。
+ *
+ * 模块 `finishJob()` 成功后 `greenligth()` 会给模块 iframe 的父容器加
+ * `.ans-job-finished` 类（documentJob.js）。这是阅读器自己走完阅读流程
+ * 后的合法完成标记，不是我们伪造进度。扫所有同源文档 + 顶层容器。
+ */
+export function docFinished(doc: Document): boolean {
+  for (const d of allDocs(doc)) {
+    try {
+      if (d.querySelector(".ans-job-finished")) return true;
+    } catch {
+      /* 单层坏掉不影响其它层 */
+    }
+  }
+  try {
+    if (doc.querySelector(".ans-job-finished")) return true;
+  } catch {
+    /* ignore */
+  }
+  return false;
 }
 
 /** 在 document 及其所有同源 iframe 里查 CSS 选择器。 */
@@ -257,6 +338,14 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
     duration: f && Number.isFinite(f.duration) ? Math.round(f.duration) : 0,
     effRate: sampleEffectiveRate(f, playing),
     isDocument: vs.length === 0,
+    docProgress: vs.length === 0 ? documentProgress(doc) : 0,
+    /** 只有真播完（ended 或进度≥99% 且时长>5s 的片尾）才算完成，短视频不误判。 */
+    sectionDone:
+      (vs.length > 0 && !!f && (
+        f.ended ||
+        (Number.isFinite(f.duration) && f.duration > 5 && f.currentTime >= f.duration - 1)
+      )) ||
+      (vs.length === 0 && (docFinished(doc) || (documentProgress(doc) >= 100))),
   };
 }
 
@@ -265,6 +354,7 @@ export function readSpeed(doc: Document): SpeedState {
   const vs = videos(doc);
   const first = vs[0];
   const playing = vs.some((v) => !v.paused && !v.ended && v.readyState > 0);
+  const dp = vs.length === 0 ? documentProgress(doc) : 0;
   return {
     rate: first ? first.playbackRate : 1,
     hasControl: queryAllDeep(doc, ".speedList [rate]").length > 0,
@@ -274,6 +364,13 @@ export function readSpeed(doc: Document): SpeedState {
     duration: first && Number.isFinite(first.duration) ? Math.round(first.duration) : 0,
     effRate: sampleEffectiveRate(first, playing),
     isDocument: vs.length === 0,
+    docProgress: dp,
+    sectionDone:
+      (vs.length > 0 && !!first && (
+        first.ended ||
+        (Number.isFinite(first.duration) && first.duration > 5 && first.currentTime >= first.duration - 1)
+      )) ||
+      (vs.length === 0 && (docFinished(doc) || dp >= 100)),
   };
 }
 
@@ -294,6 +391,40 @@ export function ensurePlaying(doc: Document): boolean {
   let any = false;
   for (const v of vs) {
     try {
+      /**
+       * ⚠️ **元数据没加载时 `play()` 是空操作**（2026-12-02 真机实测）。
+       *
+       * 《大学体育5》1.3 的视频初始 `readyState=0 / duration=0 / preload="none"`，
+       * 此时 `play()` 既不 resolve 也不 reject，`currentTime` 永远停在 0
+       * —— 界面上看就是「已暂停 6:00 / 0:00（0%）」点了没反应。
+       *
+       * 手动补 `preload="auto"` + `load()` 后，元数据几秒内到齐（`readyState` 到 4），
+       * 再 `play()` 立刻正常推进。
+       *
+       * ⚠️ 关键是 **load() 之后不能立刻 play()**：元数据是异步下载的，
+       * 同一次同步调用里 `play()` 必然落空，而轮询只发 `shuakeStatus` **不会重试 play**
+       * → 一次点击不成，就永远卡在 0%。所以必须挂 `loadedmetadata` 回调，
+       * 等元数据到了自己补一次 `play()`，让**一次点击就能自愈**。
+       *
+       * 只在 `readyState < 1`（还没元数据）时才 load，避免打断正在播放的视频。
+       */
+      if (v.readyState < 1) {
+        try {
+          v.preload = "auto";
+          const kick = (): void => {
+            try {
+              v.muted = true;
+              const pp = v.play();
+              if (pp && typeof (pp as Promise<void>).catch === "function") {
+                (pp as Promise<void>).catch(() => { /* 仍可能被拒，下面轮询会再试 */ });
+              }
+            } catch { /* ignore */ }
+          };
+          /** `once` 保证只补一次，播起来后不再重复调用。 */
+          v.addEventListener("loadedmetadata", kick, { once: true });
+          v.load();
+        } catch { /* ignore */ }
+      }
       if (v.paused) {
         /** 静音是 WebView 允许自动播放的前提；不动 volume（用户后续可自己调）。 */
         try { v.muted = true; } catch { /* ignore */ }
@@ -377,13 +508,144 @@ export function clickNext(doc: Document): boolean {
 }
 
 /**
- * 文档类任务：往下滚（等价于人工往下读）。
- * 返回是否滚了。
+ * **找文档真正的滚动容器**（2026-11-27 重写）。
+ *
+ * 旧版只滚顶层 document 的 `#content/.content/...`，但学习通的文档阅读器
+ * 在 **iframe**（ananas/modules/doc、pdf 模块）里 —— 顶层根本滚不动，
+ * 任务点永远不完成。现在递归扫所有同源文档，挑「可滚动且内容最长」的容器。
  */
-export function scrollDocument(doc: Document, ratio = 0.9): boolean {
-  const scroller =
-    doc.querySelector("#content, .content, .document, .doc-content") ?? doc.scrollingElement ?? doc.body;
-  const before = scroller.scrollTop;
-  scroller.scrollTop = Math.round(scroller.scrollHeight * ratio);
-  return scroller.scrollTop !== before;
+function docScroller(doc: Document): Element | null {
+  let best: Element | null = null;
+  let bestH = 0;
+  // 先找真正的内层内容容器；HTML/BODY 只在找不到内层时兜底，
+  // 避免把模块外层那点微小溢出误当成滚动容器（PDF 阅读器的真内容在嵌套帧里）。
+  for (const d of allDocs(doc)) {
+    try {
+      const inner = Array.from(
+        d.querySelectorAll(
+          "#content, .content, .document, .doc-content, .pdf-container, " +
+            "[class*=reader], [class*=scroll], [class*=doc-], [class*=pdf]",
+        ),
+      );
+      for (const el of inner) {
+        if (!el) continue;
+        if (el.scrollHeight > el.clientHeight + 30 && el.scrollHeight > bestH) {
+          best = el;
+          bestH = el.scrollHeight;
+        }
+      }
+      if (best) continue;
+      const fallbacks: (Element | null)[] = [d.scrollingElement, d.body];
+      for (const el of fallbacks) {
+        if (!el) continue;
+        if (el.scrollHeight > el.clientHeight + 30 && el.scrollHeight > bestH) {
+          best = el;
+          bestH = el.scrollHeight;
+        }
+      }
+    } catch {
+      /* 单层坏掉不影响其它层 */
+    }
+  }
+  return best;
+}
+
+/**
+ * 文档类任务：**渐进式**往下滚（等价于人工一屏一屏往下读）。
+ *
+ * ⚠️ **不能一步跳到底**（2026-11-27 修）：学习通文档任务点要求
+ * **从头滑动到尾**才算完成（阅读器按滚动经过的区域记阅读进度），
+ * 旧版一次跳到 90% 位置，中间内容没经过 → 任务点一直不完成。
+ * 现在每次调用滚约 0.7 屏（autoTick 3 秒一轮 ≈ 人工阅读节奏），
+ * 并派发 scroll 事件让阅读器的监听器感知到。
+ *
+ * 返回是否真的滚了。
+ */
+export function scrollDocument(doc: Document, _ratio = 0.9): boolean {
+  const scroller = docScroller(doc);
+  if (scroller) {
+    const before = scroller.scrollTop;
+    const max = scroller.scrollHeight - scroller.clientHeight;
+    if (before >= max - 2) return false; // 已到底
+    const step = Math.max(200, Math.round(scroller.clientHeight * 0.7));
+    scroller.scrollTop = Math.min(before + step, max);
+    try {
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    } catch {
+      /* ignore */
+    }
+    return scroller.scrollTop !== before;
+  }
+  // 同源找不到内容容器：可能是 PDF 图片阅读器，真内容在跨域嵌套帧（#panView）。
+  // 同源读不到它的高度，但 contentWindow.scrollBy 跨域安全可用，逐轮往下推。
+  const frame = findCrossOriginFrame(doc);
+  if (frame && frame.contentWindow) {
+    try {
+      const step = Math.max(200, Math.round(frame.clientHeight * 0.7));
+      frame.contentWindow.scrollBy(0, step);
+      return true;
+    } catch {
+      /* 跨域仍被拦 */
+    }
+  }
+  return false;
+}
+
+/**
+ * **文档是否已滚到底**（2026-11-27 加，2026-11-28 修）。
+ * 到底后 autoTick 才能把这一节当「读完」去切下一节。
+ *
+ * ⚠️ 存在跨域嵌套帧时，内部滚动高度读不到，**不能**判到底（否则会像旧版
+ * 那样第一轮就误判完成、跳过没读完的 PDF）。是否完成改由 `docFinished()`
+ * 读阅读器自己加的 `.ans-job-finished` 标记来定。
+ */
+export function docBottomReached(doc: Document): boolean {
+  if (findCrossOriginFrame(doc)) return false;
+  const scroller = docScroller(doc);
+  if (!scroller) return true;
+  return scroller.scrollTop >= scroller.scrollHeight - scroller.clientHeight - 2;
+}
+
+/**
+ * **翻页式阅读器点「下一页/下一屏」**（2026-11-27 加）。
+ *
+ * PPT 类文档模块不是滚动而是翻页。滚到底（或没有滚动容器）时
+ * 找页面自己的下一页按钮点一下 —— 仍是人工等价操作。
+ * 返回是否点了。
+ */
+export function clickDocNextPage(doc: Document): boolean {
+  const sels = [
+    '[class*=nextPage]', '[class*=next-page]', '[title*="下一页"]',
+    '[aria-label*="下一页"]', '[class*=downPage]', '[class*=pageDown]',
+  ];
+  for (const sel of sels) {
+    for (const el of queryAllDeep(doc, sel)) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      try {
+        (el as HTMLElement).click();
+        return true;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  // 按直接文本找「下一页」
+  for (const el of queryAllDeep(doc, "a, button, span, div")) {
+    const own = Array.from(el.childNodes)
+      .filter((n) => n.nodeType === 3)
+      .map((n) => n.textContent ?? "")
+      .join("")
+      .trim();
+    if (own !== "下一页" && own !== "下一屏") continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    try {
+      (el as HTMLElement).click();
+      return true;
+    } catch {
+      /* ignore */
+    }
+  }
+  return false;
 }

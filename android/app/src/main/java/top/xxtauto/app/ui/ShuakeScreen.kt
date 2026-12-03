@@ -1,15 +1,20 @@
+@file:OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+
 package top.xxtauto.app.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,11 +32,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -54,6 +61,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import top.xxtauto.app.R
+import top.xxtauto.app.shuake.CourseArchiveAction
 import top.xxtauto.app.shuake.ShuakeChapter
 import top.xxtauto.app.shuake.ShuakeCourse
 import top.xxtauto.app.shuake.ShuakeMode
@@ -79,13 +87,28 @@ fun ShuakeScreen(
     onLoadTasks: (verifyCode: String) -> Unit,
     onSetSpeed: (Int) -> Unit,
     onPlay: () -> Unit,
+    /** 真正的暂停（2026-12-01）：按"暂停本节"时调用，不是再发一次 play。 */
+    onPause: () -> Unit = {},
     onNext: () -> Unit,
     onToggleAuto: (Boolean) -> Unit,
     /** 打开网页让用户自己点课程（抓 enc 用）。 */
     onOpenWebToLearn: () -> Unit,
     /** **返回章节列表**（2026-11-07 加，问题④）。 */
     onBackToChapters: () -> Unit = {},
+    /**
+     * **长按一门课 → 归档/取消归档**（2026-12-01 加，需求二 / 需求三）。
+     * 主列表和两个归档区里的课都走这同一个回调。
+     */
+    onArchiveCourse: (ShuakeCourse, CourseArchiveAction) -> Unit,
+    /** 长按提示条被用掉（首次长按触发 / 点「知道了」）。 */
+    onDismissLongPressHint: () -> Unit,
 ) {
+    /**
+     * **长按动作菜单的目标**（2026-12-01 加）。
+     * 存「课 + 当前分区」，菜单据此给不同动作 —— 改回来的路径不依赖用户
+     * 记得自己当初标的是什么。
+     */
+    var sheetTarget by remember { mutableStateOf<CourseSheetTarget?>(null) }
     Column(Modifier.fillMaxSize()) {
         /**
          * ── **顶部返回栏**（2026-11-07 加，问题④）────────────────
@@ -122,12 +145,69 @@ fun ShuakeScreen(
         }
 
         // ── 顶部状态（标题已在 TopAppBar 显示，这里不重复）──────
-        Column(Modifier.padding(XxtDimens.spaceMd)) {
-            Text(
-                state.statusText.ifBlank { "只做页面级操作：设倍速、保持播放。不伪造学习通进度。" },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.xxt.textSecondary,
-            )
+        /**
+         * ⚠️ **课程列表态不显示这一行**（2026-11-28 修重复）。
+         *
+         * 课程列表已经有主标题「共 23 门课，选一门开始」（statusText），
+         * 这行再渲染一次同一句，真机截图上是上下两行一模一样的字。
+         * 只在「已选课 / 已进章节」这些需要进度反馈的状态下保留。
+         */
+        val showTopStatus = !(state.courses.isNotEmpty() && state.chapters.isEmpty())
+        if (showTopStatus) {
+            /**
+             * **进度锚点**（2026-11-28 加，按 Kimi 评审的「仪表盘」主张）。
+             *
+             * 原来这里只有一行灰色小字「9 个章节 · 未完成 9」——数值对，但没有形状，
+             * 用户得逐行数章节才知道走到哪。现在把同一份数字做成：
+             * 左「未完成 X · 已完成 Y」+ 右百分比 + 一条进度轨，
+             * 让"还剩多少"在第一眼就能读出来，不增加任何交互成本。
+             */
+            val scopeDone: Int
+            val scopeTotal: Int
+            val scopeUnit: String
+            when {
+                state.tasks.isNotEmpty() -> {
+                    scopeTotal = state.tasks.size
+                    scopeDone = state.tasks.count { it.finished }
+                    scopeUnit = "个任务点"
+                }
+                state.chapters.isNotEmpty() -> {
+                    scopeTotal = state.chapters.size
+                    scopeDone = state.chapters.count { it.finished }
+                    scopeUnit = "个章节"
+                }
+                else -> {
+                    scopeTotal = 0
+                    scopeDone = 0
+                    scopeUnit = ""
+                }
+            }
+            if (scopeTotal > 0) {
+                /**
+                 * statusText 在章节/任务态本来就是同一份计数（「9 个章节 · 未完成 9」），
+                 * 锚点已经把它变成图形，这里只保留**别的信息**（如空课提示），避免再说一遍。
+                 */
+                val extraHint = state.statusText.takeIf {
+                    it.isNotBlank() && !it.contains("未完成") && !it.contains("个章节") &&
+                        !it.contains("个任务")
+                }
+                ProgressAnchor(
+                    unit = scopeUnit,
+                    done = scopeDone,
+                    total = scopeTotal,
+                    hint = extraHint.orEmpty(),
+                )
+            } else {
+                Column(Modifier.padding(XxtDimens.spaceMd)) {
+                    Text(
+                        state.statusText.ifBlank {
+                            "只做页面级操作：设倍速、保持播放。不伪造学习通进度。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.xxt.textSecondary,
+                    )
+                }
+            }
         }
 
         /**
@@ -342,7 +422,39 @@ fun ShuakeScreen(
                         modifier = Modifier.padding(horizontal = XxtDimens.spaceMd),
                     )
                 }
+                /**
+                 * ── **三分区**（2026-12-01 加，需求二 / 需求三）─────────────
+                 *
+                 * 主线：待刷的课（**唯一按学期分组的区域**，是每天要面对的东西）；
+                 * 归档区：**全局沉底**，两条并列 —— 不用刷（人工）/ 已刷完（系统判定）。
+                 *
+                 * 为什么归档区不按学期分：学期是**待刷主线**的组织方式（赶进度按学期），
+                 * 已退场/已离场的课用主线分类去组织，语义是错位的。
+                 *
+                 * ⚠️ 过滤发生在 **UI 层**，不动 `state.courses`：
+                 * 冷启动缓存回填的仍是完整列表，归档 id 单独持久化（ListCache），
+                 * 改回待刷时不需要从缓存里"复活"任何数据。
+                 */
+                val pendingCourses = state.courses.filter {
+                    it.courseId !in state.noBrushCourseIds && it.courseId !in state.doneCourseIds
+                }
+                val doneCourses = state.courses.filter { it.courseId in state.doneCourseIds }
+                val noBrushCourses = state.courses.filter { it.courseId in state.noBrushCourseIds }
+                /** 归档区是否有内容（决定要不要画分隔线）。 */
+                val hasArchive = doneCourses.isNotEmpty() || noBrushCourses.isNotEmpty()
                 Spacer(Modifier.height(XxtDimens.spaceSm))
+                /**
+                 * **长按提示条**（2026-12-01 加）。
+                 *
+                 * 消失时机取「**第一次长按被触发**」而不是「第一次标记成功」：
+                 * 触发长按本身就说明用户已经发现手势了，提示条的使命完成 ——
+                 * 若按"标记成功"消失，用户可能还没发现长按就误标了一门课。
+                 * 点「知道了」算主动放弃这次教学，同样用掉。
+                 */
+                if (!state.longPressHintSeen) {
+                    LongPressHintBar(onDismiss = onDismissLongPressHint)
+                    Spacer(Modifier.height(XxtDimens.spaceSm))
+                }
                 LazyColumn(
                     modifier = Modifier.weight(1f),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(
@@ -386,7 +498,7 @@ fun ShuakeScreen(
                     val termGroups = run {
                         val ordered = LinkedHashMap<String, MutableList<ShuakeCourse>>()
                         val noTerm = mutableListOf<ShuakeCourse>()
-                        for (c in state.courses) {
+                        for (c in pendingCourses) {
                             val t = c.term.trim()
                             if (t.isEmpty()) noTerm.add(c)
                             else ordered.getOrPut(t) { mutableListOf() }.add(c)
@@ -421,7 +533,79 @@ fun ShuakeScreen(
                             CourseRow(
                                 c = c,
                                 isFailed = failedCourse?.courseId == c.courseId,
+                                onLongClick = {
+                                    sheetTarget = CourseSheetTarget(c, CourseRowKind.PENDING)
+                                    onDismissLongPressHint()
+                                },
                             ) { onSelectCourse(c) }
+                        }
+                    }
+
+                    /**
+                     * **主线为空时的空态**（2026-12-01 加）。
+                     *
+                     * 课都在归档区、主线一门不剩 —— 不画「拉不到课」那张插画（那是
+                     * `state.courses.isEmpty()` 的空态），这里只需要一句话说清现状，
+                     * 归档区就在下面，可以就地移回来。
+                     */
+                    if (pendingCourses.isEmpty()) {
+                        item(key = "mainline_empty") { ArchiveEmptyHint() }
+                    }
+
+                    /**
+                     * ── **归档区（全局沉底）**（2026-12-01 加）─────────────
+                     *
+                     * 两条并列，不嵌套：用户一眼看到归档区里有哪两种东西。
+                     * 分隔线只在归档区有内容时画 —— 全在主线里时不该冒出一条
+                     * 后面空无一物的线。
+                     */
+                    if (hasArchive) {
+                        item(key = "archive_separator") {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                HorizontalDivider(
+                                    thickness = 1.dp,
+                                    color = MaterialTheme.xxt.outlinePink,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "归档区",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.xxt.textTertiary,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                HorizontalDivider(
+                                    thickness = 1.dp,
+                                    color = MaterialTheme.xxt.outlinePink,
+                                )
+                            }
+                        }
+                    }
+                    if (noBrushCourses.isNotEmpty()) {
+                        item(key = "archive_nobrush") {
+                            CourseArchiveToggle(
+                                label = "不用刷",
+                                kind = CourseRowKind.NO_BRUSH,
+                                courses = noBrushCourses,
+                                onLongPressCourse = { course, kind ->
+                                    sheetTarget = CourseSheetTarget(course, kind)
+                                },
+                                onLongPressTriggered = onDismissLongPressHint,
+                                onEnterCourse = onSelectCourse,
+                            )
+                        }
+                    }
+                    if (doneCourses.isNotEmpty()) {
+                        item(key = "archive_done") {
+                            CourseArchiveToggle(
+                                label = "已刷完",
+                                kind = CourseRowKind.DONE,
+                                courses = doneCourses,
+                                onLongPressCourse = { course, kind ->
+                                    sheetTarget = CourseSheetTarget(course, kind)
+                                },
+                                onLongPressTriggered = onDismissLongPressHint,
+                                onEnterCourse = onSelectCourse,
+                            )
                         }
                     }
                 }
@@ -467,15 +651,62 @@ fun ShuakeScreen(
                     verticalArrangement = Arrangement.spacedBy(XxtDimens.spaceXs),
                 ) {
                     /**
-                     * ⚠️ 同上：章节也可能同 id（多课程复用同一 chapterId），用下标兜底。
+                     * **默认只列未完成章节，已完成章节默认隐藏**（2026-11-28 加，对齐任务点口径）。
+                     * 已完成项收进「查看全部」开关；自动推进也跳过已完成章节。
                      */
+                    val openChapters = state.chapters.filter { !it.finished }
+                    val doneChapters = state.chapters.filter { it.finished }
+
+                    /**
+                     * **全完成课的收尾语**（2026-11-28 加）。
+                     *
+                     * 默认隐藏已完成之后，一套全刷完的课只剩一条「已归档」条，
+                     * 下面大片空白，看起来像"没数据/还没加载出来"。
+                     * 这里给一句结论式的话，把"空白"变成"完成"。
+                     */
+                    if (openChapters.isEmpty() && doneChapters.isNotEmpty()) {
+                        item {
+                            Text(
+                                "这套课的章节都已完成，可以换下一门课了。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.xxt.textSecondary,
+                                modifier = Modifier.padding(vertical = XxtDimens.spaceSm),
+                            )
+                        }
+                    }
+
                     itemsIndexed(
-                        state.chapters,
+                        openChapters,
                         key = { index, ch -> "$index-${ch.chapterId}" },
-                    ) { _, ch ->
-                        ChapterRow(ch, state.selectedChapter?.chapterId == ch.chapterId) {
+                    ) { index, ch ->
+                        ChapterRow(
+                            ch = ch,
+                            selected = state.selectedChapter?.chapterId == ch.chapterId,
+                            /** 列表第一个未完成章节 = 「下一个」。 */
+                            isNext = index == 0,
+                        ) {
                             onSelectChapter(ch)
                             onFetchCaptcha()
+                        }
+                    }
+
+                    if (doneChapters.isNotEmpty()) {
+                        item {
+                            var showDone by remember { mutableStateOf(false) }
+                            ArchiveToggle(
+                                count = doneChapters.size,
+                                unit = "章",
+                                expanded = showDone,
+                                onToggle = { showDone = !showDone },
+                            )
+                            if (showDone) {
+                                doneChapters.forEach { ch ->
+                                    ChapterRow(ch, state.selectedChapter?.chapterId == ch.chapterId) {
+                                        onSelectChapter(ch)
+                                        onFetchCaptcha()
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -514,7 +745,7 @@ fun ShuakeScreen(
 
             else -> {
                 // 刷课中
-                SpeedPanel(state, onSetSpeed, onPlay, onNext, onToggleAuto)
+                SpeedPanel(state, onSetSpeed, onPlay, onPause, onNext, onToggleAuto)
                 Spacer(Modifier.height(XxtDimens.spaceSm))
                 LazyColumn(
                     modifier = Modifier.weight(1f),
@@ -524,24 +755,19 @@ fun ShuakeScreen(
                     verticalArrangement = Arrangement.spacedBy(XxtDimens.spaceXs),
                 ) {
                     /**
-                     * **只列能刷的任务**（2026-11-05 修）。
+                     * **默认只列未完成任务，已完成默认隐藏**（2026-11-28 加，对齐总览口径）。
                      *
-                     * 用户反馈：「没有视频刷课任务的怎么也被拉下来了」。
-                     *
-                     * 原因：原来 `items(state.tasks)` 把章节树里的**所有**任务都列出来 ——
-                     * 包括作业题（Work）和已完成项。用户看到一堆"不能刷"的东西很困惑。
-                     *
-                     * 现在分两段：
-                     *  1. 上面：**能自动刷且未完成**的（视频/音频/文档）—— 这才是用户要的
-                     *  2. 下面：其余项折叠成一行「另有 N 项不能自动刷」+ 展开查看
+                     * - `activeTasks`：未完成 —— 含可自动刷的视频/文档/音频，以及需人工的作业题；
+                     *   作业题行内会标「要人工处理」。
+                     * - `doneTasks`：已完成 —— 收进「查看全部」开关后才展开，自动刷课也跳过它们。
                      */
-                    val autoableTasks = state.tasks.filter { it.autoable && !it.finished }
-                    val otherTasks = state.tasks.filter { !it.autoable || it.finished }
+                    val activeTasks = state.tasks.filter { !it.finished }
+                    val doneTasks = state.tasks.filter { it.finished }
 
-                    if (autoableTasks.isEmpty() && otherTasks.isNotEmpty()) {
+                    if (activeTasks.isEmpty() && doneTasks.isNotEmpty()) {
                         item {
                             Text(
-                                "这个章节没有能自动刷的任务（只有作业题/已完成项）。",
+                                "这个章节的任务都已完成，无需再刷。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.xxt.textSecondary,
                                 modifier = Modifier.padding(vertical = XxtDimens.spaceSm),
@@ -550,30 +776,21 @@ fun ShuakeScreen(
                     }
 
                     itemsIndexed(
-                        autoableTasks,
+                        activeTasks,
                         key = { index, t -> "$index-${t.jobId}" },
                     ) { _, t -> TaskRow(t) }
 
-                    if (otherTasks.isNotEmpty()) {
+                    if (doneTasks.isNotEmpty()) {
                         item {
-                            var showOthers by remember { mutableStateOf(false) }
-                            Column {
-                                Text(
-                                    if (showOthers) {
-                                        "收起 ‹"
-                                    } else {
-                                        "另有 ${otherTasks.size} 项不能自动刷（作业题/已完成）展开 ›"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.xxt.textSecondary,
-                                    modifier = Modifier
-                                        .clip(XxtDimens.shapeSm)
-                                        .clickable { showOthers = !showOthers }
-                                        .padding(vertical = 6.dp),
-                                )
-                                if (showOthers) {
-                                    otherTasks.forEach { t -> TaskRow(t) }
-                                }
+                            var showDone by remember(state.selectedChapter?.chapterId) { mutableStateOf(false) }
+                            ArchiveToggle(
+                                count = doneTasks.size,
+                                unit = "项",
+                                expanded = showDone,
+                                onToggle = { showDone = !showDone },
+                            )
+                            if (showDone) {
+                                doneTasks.forEach { t -> TaskRow(t) }
                             }
                         }
                     }
@@ -672,6 +889,7 @@ fun ShuakeScreen(
                         state = state,
                         onSetSpeed = onSetSpeed,
                         onPlay = onPlay,
+                        onPause = onPause,
                         onNext = onNext,
                         onToggleAuto = onToggleAuto,
                     )
@@ -779,28 +997,80 @@ fun ShuakeScreen(
         )
     }
     }
+
+    /**
+     * ── **长按动作菜单**（2026-12-01 加，需求二 / 需求三）──────────────
+     *
+     * 主列表、不用刷区、已刷完区三条路的长按都汇到这里，
+     * 按当前分区给不同动作（见 [CourseRowKind]）。
+     */
+    sheetTarget?.let { target ->
+        CourseActionSheet(
+            course = target.course,
+            kind = target.kind,
+            onAction = { action ->
+                onArchiveCourse(target.course, action)
+                sheetTarget = null
+            },
+            onDismiss = { sheetTarget = null },
+        )
+    }
 }
 
 @Composable
-private fun CourseRow(c: ShuakeCourse, isFailed: Boolean = false, onClick: () -> Unit) {
+private fun CourseRow(
+    c: ShuakeCourse,
+    /** 该行属于哪个分区：决定底色 / 标题字色 / 右侧徽标。 */
+    kind: CourseRowKind = CourseRowKind.PENDING,
+    isFailed: Boolean = false,
+    onLongClick: () -> Unit,
+    /** 放最后：调用方用尾随 lambda 写点击动作。 */
+    onClick: () -> Unit,
+) {
+    /**
+     * **紧凑课程行**（2026-11-28 按 Kimi 评审改；2026-12-01 加分区态 + 长按）。
+     *
+     * Kimi 原话：*「23 张 88dp 的卡片只承载一个课名，一屏只能看 5 张卡…卡高降低让
+     * 一屏从 5 门变 7 门，减少滑动。」* 所以纵向内边距 16dp → 8dp、课名 17sp → 15sp、
+     * 箭头从主色降到第三级文字（粉 = 可交互的职责已经在整行 clickable 上，箭头不必再抢）。
+     *
+     * **分区态**（2026-12-01）：
+     *  - `PENDING` = 主线，白底 + 「›」，和原来完全一样（一屏 7 门课的密度不破）。
+     *  - `DONE` / `NO_BRUSH` = 归档态，**浅粉底 + 第三级字**，右侧用徽标说话。
+     *    归档行**去掉「›」**：这个符号在主线里表示"点进去继续刷"，
+     *    归档课已经离场，留着只会暗示一条并不存在的主线。
+     *
+     * 长按有触感反馈：不加视觉提示也能摸出来"按到了另一件事"。
+     */
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(XxtDimens.shapeMd)
+            .clip(XxtDimens.shapeSm)
             .background(
-                if (isFailed) MaterialTheme.xxt.urgentBg else MaterialTheme.colorScheme.surface,
+                when {
+                    isFailed -> MaterialTheme.xxt.urgentBg
+                    kind.archived -> MaterialTheme.xxt.inputFill
+                    else -> MaterialTheme.colorScheme.surface
+                },
             )
             .border(
                 XxtDimens.hairline,
                 if (isFailed) MaterialTheme.xxt.urgentFg else MaterialTheme.xxt.outlinePink,
-                XxtDimens.shapeMd,
+                XxtDimens.shapeSm,
             )
-            .clickable(onClick = onClick)
-            .padding(XxtDimens.spaceMd),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = XxtDimens.spaceMd, vertical = XxtDimens.spaceSm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(c.title, style = MaterialTheme.typography.titleMedium)
+            Text(
+                c.title,
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 2,
+                /** 归档行退到第三级文字（对齐 ChapterRow 已完成章节的口径）。 */
+                color = if (kind.archived) MaterialTheme.xxt.textTertiary
+                else MaterialTheme.colorScheme.onSurface,
+            )
             if (isFailed) {
                 Text(
                     "没拉到章节（可能是通知类课程）",
@@ -809,44 +1079,477 @@ private fun CourseRow(c: ShuakeCourse, isFailed: Boolean = false, onClick: () ->
                 )
             }
         }
-        Text("›", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(XxtDimens.spaceSm))
+        when {
+            kind == CourseRowKind.DONE -> DoneBadge()
+            kind == CourseRowKind.NO_BRUSH -> NoBrushBadge()
+            else -> Text("›", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.xxt.tabInactive)
+        }
+    }
+}
+
+/**
+ * **进度锚点**（2026-11-28 加，Kimi 评审的「仪表盘」主张落地）。
+ *
+ * Kimi 原话：「第 2 层顶部要有锚点（进度环 + 下一个待刷），让用户不滚动就知道还有多少。」 
+ * 章节页/任务页原来只给一行灰字「9 个章节 · 未完成 9」，数字对但没有形状，
+ * 用户得在心里数。这里把同一份数据换成「未完成 X · 已完成 Y / 共 Z」+ 百分比 + 进度轨，
+ * 只改呈现、不引入任何新数据，也不占额外交互。
+ */
+@Composable
+private fun ProgressAnchor(
+    unit: String,
+    done: Int,
+    total: Int,
+    hint: String,
+) {
+    val rest = (total - done).coerceAtLeast(0)
+    val ratio = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+    val pct = (ratio * 100).toInt()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = XxtDimens.spaceMd, vertical = 4.dp)
+            .clip(XxtDimens.shapeSm)
+            .background(MaterialTheme.xxt.inputFill)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (rest > 0) "未完成 $rest" else "全部完成",
+                style = MaterialTheme.typography.titleMedium,
+                color = if (rest > 0) MaterialTheme.xxt.textPrimary else MaterialTheme.xxt.doneFg,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "已完成 $done / 共 $total $unit",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.xxt.textTertiary,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                "$pct%",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (rest > 0) MaterialTheme.colorScheme.primary else MaterialTheme.xxt.doneFg,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(XxtDimens.pill)
+                .background(MaterialTheme.xxt.progressTrack),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(ratio)
+                    .fillMaxHeight()
+                    .clip(XxtDimens.pill)
+                    .background(
+                        if (rest > 0) MaterialTheme.colorScheme.primary else MaterialTheme.xxt.doneFg
+                    ),
+            )
+        }
+        if (hint.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.xxt.textSecondary,
+            )
+        }
+    }
+}
+
+/**
+ * **归档分区条**（2026-11-28 加，Kimi 评审方案）。
+ *
+ * Kimi 原话：「已完成项去掉白底后，视觉上自动退到背景层。✓ 药丸徽标替代散落的绿色小字，
+ * 统一位置、统一形状、统一语义。」原来这行只是个普通文字链，像随手加的链接；
+ * 现在做成一条**浅底圆角分区条**，把"已完成"当成一个归档区而不是列表尾巴。
+ */
+@Composable
+private fun ArchiveToggle(
+    count: Int,
+    unit: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    /**
+     * 分区名（2026-12-01 加）。章节/任务行继续用默认「已归档」；
+     * 课程级归档区传「不用刷」/「已刷完」—— 同一个视觉语言，不同的名字。
+     */
+    label: String = "已归档",
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(XxtDimens.shapeSm)
+            .background(MaterialTheme.xxt.inputFill)
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Text(
+            "$label · ${count} ${unit}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.xxt.textTertiary,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            if (expanded) "收起" else "展开",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+/** 已完成徽标：淡绿灰底 + 绿字药丸（替代散落的绿色小字）。 */
+@Composable
+private fun DoneBadge() {
+    Box(
+        modifier = Modifier
+            .clip(XxtDimens.pill)
+            .background(MaterialTheme.xxt.doneBadgeBg)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+    ) {
+        Text(
+            "✓ 已完成",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.xxt.doneFg,
+        )
+    }
+}
+
+/** 一门课在课程列表里属于哪个分区（2026-12-01 加）。 */
+private enum class CourseRowKind {
+    /** 主线：待刷，按学期分组。 */
+    PENDING,
+
+    /** 归档：系统判定章节全完成。 */
+    DONE,
+
+    /** 归档：用户标记不用刷。 */
+    NO_BRUSH;
+
+    /** 是否属于归档区（非主线）。 */
+    val archived: Boolean
+        get() = this != PENDING
+}
+
+/** 长按动作菜单的目标：这门课 + 它当前所在的分区。 */
+private data class CourseSheetTarget(
+    val course: ShuakeCourse,
+    val kind: CourseRowKind,
+)
+
+/** 不用刷徽标：浅粉底 + 三级字（对标 [DoneBadge] 的药丸语言，但不用绿）。 */
+@Composable
+private fun NoBrushBadge() {
+    Box(
+        modifier = Modifier
+            .clip(XxtDimens.pill)
+            .background(MaterialTheme.xxt.inputFill)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+    ) {
+        Text(
+            "不用刷",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.xxt.textTertiary,
+        )
+    }
+}
+
+/**
+ * **课程级归档分区**（2026-12-01 加，需求二 / 需求三）。
+ *
+ * 分区条复用 [ArchiveToggle] 的视觉语言（浅粉底圆角条 + 三级灰字 + 右对齐展开/收起），
+ * 下面展开的课行**和主列表一样支持长按** —— 归档区里的课也能长按改回来，
+ * 不靠用户记得自己当初标的是什么。
+ */
+@Composable
+private fun CourseArchiveToggle(
+    label: String,
+    kind: CourseRowKind,
+    courses: List<ShuakeCourse>,
+    /** 长按某门归档区的课 → 让上层弹动作菜单（和主列表同一条路）。 */
+    onLongPressCourse: (ShuakeCourse, CourseRowKind) -> Unit,
+    onLongPressTriggered: () -> Unit,
+    /** 点开归档区里的某门课（进去看进度，不改变分区归属）。 */
+    onEnterCourse: (ShuakeCourse) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Column {
+        ArchiveToggle(
+            count = courses.size,
+            unit = "门课",
+            expanded = expanded,
+            label = label,
+            onToggle = { expanded = !expanded },
+        )
+        if (expanded) {
+            courses.forEach { c ->
+                CourseRow(
+                    c = c,
+                    kind = kind,
+                    onLongClick = {
+                        /** 触发长按 = 用户已经发现手势了，提示条使命完成。 */
+                        onLongPressTriggered()
+                        onLongPressCourse(c, kind)
+                    },
+                ) { onEnterCourse(c) }
+            }
+        }
+    }
+}
+
+/**
+ * **主线空态**（2026-12-01 加）。
+ *
+ * 课都进归档区了、主线一门不剩。这里不画「拉不到课」那张插画
+ * （那是 `state.courses.isEmpty()` 的空态），只一句话说清现状：
+ * 东西就在下面的归档区里，长按就能移回来。
+ */
+@Composable
+private fun ArchiveEmptyHint() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(XxtDimens.shapeSm)
+            .background(MaterialTheme.xxt.inputFill)
+            .padding(horizontal = 14.dp, vertical = 16.dp),
+    ) {
+        Text(
+            "主线是空的 —— 待刷的课都进归档区了。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.xxt.textSecondary,
+        )
+        Spacer(Modifier.height(XxtDimens.spaceXs))
+        Text(
+            "展开下面的归档区，长按一门课可以移回待刷列表；" +
+                "或点「拉取我的课程」看看有没有新课。",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.xxt.textTertiary,
+        )
+    }
+}
+
+/**
+ * **长按提示条**（2026-12-01 加）。
+ *
+ * 一次性教学，不常驻、不加图标 —— 密度是这页的硬约束。
+ * 消失时机取「用户第一次长按被触发」（调用方在长按回调里调 onDismiss），
+ * 因为触发长按就说明手势已经被发现了；点整条 / 点「知道了」同样算用掉。
+ */
+@Composable
+private fun LongPressHintBar(onDismiss: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = XxtDimens.spaceMd)
+            .clip(XxtDimens.shapeSm)
+            .background(MaterialTheme.xxt.inputFill)
+            .clickable(onClick = onDismiss)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "长按任意一门课，可以标记「不用刷」，或把已刷完的课移回待刷列表。",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.xxt.textSecondary,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onDismiss) {
+            Text("知道了", color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+/**
+ * **长按动作菜单**（2026-12-01 加，需求二 / 需求三）。
+ *
+ * 三条路汇到一个菜单，**按当前分区给不同动作** —— 改回来的路径
+ * 不依赖用户记得自己当初标的是什么：
+ *
+ *  | 长按时所在分区 | 主行动 |
+ *  |---|---|
+ *  | 待刷 | 标记为不用刷 |
+ *  | 已刷完 | 移回待刷列表 |
+ *  | 不用刷 | 取消不用刷 |
+ */
+@Composable
+private fun CourseActionSheet(
+    course: ShuakeCourse,
+    kind: CourseRowKind,
+    onAction: (CourseArchiveAction) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = XxtDimens.spaceMd)
+                .padding(top = XxtDimens.spaceMd, bottom = XxtDimens.spaceLg),
+        ) {
+            Text(
+                "《${course.title}》",
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                when (kind) {
+                    CourseRowKind.PENDING -> "目前在待刷列表"
+                    CourseRowKind.DONE -> "已刷完 · 章节全部完成"
+                    CourseRowKind.NO_BRUSH -> "已标记不用刷 · 默认隐藏"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.xxt.textSecondary,
+            )
+            Spacer(Modifier.height(XxtDimens.spaceMd))
+
+            when (kind) {
+                CourseRowKind.PENDING -> SheetPrimaryAction(
+                    title = "标记为不用刷",
+                    desc = "收进归档区，不再出现在待刷列表；下次也不用重新选。",
+                    onClick = { onAction(CourseArchiveAction.MARK_NO_BRUSH) },
+                )
+                CourseRowKind.DONE -> SheetPrimaryAction(
+                    title = "移回待刷列表",
+                    desc = "留在待刷列表里按学期显示；之后不再自动把它归档。",
+                    onClick = { onAction(CourseArchiveAction.MOVE_BACK) },
+                )
+                CourseRowKind.NO_BRUSH -> SheetPrimaryAction(
+                    title = "取消不用刷",
+                    desc = "回到待刷列表，按学期分组照常显示。",
+                    onClick = { onAction(CourseArchiveAction.UNMARK_NO_BRUSH) },
+                )
+            }
+
+            Spacer(Modifier.height(XxtDimens.spaceSm))
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 8.dp),
+            ) {
+                Text("取消", color = MaterialTheme.xxt.textSecondary)
+            }
+        }
+    }
+}
+
+/** 菜单里那条主行动（复用 App 现有的 Button + pill 语言）。 */
+@Composable
+private fun SheetPrimaryAction(title: String, desc: String, onClick: () -> Unit) {
+    Column {
+        Button(
+            onClick = onClick,
+            shape = XxtDimens.pill,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp),
+        ) { Text(title, style = MaterialTheme.typography.labelLarge) }
+        Spacer(Modifier.height(XxtDimens.spaceXs))
+        Text(
+            desc,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.xxt.textTertiary,
+        )
     }
 }
 
 @Composable
-private fun ChapterRow(ch: ShuakeChapter, selected: Boolean, onClick: () -> Unit) {
+private fun ChapterRow(
+    ch: ShuakeChapter,
+    selected: Boolean,
+    /** 未完成章节里的第一个：加左侧粉竖条 + 「下一个」标签（Kimi 评审的 ① 号改动）。 */
+    isNext: Boolean = false,
+    onClick: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(XxtDimens.shapeSm)
             .background(
-                if (selected) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    Color.Transparent
+                when {
+                    selected -> MaterialTheme.colorScheme.primaryContainer
+                    /** 已完成去掉白底（本来就没有底），未完成「下一个」给一条极淡底，聚焦决策。 */
+                    isNext -> MaterialTheme.xxt.inputFill
+                    else -> Color.Transparent
                 },
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = XxtDimens.spaceSm, vertical = 10.dp),
+            .padding(start = 0.dp, end = XxtDimens.spaceSm, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        /** 左侧 4dp 竖条：只给「下一个」用，粉色 = 动作（Kimi 的职责分配）。 */
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(34.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(
+                    if (isNext && !ch.finished) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        Color.Transparent
+                    },
+                ),
+        )
+        Spacer(Modifier.width(XxtDimens.spaceSm))
         if (ch.index.isNotBlank()) {
-            Text(
-                ch.index,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.xxt.textSecondary,
-                modifier = Modifier.width(34.dp),
-            )
+            /** 序号方块化：已完成用淡绿灰底，未完成用输入框粉底。 */
+            Box(
+                modifier = Modifier
+                    .size(width = 38.dp, height = 24.dp)
+                    .clip(XxtDimens.shapeSm)
+                    .background(
+                        if (ch.finished) MaterialTheme.xxt.doneBadgeBg else MaterialTheme.xxt.inputFill,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    ch.index,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (ch.finished) MaterialTheme.xxt.textTertiary else MaterialTheme.xxt.textSecondary,
+                )
+            }
+            Spacer(Modifier.width(XxtDimens.spaceSm))
         }
         Column(Modifier.weight(1f)) {
-            Text(ch.title, style = MaterialTheme.typography.bodyMedium)
+            /**
+             * 已完成项：**取消强调色 + 退到第三级文字**（Kimi：粗体 = 需要注意，
+             * 常规体 = 已读过；比单纯置灰更微妙但更有效）。
+             */
+            Text(
+                ch.title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (ch.finished) MaterialTheme.xxt.textTertiary else MaterialTheme.colorScheme.onSurface,
+            )
             if (ch.unit.isNotBlank()) {
                 Text(
                     ch.unit,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.xxt.textSecondary,
+                    color = if (ch.finished) MaterialTheme.xxt.textTertiary else MaterialTheme.xxt.textSecondary,
                 )
             }
+        }
+        if (isNext && !ch.finished) {
+            Text(
+                "下一个",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(start = XxtDimens.spaceSm),
+            )
+        }
+        if (ch.finished) {
+            Spacer(Modifier.width(XxtDimens.spaceSm))
+            DoneBadge()
         }
     }
 }
@@ -857,9 +1560,19 @@ private fun TaskRow(t: ShuakeTask) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(XxtDimens.shapeSm)
-            .background(MaterialTheme.colorScheme.surface)
-            .border(XxtDimens.hairline, MaterialTheme.xxt.outlinePink, XxtDimens.shapeSm)
-            .padding(XxtDimens.spaceSm),
+            /**
+             * 已完成任务**去掉白底和描边**（Kimi：白底在这个 App 里只意味着"这是待办"，
+             * 去掉底 = 归档；章节/任务行颗粒度小，不再叠透明度，靠文字色区分）。
+             */
+            .background(if (t.finished) Color.Transparent else MaterialTheme.colorScheme.surface)
+            .then(
+                if (t.finished) {
+                    Modifier
+                } else {
+                    Modifier.border(XxtDimens.hairline, MaterialTheme.xxt.outlinePink, XxtDimens.shapeSm)
+                },
+            )
+            .padding(horizontal = XxtDimens.spaceSm, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -879,6 +1592,7 @@ private fun TaskRow(t: ShuakeTask) {
             Text(
                 t.title.ifBlank { t.typeLabel },
                 style = MaterialTheme.typography.bodyMedium,
+                color = if (t.finished) MaterialTheme.xxt.textTertiary else MaterialTheme.colorScheme.onSurface,
             )
             Text(
                 buildString {
@@ -886,12 +1600,16 @@ private fun TaskRow(t: ShuakeTask) {
                     if (t.duration != null && t.duration > 0) {
                         append(" · ${t.duration / 60}分${t.duration % 60}秒")
                     }
-                    if (t.finished) append(" · 已完成")
-                    if (!t.autoable && t.reason != null) append(" · ${t.reason}")
+                    // 已完成不再拼字：右侧已有 ✓ 药丸徽标，文字重复一遍就是噪音
+                    if (!t.finished && !t.autoable && t.reason != null) append(" · ${t.reason}")
                 },
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.xxt.textSecondary,
+                color = if (t.finished) MaterialTheme.xxt.textTertiary else MaterialTheme.xxt.textSecondary,
             )
+        }
+        if (t.finished) {
+            Spacer(Modifier.width(XxtDimens.spaceSm))
+            DoneBadge()
         }
     }
 }
@@ -901,138 +1619,162 @@ private fun SpeedPanel(
     state: ShuakeState,
     onSetSpeed: (Int) -> Unit,
     onPlay: () -> Unit,
+    onPause: () -> Unit,
     onNext: () -> Unit,
     onToggleAuto: (Boolean) -> Unit,
 ) {
     Column(Modifier.padding(horizontal = XxtDimens.spaceMd)) {
-        // 倍速 chip
-        // ⚠️ 本机媒体层实测 >2x 必缓冲停滞（4x 播放器放弃、8/16x 触发重建后 rate 回 1）。
-        //    极速档 = 2x 播放 + 每 3 秒真实 seek 前跳 60s（等效 ~20x，进度记真实位置）。
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(1, 2, 3).forEach { s ->
-                FilterChip(
-                    selected = state.speed == s,
-                    onClick = {
-                        state.speed = s
-                        onSetSpeed(s)
-                    },
-                    shape = XxtDimens.pill,
-                    label = { Text(if (s == 3) "极速" else "${s}x") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = Color.Transparent,
-                        labelColor = MaterialTheme.xxt.tabInactive,
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = state.speed == s,
-                        borderColor = MaterialTheme.xxt.outlinePink,
-                        selectedBorderColor = MaterialTheme.colorScheme.primaryContainer,
-                    ),
-                )
-            }
-        }
-
-        Spacer(Modifier.height(XxtDimens.spaceSm))
-
-        // 进度（2026-11-08 加百分比/状态，用户反馈「看不出刷完没有」）
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            val pct = if (state.duration > 0) {
-                (state.currentTime * 100 / state.duration).coerceIn(0, 100)
-            } else 0
-            Text(
-                when {
-                    /** 还没进播放页 → 说清楚，别让用户以为课程没视频。 */
-                    state.duration <= 0 && state.tasks.isEmpty() -> "还没进入播放页"
-                    state.duration <= 0 -> "本节没有视频播放器（文档类）"
-                    pct >= 99 -> "已刷完 ${state.currentTime / 60}:${(state.currentTime % 60).toString().padStart(2, '0')} / ${state.duration / 60}:${(state.duration % 60).toString().padStart(2, '0')}（${pct}%）"
-                    state.playing -> "播放中 ${state.currentTime / 60}:${(state.currentTime % 60).toString().padStart(2, '0')} / ${state.duration / 60}:${(state.duration % 60).toString().padStart(2, '0')}（${pct}%）"
-                    else -> "已暂停 ${state.currentTime / 60}:${(state.currentTime % 60).toString().padStart(2, '0')} / ${state.duration / 60}:${(state.duration % 60).toString().padStart(2, '0')}（${pct}%）"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.xxt.textSecondary,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                // 2026-11-12：实测有效倍速优先（"多少倍速就是多少"）——
-                // 极速档显示"极速·实测 9.2x"，普通档显示"实测 2.0x"；没测到再回落标称值
-                when {
-                    state.speed == 3 && state.effRate >= 0.1 -> "极速·实测 %.1fx".format(state.effRate)
-                    state.speed == 3 -> "极速"
-                    state.effRate >= 0.1 -> "实测 %.1fx".format(state.effRate)
-                    else -> "${state.currentRate}x"
-                },
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-        Spacer(Modifier.height(XxtDimens.spaceXs))
-        LinearProgressIndicator(
-            progress = { state.progressPercent / 100f },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(6.dp)
-                .clip(RoundedCornerShape(50)),
-            color = MaterialTheme.colorScheme.primary,
-            trackColor = MaterialTheme.xxt.inputFill,
-        )
-
-        Spacer(Modifier.height(XxtDimens.spaceSm))
-
         /**
-         * 自动刷课开关（2026-11-04 加）。
+         * **主控卡（2026-11-28 按 Kimi 网页评审重构）**。
          *
-         * 开了之后注入脚本每 3 秒跑一轮：保持播放 → **播完自动点下一节** → 文档自动下滚。
-         * 这是《开发文档》§22.4 待办第 1、9 条（真视频页闭环）。
+         * Kimi 的原则：*「粉色不是问题，职责不清才是。给粉色分配唯一职责。」*
+         * 这张卡是**整页唯一使用容器色 #FFD9E2 的元素** —— 色彩独占，大脑立刻识别为控制台；
+         * 自动刷课开关是主行动，倍速是它的参数，所以倍速内嵌在卡内而不是另起一行。
+         * 状态灯比读文字快：绿 = 正在自动刷，红 = 已停止。
          */
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = XxtDimens.shapeMd,
             colors = CardDefaults.cardColors(
-                containerColor = if (state.autoRunning) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.xxt.inputFill
-                },
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
             ),
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = XxtDimens.spaceMd, vertical = XxtDimens.spaceSm),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = XxtDimens.spaceMd, vertical = 12.dp),
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        if (state.autoRunning) "自动刷课中" else "自动刷课",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = if (state.autoRunning) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        },
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (state.autoRunning) {
+                                    MaterialTheme.xxt.doneFg
+                                } else {
+                                    MaterialTheme.xxt.urgentFg
+                                },
+                            ),
                     )
+                    Spacer(Modifier.width(XxtDimens.spaceSm))
+                    Column(Modifier.weight(1f)) {
+                        /**
+                         * **自动刷课也做成状态化文案**（2026-12-02，与主按钮三态对齐）。
+                         *
+                         * 开关本身就是二态，但"没开"有两种含义：从没开过 / 开了又关。
+                         * 用 `state.chapterStarted` 分开写，和主按钮的说法保持一致：
+                         *
+                         * | 文案 | 条件 |
+                         * |---|---|
+                         * | 开始自动刷课 | 没开过 |
+                         * | 自动刷课中 | 开着 |
+                         * | 自动刷课已暂停 | 开过又关掉 |
+                         */
+                        Text(
+                            when {
+                                state.autoRunning -> "自动刷课中"
+                                state.chapterStarted -> "自动刷课已暂停"
+                                else -> "开始自动刷课"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            when {
+                                state.autoRunning && state.autoAction != null -> state.autoAction!!
+                                state.autoRunning -> "每 3 秒检查一次，播完自动进下一节"
+                                state.chapterStarted -> "再打开就继续自动推进"
+                                else -> "打开后自己播放 + 播完自动下一节"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.xxt.containerMuted,
+                        )
+                        if (state.autoNextCount > 0) {
+                            Text(
+                                "已自动推进 ${state.autoNextCount} 节",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.xxt.containerMuted,
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = state.autoRunning,
+                        onCheckedChange = { onToggleAuto(it) },
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                // 倍速 = 自动刷课的参数，放在卡内同一行，右边显示实测倍速
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(1, 2, 3).forEach { s ->
+                            FilterChip(
+                                selected = state.speed == s,
+                                onClick = {
+                                    state.speed = s
+                                    onSetSpeed(s)
+                                },
+                                shape = XxtDimens.pill,
+                                label = { Text(if (s == 3) "极速" else "${s}x") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = Color.Transparent,
+                                    labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = state.speed == s,
+                                    borderColor = MaterialTheme.xxt.containerMuted,
+                                    selectedBorderColor = MaterialTheme.colorScheme.primary,
+                                ),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
                     Text(
+                        // 2026-11-12：实测有效倍速优先（"多少倍速就是多少"）
                         when {
-                            state.autoRunning && state.autoAction != null -> state.autoAction!!
-                            state.autoRunning -> "每 3 秒检查一次，播完自动进下一节"
-                            else -> "打开后自己播放 + 播完自动下一节"
+                            state.speed == 3 && state.effRate >= 0.1 -> "实测 %.1fx".format(state.effRate)
+                            state.speed == 3 -> "极速"
+                            state.effRate >= 0.1 -> "实测 %.1fx".format(state.effRate)
+                            else -> "${state.currentRate}x"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.xxt.textSecondary,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
-                    if (state.autoNextCount > 0) {
-                        Text(
-                            "已自动推进 ${state.autoNextCount} 节",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.xxt.textSecondary,
-                        )
-                    }
                 }
-                Switch(
-                    checked = state.autoRunning,
-                    onCheckedChange = { onToggleAuto(it) },
+
+                Spacer(Modifier.height(8.dp))
+
+                // 进度：状态文案 + 条（2026-12-01 修「进度条不会动 / 文档类没提示」）
+                val pct = state.progressPercent
+                val mmss = { s: Int -> "${s / 60}:${(s % 60).toString().padStart(2, '0')}" }
+                val isDoc = state.duration <= 0 && state.videoCount == 0
+                Text(
+                    when {
+                        state.sectionDone -> "本节已刷完（100%）"
+                        isDoc && state.docProgress < 0 -> "文档阅读中 · ${state.autoActionText ?: "正在推进"}"
+                        isDoc -> "文档阅读 ${state.docProgress}%（${state.autoActionText ?: "逐屏阅读中"}）"
+                        state.duration <= 0 && state.tasks.isEmpty() -> "还没进入播放页"
+                        pct >= 99 -> "已刷完 ${mmss(state.currentTime)} / ${mmss(state.duration)}（${pct}%）"
+                        state.playing -> "播放中 ${mmss(state.currentTime)} / ${mmss(state.duration)}（${pct}%）"
+                        else -> "已暂停 ${mmss(state.currentTime)} / ${mmss(state.duration)}（${pct}%）"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.xxt.containerMuted,
+                )
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                LinearProgressIndicator(
+                    progress = { state.progressPercent / 100f },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(50)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.xxt.progressTrack,
                 )
             }
         }
@@ -1048,29 +1790,71 @@ private fun SpeedPanel(
          *  - 「开始学习这一节」= 提交章节验证码、**进入**这一章（只在前置阶段出现）
          *  - 下面这两个 = 进入之后的**播放控制**
          *
-         * 现在把名字改成一眼能懂，并在下面加一行说明。
+         * 2026-11-28 按 Kimi 评审再调：主行动已上移成主控卡，这两个降级为辅助操作，
+         * 只做"播放本节"和"跳下一节"，宽度 1.6 : 1（不是等宽），并去掉 ▶ ⏭ 字符 ——
+         * 字符图标和这套纯文字徽标的语言不一致。
          */
-        Row(horizontalArrangement = Arrangement.spacedBy(XxtDimens.spaceSm)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(XxtDimens.spaceSm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            /**
+             * **三态主按钮**（2026-12-02 按用户要求改）。
+             *
+             * 用户原话：「那个刷课按钮我建议弄三个文字，当打开页面时是开始刷课，
+             * 点击之后是正在刷课，再次点击是暂停刷课」。
+             *
+             * 三态映射（文案 = 当前状态，不是动作；点了之后状态前进一格）：
+             *
+             * | 文案 | 条件 | 点击后 |
+             * |---|---|---|
+             * | 开始刷课 | 本节还没点过 | 开始播 → 变「正在刷课」 |
+             * | 正在刷课 | 正在播 | 暂停 → 变「暂停刷课」 |
+             * | 暂停刷课 | 点过但当前没播 | 继续播 → 变「正在刷课」 |
+             *
+             * 为什么需要 `state.chapterStarted`：`playing=false` 有两种含义
+             * （从没点过 / 点了又停），不记这个标记就分不出「开始刷课」和「暂停刷课」。
+             *
+             * 完成态（本节已刷完）不占用这三态：刷完就显示「重刷本节」，
+             * 避免用户看着一个「暂停刷课」按钮却什么都暂停不了。
+             */
+            val btnText = when {
+                state.sectionDone -> "重刷本节"
+                state.playing -> "正在刷课"
+                state.chapterStarted -> "暂停刷课"
+                else -> "开始刷课"
+            }
             Button(
-                onClick = onPlay,
+                onClick = {
+                    /** 正在播 → 暂停；其余三态（开始 / 继续 / 重刷）都是播放。 */
+                    if (state.playing) onPause() else onPlay()
+                },
                 shape = XxtDimens.pill,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                 ),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1.6f)
+                    .height(48.dp),
             ) {
-                Text(if (state.playing) "⏸ 暂停视频" else "▶ 播放视频")
+                Text(btnText)
             }
             OutlinedButton(
                 onClick = onNext,
                 shape = XxtDimens.pill,
-                modifier = Modifier.weight(1f),
-            ) { Text("⏭ 跳下一节") }
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+            ) { Text("跳下一节") }
         }
         Text(
-            "「播放视频」只控制当前这节；「跳下一节」换到下一章。开着自动刷课时，" +
-                "播完会自己跳，不用手动点。",
+            when {
+                state.sectionDone -> "这一节已经刷完了。点「重刷本节」可以再放一遍；「跳下一节」换到下一章。"
+                state.playing -> "正在刷这一节；再点一次按钮就是暂停。「跳下一节」换到下一章。"
+                state.chapterStarted -> "这一节暂停中；再点一次按钮就继续。开着自动刷课时，播完会自己跳。"
+                else -> "点「开始刷课」放这一节；「跳下一节」换到下一章。开着自动刷课时，播完会自己跳。"
+            },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.xxt.textSecondary,
             modifier = Modifier.padding(top = XxtDimens.spaceXs),

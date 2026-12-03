@@ -118,7 +118,7 @@ val LogErrorDark = StateUrgentFgDark
  *
  * Kimi 视觉评审（2026-11-03）：*"emoji 是当前可爱感的第二大杀手：⚠ 是系统 emoji 渲染，
  * 风格和整体线性扁平的 UI 完全两路人，而且不同机型 emoji 长得不一样，不可控。"*
- * 改为**纯文字徽标**（Kimi 给的零成本替代方案之一）；
+ * 改为**纯文字徽标**（Kimi 给的零成本替代方案之一）。
  * 若后续要图标，方案是把 5 个图标做成 VectorDrawable XML（每个 <1KB，属原生资源，不算引入字体文件）。
  */
 object StateIcon {
@@ -128,3 +128,22 @@ object StateIcon {
     const val Expired = ""
     const val Unknown = ""
 }
+
+// ── 2026-11-28 第三轮（Kimi 网页评审）新增 token ──────────────
+//
+// Kimi 的批判：*"粉色本身不是问题，问题是粉色的职责不清 —— 品牌主色同时被用作
+// 可点击元素、信息强调、品牌表达，三种语义抢同一个颜色。解法不是减粉，
+// 而是给粉色分配唯一职责：只标记可交互元素；信息性的强调改用中性色。"*
+// 于是新增「第三级文字」把"已完成/归档"整体退到背景层。
+
+/** 第三级文字：已完成项、辅助说明。比次级 #7A5F67 更浅，制造归档褪色感。 */
+val TextTertiaryLight = Color(0xFFA89298)
+val TextTertiaryDark = Color(0xFF6B5A60)
+
+/** 已完成徽标底：极淡绿灰（不用纯绿底，纯绿在粉色环境里太跳）。 */
+val DoneBadgeBgLight = Color(0xFFE8F0EA)
+val DoneBadgeBgDark = Color(0xFF1E2B22)
+
+/** 进度条底槽：比页面底深一档、比描边浅一档，让进度条"有槽可填"。 */
+val ProgressTrackLight = Color(0xFFF9E4EA)
+val ProgressTrackDark = Color(0xFF3A2A30)

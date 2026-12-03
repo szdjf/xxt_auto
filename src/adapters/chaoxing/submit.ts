@@ -76,6 +76,80 @@ export interface SubmitResult {
 const SUBMIT_PATH = "/work/phone/doNormalHomeWorkSubmit";
 
 /**
+ * **「重做」接口**（2026-11-15 从页面 `redo()` 源码里抠出来的）。
+ *
+ * ## 背景
+ *
+ * 已交过的作业（答题页 URL 带 `status=1`）**不能直接提交** ——
+ * 服务端一律回「作业已完成，无法提交」。
+ *
+ * 必须先在详情页点「重做」按钮，它内部执行：
+ * ```js
+ * $.ajax({
+ *   type: "get",
+ *   url: _HOST_CP2_ + "/work/phone/redo",
+ *   data: { workId, classId, courseId, workAnswerId },
+ *   success: function (data) {
+ *     if (data.status == 1) gotodo();   // 重置成功 → 跳答题页
+ *   }
+ * });
+ * ```
+ *
+ * 重置成功后作业状态变回「可做」，之后再提交才会被接受。
+ *
+ * ## 为什么之前一直失败
+ *
+ * 「重做」按钮在**详情页**上，而我们的流程是直接跳答题页 —— 从没点过它。
+ * 所以 `redoTimes` 是 5（还有次数），但服务端**不知道用户要重做**，
+ * 于是任何提交都被当成「已完成作业的非法提交」拒掉。
+ */
+export const REDO_PATH = "/work/phone/redo";
+
+/** 调「重做」接口把作业状态重置。 */
+export async function callRedo(
+  answerBaseUrl: string,
+  fields: Record<string, string>,
+): Promise<{ ok: boolean; msg: string; raw: string }> {
+  const base = new URL(answerBaseUrl, location.origin);
+  const redoUrl = base.origin + REDO_PATH;
+
+  /**
+   * ⚠️ 参数名必须和页面**完全一致**：
+   * `workId` / `classId` / `courseId` / `workAnswerId`。
+   *
+   * 注意 `workId` 取页面上的 `workRelationId`，
+   * `workAnswerId` 取 `workRelationAnswerId` —— 名字不一致，容易搞错。
+   */
+  const q = new URLSearchParams();
+  q.set("workId", fields["workRelationId"] ?? fields["workId"] ?? "");
+  q.set("classId", fields["classId"] ?? "");
+  q.set("courseId", fields["courseId"] ?? "");
+  q.set("workAnswerId", fields["workRelationAnswerId"] ?? fields["workAnswerId"] ?? "");
+
+  const full = redoUrl + "?" + q.toString();
+  try {
+    // eslint-disable-next-line no-console
+    console.warn(`[xxt_redo] GET ${full}`);
+    const res = await fetch(full, { method: "GET", credentials: "include" });
+    const raw = await res.text();
+    let ok = false;
+    let msg = "";
+    try {
+      const o = JSON.parse(raw) as { status?: number; msg?: string };
+      ok = o.status === 1;
+      msg = o.msg ?? "";
+    } catch {
+      msg = raw.slice(0, 120);
+    }
+    // eslint-disable-next-line no-console
+    console.warn(`[xxt_redo] -> status=${ok ? 1 : 0} msg=${msg} raw=${raw.slice(0, 160)}`);
+    return { ok, msg, raw };
+  } catch (e) {
+    return { ok: false, msg: String(e), raw: "" };
+  }
+}
+
+/**
  * 提交一道题。
  *
  * @param tempSave true = 暂存（不交分、不占提交次数）；false = 正式提交
@@ -147,9 +221,28 @@ export async function submitPaper(
   captchaCode?: string,
 ): Promise<SubmitResult> {
   const body = new URLSearchParams();
+  /**
+   * ⚠️⚠️ **`startsWith("type")` 会误删页面必需字段**（2026-11-15 修）。
+   *
+   * ## 问题
+   *
+   * 原来只排除「每题自己的 `type{qid}`」和「`score{qid}`」，
+   * 但用了**前缀匹配**：
+   * ```ts
+   * if (k.startsWith("type") || k.startsWith("score")) continue;
+   * ```
+   * 结果把 `questionDataType`（页面 JS 里 `$("#questionDataType").val()` 要用）
+   * 也一起干掉了。
+   *
+   * ## 现在
+   *
+   * 只排除**纯数字结尾**的题型/分数键（`type215435117`、`score215435117`），
+   * 保留 `questionDataType` / `typeText` 这类有意义的字段。
+   */
+  const perQRe = /^(?:type|score)\d+$/;
   for (const [k, v] of Object.entries(fields)) {
     if (k === "answer" || k === "answers") continue;
-    if (k.startsWith("type") || k.startsWith("score")) continue;
+    if (perQRe.test(k)) continue;
     body.set(k, v ?? "");
   }
   const qids: string[] = [];
@@ -170,6 +263,36 @@ export async function submitPaper(
   const submitUrl = url.origin + path + "?tempSave=" + (tempSave ? "true" : "false");
 
   let raw = "";
+  /**
+   * **正式提交诊断**（2026-11-15 加）：把实际发出的 URL 和关键字段打到日志。
+   *
+   * 排障「作业已完成，无法提交」需要确认：
+   * - URL 对不对（host / path / tempSave）
+   * - `questionDataType` / `answerwqbid` / `workRelationId` 这些关键字段在不在
+   */
+  try {
+    const keys = Array.from(body.keys());
+    const important = [
+      "questionDataType",
+      "answerwqbid",
+      "workRelationId",
+      "workRelationAnswerId",
+      "tempSave",
+      "questionId",
+      "index",
+      "enc",
+      "courseId",
+      "classId",
+    ].filter((k) => body.has(k));
+    // eslint-disable-next-line no-console
+    console.warn(
+      `[xxt_submit] 正式提交 url=${submitUrl} total=${body.toString().length}B keys=${keys.length} ` +
+        important.map((k) => `${k}=${(body.get(k) ?? "").slice(0, 28)}`).join(" | "),
+    );
+  } catch {
+    /* ignore */
+  }
+
   try {
     const res = await fetch(submitUrl, {
       method: "POST",
@@ -298,6 +421,32 @@ export function encodeAnswer(
         const byValueCi = options.find((o) => o.value.toLowerCase() === t.toLowerCase());
         if (byValueCi) {
           letters.push(byValueCi.value);
+          continue;
+        }
+        /**
+         * ⚠️ **保底：模型给了合法字母但 DOM 里找不到该选项**（2026-11-15 加）。
+         *
+         * ## 实测场景
+         *
+         * 图片题（题干+选项都在图里）：DOM 里可能只有 `<label>A.</label>`、
+         * `<label>B.</label>` 这种**残缺占位**，实际选项是 A~F 六个。
+         * 视觉模型正确读出了 "F"，但 `options` 里只有 A/B → 匹配失败。
+         *
+         * 之前这里 `return null`（宁可留人工也不猜），结果这些题全被跳过：
+         * ```
+         * 第 1 题：答案编码不了（题型码=0 值="F"），这题留给你自己做
+         * 提交完成：13/16 题成功
+         * ```
+         *
+         * ## 现在
+         *
+         * 只要模型给的是**合法单选字母**（A~H、单个字符），就直接用它 ——
+         * 学习通提交时按字母写值，不需要 DOM 里有对应元素。
+         *
+         * ⚠️ 仍然守铁律：**不猜**。只接受单个 A-H 字母，别的一律返回 null。
+         */
+        if (/^[A-Ha-h]$/.test(t)) {
+          letters.push(t.toUpperCase());
           continue;
         }
         return null; // 认不出就不写
