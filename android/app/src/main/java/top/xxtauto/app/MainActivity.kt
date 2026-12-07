@@ -1564,7 +1564,18 @@ eadChaptersFromDom 读活的 DOM。
                         startQueue(keys)
                     },
                     onSubmitDrafts = { selected ->
-                        // M3：提交（默认暂存模式）
+                        /**
+                         * M3：提交（默认暂存模式）。
+                         *
+                         * ⚠️ **这是「用户亲手确认」的唯一入口**（2026-12-07 修 #21）。
+                         *
+                         * `PreviewScreen` 的 `onSubmit` 只在用户点下
+                         * 「保存答案 / 确认提交 / 直接提交」并且过了二次确认弹窗后才回调。
+                         * 所以在这里置 `previewConfirmed=true` 是安全的；
+                         * 队列的自动推进走的是 `submitCurrentDrafts()`，不经过这里，
+                         * 因而不会被误判成「用户已确认」。
+                         */
+                        state.previewConfirmed = true
                         onSubmitImpl(selected)
                     },
                     onCaptchaSubmit = { code -> retryWithCaptcha(code) },

@@ -116,6 +116,11 @@ class QueueRunner(
                     return
                 }
                 update(idx) { it.copy(stage = "待确认", questionCount = total, autoCount = auto) }
+                /**
+                 * ⚠️ **每份作业进「待确认」都把确认标志清零**（2026-12-07 加）。
+                 * 否则上一份用户的确认会漏到这一份上，等于闸门形同虚设。
+                 */
+                state.previewConfirmed = false
                 state.tab = top.xxtauto.app.app.AppTab.Preview
                 state.addLog(
                     "queue", "info",
@@ -125,10 +130,58 @@ class QueueRunner(
             }
 
             "待确认" -> {
+                /**
+                 * ⛔ **用户确认闸门**（2026-12-07 修 #21）。
+                 *
+                 * ## 修的是什么
+                 *
+                 * 旧写法无条件 `submit()`：
+                 * ```kotlin
+                 * update(idx) { it.copy(stage = "暂存中") }
+                 * if (!state.submitting) submit()
+                 * ```
+                 * `state.submitting` 在队列自己 `submit()` 之后才为 true，
+                 * 第一次击穿时它还是 false → 直接交卷。
+                 * 触发源有四条，AI 一答完任一条回调都能击穿：
+                 *  - `MainActivity.onPageProbed`（`else if (state.queueRunning) step()`）
+                 *  - `state.onSubmitDone`
+                 *  - `runSolve` 末尾的 `queueRunner.step()`（两处）
+                 *  - `state.onQueueNext`
+                 * 用户看到的就是「AI 刚答完，还没核对就显示提交中」。
+                 *
+                 * ## 现在
+                 *
+                 * 只有用户在预览页**亲手点过**提交按钮（`state.previewConfirmed`）
+                 * 才往下走；否则原地返回、状态保持「待确认」，
+                 * 任何探针回调都只是空转，不会再自动交卷。
+                 */
+                if (!state.previewConfirmed) return
                 update(idx) { it.copy(stage = "暂存中") }
-                // 用户可能已在预览页点过提交（submitting=true）→ 不重复下发
-                if (!state.submitting) submit()
-            }
+                /**
+                 * ⚠️ **用户那次提交的结果可能已经到了**（2026-12-07 加）。
+                 *
+                 * 时序（正常路径）：
+                 * ```
+                 * 用户点「确认提交」
+                 *   → onSubmitDrafts: previewConfirmed = true
+                 *   → onSubmitImpl:    submitting = true, submitResultArrived = false
+                 *   → 页面交卷 → 注入脚本回报
+                 *   → AppState.onSubmitted: submitting = false, submitResultArrived = true
+                 *   → onSubmitDone → step()   ← 此刻才第一次进到本分支
+                 * ```
+                 * 所以进来时结果大概率**已经在了**，不能再 `submit()` 一次。
+                 * 直接就地重入一次状态机，让「暂存中」分支立刻收尾 ——
+                 * 否则要等下一次探针回调才推进，用户会看到队列干等着不动。
+                 *
+                 * `stepInner()` 是同一线程内重入（`stepping` 锁已被本层持有），
+                 * 用 `step()` 会被互斥锁挡掉、静默不推进。
+                 */
+                when (decidePendingConfirm(state.previewConfirmed, state.submitResultArrived, state.submitting)) {
+                    ConfirmAction.Settle -> stepInner()
+                    ConfirmAction.Submit -> submit()
+                    // 提交中 / 等用户：什么都不做
+                    else -> Unit
+                }            }
 
             "暂存中" -> {
                 /**
@@ -144,6 +197,12 @@ class QueueRunner(
                         error = if (ok) null else (state.submitDetails.firstOrNull() ?: "提交失败"),
                     )
                 }
+                /**
+                 * 本份作业的「用户确认」已消费 → 立刻清掉（2026-12-07 加）。
+                 * 不清的话下一份进「待确认」时若发生竞态，上一份的 true
+                 * 会让下一份直接跳过闸门。
+                 */
+                state.previewConfirmed = false
                 if (ok) {
                     state.addLog("queue", "info", "《${cur.homework.title}》已暂存")
                     waitAndNext()
@@ -244,4 +303,48 @@ class QueueRunner(
             state.queue = items
         }
     }
+
+    companion object {
+
+        /**
+         * **「待确认」阶段的推进决策**（2026-12-07 抽成纯函数，修 #21）。
+         *
+         * 抽出来的原因：`AppState` 依赖 Compose `mutableStateOf` + `android.util.Log`，
+         * 纯 JVM 单测跑不起来；判定逻辑留在 `stepInner()` 里就只能靠人工在真机复现，
+         * 而这正是这个 bug 藏了 8 天没被发现的原因。抽成纯函数后单测直接覆盖。
+         *
+         * @param previewConfirmed 用户是否已在预览页亲手点过提交（唯一闸门）
+         * @param submitResultArrived 本次提交结果是否已到达（`AppState.onSubmitted` 置位）
+         * @param submitting 是否正在提交
+         */
+        fun decidePendingConfirm(
+            previewConfirmed: Boolean,
+            submitResultArrived: Boolean,
+            submitting: Boolean,
+        ): ConfirmAction = when {
+            /**
+             * ⛔ 闸门：没确认就永远等。
+             * 这是 #21 的核心 —— 旧实现 `if (!submitting) submit()` 在这里直接击穿。
+             */
+            !previewConfirmed -> ConfirmAction.WaitUser
+            submitResultArrived -> ConfirmAction.Settle
+            submitting -> ConfirmAction.InFlight
+            else -> ConfirmAction.Submit
+        }
+    }
+}
+
+/** 「待确认」阶段该做什么。 */
+enum class ConfirmAction {
+    /** 用户还没点确认 → 原地等，绝不下发提交。 */
+    WaitUser,
+
+    /** 用户已确认、提交结果已到 → 就地收尾（进「暂存中」判成败）。 */
+    Settle,
+
+    /** 用户已确认、提交正在进行 → 等回调，别重复下发。 */
+    InFlight,
+
+    /** 用户已确认、还没提交过 → 正常下发提交。 */
+    Submit,
 }
