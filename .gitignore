@@ -15,6 +15,8 @@ recon/web-cache/
 recon/refs/
 recon/snapshots/
 recon/requests/
+# 第三方 AGP 源码反编译产物（14MB / 1976 文件，只读参考，可随时重新拉）
+recon/agp-sources/
 
 # 密钥
 .env
@@ -30,3 +32,23 @@ android/build/
 android/local.properties
 .gradle/
 *.apk
+
+# 临时脚手架：调试脚本 / 中间快照 / 抓下来的页面与图片
+# 用完即删（含 tmp_docx_media/ 这类中间目录），一律不入库
+tmp_*
+*.tmp
+
+# 教程视频（体积大，走网盘/本地交付，不入库）
+小嫂嫂助手-*.mp4
+
+# DSH 视觉路由的运行产物
+.dsh-vision-router/
+
+# ⚠️ 含真实 API Key 的配置清单，**绝不入库**（阿里百炼 sk- / Cloudflare cfut_ 明文）
+新手机配置清单.txt
+
+# 教程视频制作中间产物（64MB 音轨/帧/合成脚本，成品 mp4 另存根目录）
+recon/apikey-tutorial-*/
+
+# 第三方独立仓库（baidu-netdisk/bdpan-storage 是嵌套 git 仓库，按需单独 clone）
+tools/bdpan-storage/

@@ -508,6 +508,13 @@ class Scanner(
         )
         val qs = cached ?: state.paperQuestions
         if (qs.isEmpty()) {
+            // 答题页是「已过时效，不能操作!」提示页 → 判定失效，从列表清除（#23）
+            if (!state.paperTip.isNullOrBlank()) {
+                state.addLog("scan", "warn", "《${hw.title}》答题页为提示页：${state.paperTip}，判定失效")
+                state.markWorkExpired(hw)
+                nextWork()
+                return
+            }
             recordError(hw, "没采到题目（页面可能不是答题页）")
             return
         }
