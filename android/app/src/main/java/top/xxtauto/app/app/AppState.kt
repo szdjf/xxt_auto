@@ -783,6 +783,31 @@ class AppState {
     /** 正在提交。 */
     var submitting by mutableStateOf(false)
 
+    /**
+     * **用户已在预览页确认提交**（2026-12-07 加，修 #21「AI 做完没让确认就交卷」）。
+     *
+     * ## 为什么不能复用 [submitting] 当闸门
+     *
+     * 批量队列的 `submit()` → `submitCurrentDrafts()` → `onSubmitImpl()` 内部
+     * **自己就会把 `submitting` 置 true**。用它当「用户点过按钮」的判据是循环论证：
+     * 队列第一次击穿闸门后，`submitting=true` 反而会让判断看起来「用户确认过了」。
+     *
+     * ## 谁才能置 true
+     *
+     * **只有**预览页按钮那两条路径（`PreviewScreen` → `onSubmit` → `onSubmitImpl`），
+     * 在用户点下按钮 / 二次确认弹窗点「确认」之后、调 `onSubmitImpl` 之前置位。
+     * 队列自动推进、页面探针回调、`onSubmitDone` 一律不碰它。
+     *
+     * ## 谁负责清 false
+     *
+     * - 队列推进到下一份作业时（[QueueItem] 换项）；
+     * - 一份作业提交结束（成功/失败）后；
+     * - 用户离开预览页重新采集时。
+     *
+     * 否则上一份的确认会漏到下一份，等于又没闸门。
+     */
+    var previewConfirmed by mutableStateOf(false)
+
     /** 上次提交的结果摘要。 */
     var submitStatus by mutableStateOf<String?>(null)
 
