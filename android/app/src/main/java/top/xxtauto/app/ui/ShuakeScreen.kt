@@ -436,7 +436,11 @@ fun ShuakeScreen(
                  * 改回待刷时不需要从缓存里"复活"任何数据。
                  */
                 val pendingCourses = state.courses.filter {
-                    it.courseId !in state.noBrushCourseIds && it.courseId !in state.doneCourseIds
+                    top.xxtauto.app.shuake.ShuakeArchive.isPending(
+                        it.courseId,
+                        state.noBrushCourseIds,
+                        state.doneCourseIds,
+                    )
                 }
                 val doneCourses = state.courses.filter { it.courseId in state.doneCourseIds }
                 val noBrushCourses = state.courses.filter { it.courseId in state.noBrushCourseIds }

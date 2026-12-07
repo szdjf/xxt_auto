@@ -1862,10 +1862,13 @@ class AppState {
         /**
          * **全完成 → 交给宿主自动归档**（2026-12-01 加，需求二）。
          *
-         * 硬条件 `list.isNotEmpty()`：章节数为 0 的课永远不归档，
-         * 只可能进空课名单（上面那一段）。
+         * 硬条件「章节列表非空」由 [top.xxtauto.app.shuake.ShuakeArchive.shouldAutoArchive]
+         * 保证：章节数为 0 的课永远不归档，只可能进空课名单（上面那一段）。
+         *
+         * 其余「不要归档」的闸门（不用刷 / 手动移回过 / 已在名单里）
+         * 在宿主 `MainActivity.state.onMarkCourseDone` 里统一判，不在这里重复。
          */
-        if (list.isNotEmpty() && openCount == 0) {
+        if (top.xxtauto.app.shuake.ShuakeArchive.shouldAutoArchive(list)) {
             shuake.selectedCourse?.courseId?.takeIf { it.isNotBlank() }?.let { cid ->
                 onMarkCourseDone?.invoke(cid, list.size)
             }
