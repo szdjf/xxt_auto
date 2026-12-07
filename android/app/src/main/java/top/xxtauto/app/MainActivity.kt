@@ -12,6 +12,7 @@ import top.xxtauto.app.app.AppState
 import top.xxtauto.app.app.AppTab
 import top.xxtauto.app.app.KeyBackup
 import top.xxtauto.app.app.CourseArchivePrefs
+import top.xxtauto.app.app.ExpiredStore
 import top.xxtauto.app.app.ListCache
 import top.xxtauto.app.app.SettingsStore
 import top.xxtauto.app.login.LoginClient
@@ -841,9 +842,18 @@ eadChaptersFromDom 读活的 DOM。
          * 恢复到界面（秒开），网络拉取在后台照常进行，新数据到了就覆盖。
          */
         val listCache = ListCache(this)
-        listCache.loadHomeworks()?.takeIf { it.isNotEmpty() }?.let {
-            state.homeworks = it
-            state.addLog("worklist", "info", "缓存优先：先显示上次 ${it.size} 项作业，后台刷新中")
+        // 失效作业名单持久化（2026-12-07 #23）：冷启动回填，判定失效即落盘
+        val expiredStore = ExpiredStore(applicationContext)
+        state.loadExpired(expiredStore.all())
+        state.onWorkExpired = { hw ->
+            expiredStore.add(AppState.expiredKeyOf(hw.title, hw.course), hw.title, hw.course)
+        }
+        listCache.loadHomeworks()?.takeIf { it.isNotEmpty() }?.let { cached ->
+            val visible = cached.filterNot { h ->
+                expiredStore.isExpired(AppState.expiredKeyOf(h.title, h.course))
+            }
+            state.homeworks = visible
+            state.addLog("worklist", "info", "缓存优先：先显示上次 ${visible.size} 项作业，后台刷新中")
         }
         listCache.loadCourses()?.takeIf { it.isNotEmpty() }?.let {
             state.shuake.courses = it

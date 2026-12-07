@@ -363,6 +363,37 @@ class AppState {
     var homeworks by mutableStateOf<List<HomeworkItem>>(emptyList())
     var worklistLoadedAt by mutableStateOf(0L)
 
+    /**
+     * 已失效作业的稳定身份集合（标题|课程），由宿主从 [ExpiredStore] 回填。
+     * 失效作业在列表加载时直接过滤，不再出现在待办里。
+     */
+    private val expiredKeys = mutableSetOf<String>()
+
+    /** 一份作业被判定失效后的落盘回调（宿主写进 ExpiredStore）。 */
+    var onWorkExpired: ((HomeworkItem) -> Unit)? = null
+
+    /** 宿主冷启动回填失效名单。 */
+    fun loadExpired(keys: Set<String>) {
+        expiredKeys.clear()
+        expiredKeys.addAll(keys)
+    }
+
+    /**
+     * 标记一份作业已失效：从当前列表移除，并记入持久化名单。
+     * 刷新 / 重启后该作业不再出现。
+     */
+    fun markWorkExpired(hw: HomeworkItem) {
+        val key = expiredKeyOf(hw.title, hw.course)
+        if (expiredKeys.add(key)) {
+            onWorkExpired?.invoke(hw)
+        }
+        homeworks = homeworks.filterNot { it.taskrefId == hw.taskrefId }
+        addLog(
+            "worklist", "warn",
+            "《${hw.title}》[${hw.course.ifBlank { "无课程" }}] 已过期/不能操作，已从列表清除",
+        )
+    }
+
     /** 未提交的份数（总览页顶部那句结论）。 */
     val todoCount: Int get() = homeworks.count { it.isTodo }
 
@@ -2317,8 +2348,14 @@ class AppState {
         if (old.isEmpty()) return fresh
         if (fresh.isEmpty()) return old
 
-        /** key = 标题 + 课程（稳定的身份；taskrefId 不是）。 */
-        fun keyOf(h: HomeworkItem): String = "${h.title.trim()} ${h.course.trim()}"
+        /**
+         * key = 标题 + 课程（稳定的身份；taskrefId 不是）。
+         *
+         * ⚠️ **必须带分隔符**（2026-12-07 修）：原写法 `"${title}${course}"` 直接拼接，
+         * 「AB」+「C」与「A」+「BC」会撞成同一个 key，把两条不同作业合并成一条。
+         * 分隔符必须与 [expiredKeyOf] 保持一致，否则失效名单匹配不上。
+         */
+        fun keyOf(h: HomeworkItem): String = expiredKeyOf(h.title, h.course)
 
         val freshByKey = HashMap<String, HomeworkItem>()
         for (f in fresh) {
@@ -2396,6 +2433,13 @@ class AppState {
                     ref = parseRef(o.optJSONObject("ref")),
                 ),
             )
+        }
+
+        // 已确认失效（已过时效/不能操作）的作业不进列表（2026-12-07 #23）
+        val hiddenExpired = list.count { expiredKeys.contains(expiredKeyOf(it.title, it.course)) }
+        list.removeAll { expiredKeys.contains(expiredKeyOf(it.title, it.course)) }
+        if (hiddenExpired > 0) {
+            addLog("worklist", "info", "已隐藏 $hiddenExpired 份已失效作业")
         }
 
         /**
@@ -2611,6 +2655,9 @@ class AppState {
         const val MAX_LOGS = 400
         /** logcat tag，用 `adb logcat -s XXT` 过滤。 */
         const val TAG = "XXT"
+
+        /** 失效名单的稳定身份键：标题+课程（taskrefId 每次刷新会变，不能当键）。 */
+        fun expiredKeyOf(title: String, course: String): String = "${title.trim()}|${course.trim()}"
     }
 }
 

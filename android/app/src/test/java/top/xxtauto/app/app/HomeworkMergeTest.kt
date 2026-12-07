@@ -67,7 +67,7 @@ class HomeworkMergeTest {
     ): List<HomeworkItem> {
         if (old.isEmpty()) return fresh
         if (fresh.isEmpty()) return old
-        fun keyOf(h: HomeworkItem) = "${h.title.trim()} ${h.course.trim()}"
+        fun keyOf(h: HomeworkItem) = "${h.title.trim()}|${h.course.trim()}"
         val freshByKey = HashMap<String, HomeworkItem>()
         for (f in fresh) {
             val prev = freshByKey[keyOf(f)]
