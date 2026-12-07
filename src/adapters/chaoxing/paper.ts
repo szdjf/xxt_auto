@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 整卷收集（adapter 层）。
  *
  * 背景（实测 2026-11-03）：**答题页是一题一页**，`doHomeWork` 一次只返回一道题。
@@ -10,8 +10,8 @@
  * ⚠️ 全部用**同源 fetch**（credentials: include）——不发跨域请求、不导航、不改页面。
  */
 
-import { parseAnswerPage, parseAllQuestionsOnPage, type AnswerPageQuestion } from "./answer";
-import { triage, type TriageResult } from "../../core/triage";
+import { parseAnswerPage, parseAllQuestionsOnPage, type AnswerPageQuestion } from "./answer.ts";
+import { triage, type TriageResult } from "../../core/triage.ts";
 
 export interface PaperResult {
   /** 收集到的题目（按 index 顺序）。 */

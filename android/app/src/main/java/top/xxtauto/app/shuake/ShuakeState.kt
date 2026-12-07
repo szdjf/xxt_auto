@@ -443,3 +443,40 @@ enum class ShuakeMode {
     /** WebView 直接导航：能渲染，但会弹反爬验证码。 */
     NAVIGATE,
 }
+
+/**
+ * **刷课列表的归档判定**（2026-12-07 抽出，纯函数）。
+ *
+ * 抽出来的原因：这三条判定一处埋在 Compose 组合函数里（`ShuakeScreen` 的
+ * `pendingCourses` 局部变量）、一处埋在 `AppState.onShuakeChapters` 里，
+ * 都拿不到纯 JVM 单测。
+ *
+ * 而 `tests/course-archive.spec.ts` 里那份「测试」其实是**手抄了一遍逻辑的副本**
+ * （`partitionCourses` / `shouldAutoArchive` 在源码里根本不存在，
+ * 全仓 grep 零命中），代码改了它也不会红 —— 已删除，换成这里 + 真单测。
+ */
+object ShuakeArchive {
+
+    /**
+     * 一门课该不该出现在「待刷」主线里。
+     *
+     * 标了「不用刷」或已归档「已刷完」的课都不进主线。
+     * 对应 `ShuakeScreen.pendingCourses` 的 filter。
+     */
+    fun isPending(
+        courseId: String,
+        noBrush: Set<String>,
+        done: Set<String>,
+    ): Boolean = courseId !in noBrush && courseId !in done
+
+    /**
+     * 章节列表是否算「整课刷完」→ 可自动归档。
+     *
+     * ⚠️ **空列表绝不归档**：0 章节有两种可能 —— 解析失败，或这门课本来没章节。
+     * 把它当「刷完」会把解析失败的课误归档，用户再也看不到它。
+     *
+     * 对应 `AppState.onShuakeChapters` 里的 `list.isNotEmpty() && openCount == 0`。
+     */
+    fun shouldAutoArchive(chapters: List<ShuakeChapter>): Boolean =
+        chapters.isNotEmpty() && chapters.all { it.finished }
+}
