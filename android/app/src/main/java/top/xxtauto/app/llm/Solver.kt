@@ -507,15 +507,32 @@ object Solver {
             val stepCfg = if (model == cfg.model) cfg else cfg.copy(model = model)
             usedModel = stepCfg.model
             /**
-             * **token 预算按模型类型给**（2026-11-14）。
-             * OVH 的 Qwen3.x 推理型要给足；百炼 omni 非推理但转写+作答较长，给 1500。
+             * **token 预算按模型类型给**（2026-11-14 立，2026-12-07 修）。
+             *
+             * ## 2026-12-07 实测发现的漏洞
+             *
+             * 旧写法只有「OVH + Qwen3」拿到 4000，**其它一律 500**。
+             * 但默认厂商是**商汤**（`LlmProviders.default = SenseNova`），
+             * 而 `sensenova-6.8-flash` 是**带思考的模型** —— 实测：
+             *
+             * | max_tokens | finish_reason | content | reasoning |
+             * |---|---|---|---|
+             * | 500 | `length` | **空** | 1562 字符（全被思考吃掉） |
+             * | 2048 | `stop` | 正常 | 142 字符 |
+             *
+             * 也就是说：默认配置下图片题长表格必然 `content` 为空 →
+             * 上层当成「模型没答出来」→ 掉进 OCR 兜底瞎猜 → 这就是
+             * 「图片选择题失分」的直接原因之一。
+             *
+             * 验证码这种短输出 500 够用（实测 content=pSXm, 121 字符思考），
+             * 但题图转写/作答远超这个量，不能靠「多数情况够」来定预算。
+             *
+             * ## 现在
+             *
+             * 凡是**可能带思考**的端点和模型，都给足；只有确定直出的才给 500。
+             * 智谱 GLM-4V 系列上限 1024（传超会 HTTP 400 码 1210），单独按上限给。
              */
-            val budget = when {
-                isOvhEndpoint(cfg.baseUrl) && stepCfg.model.contains("Qwen3", ignoreCase = true) ->
-                    OVH_REASONING_MAX_TOKENS
-                isDashscopeEndpoint(cfg) -> 1500
-                else -> 500
-            }
+            val budget = visionTokenBudget(stepCfg)
             r = client.chat(stepCfg, msgs, jsonMode = true, maxTokens = budget)
             if (r is LlmResult.Ok) {
                 diag.append(" | $model OK")
@@ -699,6 +716,84 @@ object Solver {
      * `content` 空）；给到 4000 就能正常输出 `{"answer":"A",...}`，耗时 11 秒。
      */
     private const val OVH_REASONING_MAX_TOKENS = 4000
+
+    /**
+     * **智谱 GLM-4V 的 token 上限**（2026-12-07 实测）。
+     *
+     * 厂商硬限制 `[1, 1024]`，传 2048 会直接：
+     * ```
+     * HTTP 400 {"error":{"code":"1210","message":"max_tokens参数非法：限制数值范围[1,1024]"}}
+     * ```
+     * 整条视觉链因此全灭。所以这里给到上限值，不多给。
+     */
+    private const val ZHIPU_VISION_MAX_TOKENS = 1024
+
+    /**
+     * **思考型视觉模型的 token 预算**（2026-12-07 加）。
+     *
+     * ## 为什么必须给足
+     *
+     * 实测 `sensenova-6.8-flash` 转写 831×597 的表格题图：
+     *
+     * | max_tokens | finish_reason | content | reasoning |
+     * |---|---|---|---|
+     * | 500 | `length` | **空** | 1562 字符 |
+     * | 2048 | `stop` | 正常转写 | 142 字符 |
+     *
+     * 思考链先把预算吃光，正文一个字都没吐出来，`finish_reason=length`。
+     * 上层看到 `content` 空就当成「模型答不出」，于是掉进 OCR 兜底瞎猜 ——
+     * 这正是「图片题莫名失分」的直接原因。
+     *
+     * 2048 是权衡值：够 800 字量级的题图转写 + 思考，又不至于拖太久。
+     */
+    private const val THINKING_VISION_MAX_TOKENS = 2048
+
+    /**
+     * **图片题的 token 预算决策**（2026-12-07 从 `attemptVisionChain` 抽出，纯函数）。
+     *
+     * 抽出来的原因：预算给错是**静默失败** —— 不报错，只是 `finish_reason=length`
+     * 且 `content` 为空，上层当成「模型答不出」，悄悄掉进 OCR 兜底瞎猜。
+     * 这种 bug 靠人工在真机上根本看不出来，必须能被单测钉住。
+     *
+     * 各厂商的约束（全部实测，见 [THINKING_VISION_MAX_TOKENS] 注释）：
+     *
+     * | 端点/模型 | 预算 | 依据 |
+     * |---|---|---|
+     * | OVH + Qwen3.x | 4000 | 推理型，500 会截断 |
+     * | 百炼 omni | 1500 | 转写+作答较长 |
+     * | 智谱 GLM-4V | 1024 | **厂商硬上限，超了 HTTP 400 码 1210** |
+     * | 商汤 / 豆包 | 2048 | 带思考链，500 会全被思考吃光 |
+     * | 其它 | 500 | 直出型够用 |
+     */
+    fun visionTokenBudget(cfg: LlmConfig): Int = when {
+        isOvhEndpoint(cfg.baseUrl) && cfg.model.contains("Qwen3", ignoreCase = true) ->
+            OVH_REASONING_MAX_TOKENS
+        isDashscopeEndpoint(cfg) -> 1500
+        /** 智谱 GLM-4V：厂商硬上限 1024，超了直接 400。 */
+        isZhipuEndpoint(cfg) -> ZHIPU_VISION_MAX_TOKENS
+        /** 商汤/豆包等思考型：给足，避免被思考吃光 content。 */
+        isThinkingProneEndpoint(cfg) -> THINKING_VISION_MAX_TOKENS
+        else -> 500
+    }
+
+    /** 智谱端点判断（含 open.bigmodel.cn 与 providerId）。 */
+    fun isZhipuEndpoint(cfg: LlmConfig): Boolean {
+        if (cfg.providerId == "zhipu") return true
+        return cfg.baseUrl.contains("bigmodel.cn", ignoreCase = true)
+    }
+
+    /**
+     * 是否属于「可能带思考链」的端点 —— 这类必须给足 token。
+     *
+     * 目前确认会带思考的：商汤（sensenova-6.8-flash / -lite）、豆包方舟。
+     * 百炼/OVH 已有各自的分支，不重复进来。
+     */
+    fun isThinkingProneEndpoint(cfg: LlmConfig): Boolean {
+        val b = cfg.baseUrl
+        if (b.contains("sensenova.cn", ignoreCase = true)) return true
+        if (b.contains("ark.cn-beijing.volces.com", ignoreCase = true)) return true
+        return cfg.providerId == "sensenova" || cfg.providerId == "ark"
+    }
 
     /**
      * **图片题并发上限**（2026-11-13 加）。
