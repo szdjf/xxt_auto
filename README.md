@@ -6,6 +6,50 @@
 
 ---
 
+## 📹 视频教程
+
+> 视频托管在 [Releases v4.1.10](https://github.com/szdjf/xxt_auto/releases/tag/v4.1.10)（点击展开）
+
+<details>
+<summary><b>▶️ 点击展开播放：完整教程（2 分 52 秒）</b></summary>
+
+[![完整教程](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-full-tutorial.mp4)](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-full-tutorial.mp4)
+
+**直接下载**：[xxt-auto-full-tutorial.mp4](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-full-tutorial.mp4)
+
+</details>
+
+<details>
+<summary><b>▶️ 点击展开播放：使用教程（1 分 41 秒）</b></summary>
+
+[![使用教程](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-usage-tutorial.mp4)](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-usage-tutorial.mp4)
+
+**直接下载**：[xxt-auto-usage-tutorial.mp4](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-usage-tutorial.mp4)
+
+</details>
+
+<details>
+<summary><b>▶️ 点击展开播放：API-Key 获取教程（1 分 11 秒）</b></summary>
+
+[![API-Key 获取教程](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-apikey-tutorial.mp4)](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-apikey-tutorial.mp4)
+
+**直接下载**：[xxt-auto-apikey-tutorial.mp4](https://github.com/szdjf/xxt_auto/releases/download/v4.1.10/xxt-auto-apikey-tutorial.mp4)
+
+</details>
+
+### 视频讲了什么
+
+| 视频 | 内容 |
+|---|---|
+| 使用教程 | 登录 → 作业总览 → 刷课全流程（拉课 / 倍速 / 章节切换） |
+| API-Key 获取教程 | 商汤日日新免费 Key 的获取与配置（Key 全程打码） |
+| 完整教程 | 上面两段合并版 |
+
+> 💡 视频中的 API Key **已全部像素化打码**（不可逆处理）。教程演示用的是商汤日日新的免费额度，
+> 请自行到 [sensenova.cn](https://sensenova.cn) 注册获取，不要使用任何第三方 Key。
+
+---
+
 ## 项目结构
 
 ```
@@ -53,26 +97,33 @@
 
 ## 开发
 
+### 快速开始
+
 ```bash
-# 安装依赖
+# 注入脚本（产出 dist/xxt-auto.user.js，Tampermonkey 直接装）
 npm install
-
-# 类型检查
-npm run typecheck
-
-# 跑注入脚本测试（79 个用例）
-npm test
-
-# 构建用户脚本 → dist/
 npm run build
+
+# Android 壳
+cd android && ./gradlew assembleDebug     # 产物：app/build/outputs/apk/debug/
 ```
 
-### 构建 Android 壳
+### 常用命令
+
+```bash
+npm install          # 安装依赖
+npm run typecheck    # 类型检查
+npm test             # 跑注入脚本测试（79 个用例）
+npm run build        # 构建用户脚本 → dist/
+npm run watch        # 监听重建
+```
+
+构建 Android 壳：
 
 ```bash
 cd android
-./gradlew assembleDebug          # 产物：app/build/outputs/apk/debug/
-./gradlew assembleRelease        # 需自备签名 keystore（不入库）
+./gradlew assembleDebug          # 调试包
+./gradlew assembleRelease        # 发布包（需自备签名 keystore，不入库）
 ```
 
 ## 架构约定
@@ -88,6 +139,7 @@ cd android
 - [`docs/需求文档.md`](docs/需求文档.md) — 功能需求、验收标准
 - [`docs/开发文档.md`](docs/开发文档.md) — 实现细节、API 链路、踩坑记录
 - [`docs/vision-baseline.md`](docs/vision-baseline.md) — 视觉模型准确率基线
+- [`docs/github-push.md`](docs/github-push.md) — 发布记录：发布前审计了什么、历史怎么清洗的
 
 ## License
 
