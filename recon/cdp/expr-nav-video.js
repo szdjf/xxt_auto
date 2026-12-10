@@ -1,0 +1,1 @@
+(() => { location.href = "http://127.0.0.1:8899/fake-video.html?chapter=1"; return "go"; })()
