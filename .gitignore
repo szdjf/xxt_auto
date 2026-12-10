@@ -69,3 +69,7 @@ recon/apikey-tutorial-*/
 
 # 第三方独立仓库（baidu-netdisk/bdpan-storage 是嵌套 git 仓库，按需单独 clone）
 tools/bdpan-storage/
+
+# Python ����
+__pycache__/
+*.pyc
