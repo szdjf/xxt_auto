@@ -18,6 +18,23 @@ recon/requests/
 # 第三方 AGP 源码反编译产物（14MB / 1976 文件，只读参考，可随时重新拉）
 recon/agp-sources/
 
+# ⚠️ 公开发布前清理（2026-12-10）：以下内容曾进过 git 历史，
+#    已用 git-filter-repo 重写历史移除，此处永久排除防止再次误提交。
+#    原因：含真实 API Key / DSH 源码 / 第三方版权代码 / 登录态截图
+recon/cdp/            # 含明文 API Key 的 CDP 调试脚本
+recon/shots/          # 187 张登录态截图（含真实账号界面）
+recon/probe-logs/     # 真机 logcat 原始日志
+recon/refs-shuake/    # 第三方用户脚本源码（版权，非本项目）
+recon/zhlocales/      # 第三方 Monaco locale 包（70 文件）
+recon/ck.db.c         # 抓包落地的 SQLite（含会话数据）
+recon/dsh_*           # DSH Harness 自身构建产物（他人项目）
+recon/mock/*.log
+recon/mock/*.err
+.dsh-vision-router/   # DSH 视觉路由运行产物
+
+# 本地审计脚本（一次性工具，用完即删）
+.audit/
+
 # 密钥
 .env
 .env.*
