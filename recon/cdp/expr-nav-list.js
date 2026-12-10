@@ -1,0 +1,1 @@
+(() => { location.href = "https://mooc1-api.chaoxing.com/work/stu-work"; return "go"; })()
