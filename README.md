@@ -1,0 +1,94 @@
+# 小嫂嫂助手 · xxt_auto
+
+超星学习通（chaoxing）作业 / 刷课自动化助手。**Android 原生壳 + TypeScript 注入脚本**双端架构：原生壳负责登录与界面，注入脚本负责页面内采集与作答。
+
+> ⚠️ **免责声明**：本项目仅用于技术学习与自动化研究。请遵守目标站点的服务条款，使用自己的账号，并对使用后果负责。
+
+---
+
+## 项目结构
+
+```
+.
+├── android/                  # Android 原生壳（Kotlin + Jetpack Compose）
+│   └── app/src/main/java/top/xxtauto/app/
+│       ├── app/              # 全局状态、过期存储、密钥备份
+│       ├── llm/              # LLM 客户端 / 多厂商路由 / 答题求解
+│       ├── login/            # 登录、页面解析、敏感字段脱敏
+│       ├── net/              # 简易 HTTP 客户端、请求节奏闸门
+│       ├── queue/            # 任务队列（含「确认闸门」）
+│       ├── scan/             # 试卷采集与本地缓存
+│       ├── shuake/           # 刷课状态机 + 保活服务
+│       ├── ui/               # Compose 界面（总览/预览/答题/刷课/设置）
+│       └── web/              # WebView 外壳与 JS 桥
+├── src/                      # 注入脚本（TypeScript → Tampermonkey user.js）
+│   ├── main.ts               # 入口：只读探测 + 命令注册
+│   ├── core/                 # 状态容器、题型分流
+│   ├── platform/bridge.ts    # 宿主 ⇄ 注入脚本 的本地 JS 桥
+│   └── adapters/chaoxing/    # 站点适配层（探测/试卷/答题/提交/刷课）
+├── tests/                    # 注入脚本单测（node:test，79 个用例）
+├── tools/                    # 视觉基线评测、CDP 调试脚本
+├── recon/                    # 侦察产物（大部分不入库，见 .gitignore）
+└── docs/                     # 需求文档 / 开发文档 / 视觉基线
+```
+
+## 技术栈
+
+| 层 | 技术 |
+|---|---|
+| 注入脚本 | TypeScript 7 + Vite 8 + vite-plugin-monkey（输出 `.user.js`） |
+| Android 壳 | Kotlin + Jetpack Compose（Material 3） |
+| 测试 | `node --experimental-strip-types --test`（79 用例，零额外依赖） |
+| 视觉链路 | 多厂商 LLM 路由（文本模型 + 视觉模型分离） |
+
+## 核心能力
+
+- **作业总览**：原生列表展示未交 / 已交 / 低分作业，支持「交后可改」作业自动转正式提交
+- **AI 作答**：按题型构成分流（auto / manual），文本题与图片题走不同链路
+- **图片题**：题干图 + 选项图整张发给视觉模型，转写式 prompt 降低 token 消耗
+- **验证码**：图片验证码走视觉模型识别，含章节验证码自动重试
+- **刷课**：拉课 → 剔空课 → 拉章节 → 视频播放 + 倍速（实测有效倍速显示）
+- **确认闸门**：AI 答完必须**用户亲手确认**才提交，不做全自动代交
+- **速率闸门**：请求节奏控制 + 反爬退避（30/60/120s 翻倍）
+
+## 开发
+
+```bash
+# 安装依赖
+npm install
+
+# 类型检查
+npm run typecheck
+
+# 跑注入脚本测试（79 个用例）
+npm test
+
+# 构建用户脚本 → dist/
+npm run build
+```
+
+### 构建 Android 壳
+
+```bash
+cd android
+./gradlew assembleDebug          # 产物：app/build/outputs/apk/debug/
+./gradlew assembleRelease        # 需自备签名 keystore（不入库）
+```
+
+## 架构约定
+
+1. **只读优先**：注入脚本默认只读探测，不点击页面控件、不导航页面
+2. **用户确认闸门**：任何写入（提交作业）必须经用户显式确认
+3. **不伪造进度**：进度由播放器按真实播放时长自行上报，不调用进度打点接口
+4. **凭证外置**：API Key 由用户在 App 内填写，本地加密存储，**不入库**
+5. **适配层隔离**：所有站点相关逻辑收敛在 `src/adapters/chaoxing/`，core 层不感知站点细节
+
+## 文档
+
+- [`docs/需求文档.md`](docs/需求文档.md) — 功能需求、验收标准
+- [`docs/开发文档.md`](docs/开发文档.md) — 实现细节、API 链路、踩坑记录
+- [`docs/vision-baseline.md`](docs/vision-baseline.md) — 视觉模型准确率基线
+
+## License
+
+MIT，见 [LICENSE](LICENSE)。
