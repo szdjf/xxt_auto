@@ -4,6 +4,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- App 内更新（2026-12-11）：下载新版 APK 后调系统安装器覆盖安装（同签名，不用卸载） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <!--
         刷课后台保活（2026-11-27）。
         用户反馈「一退出软件（不清后台）刷课就停了」：Activity 退到后台后
@@ -61,8 +64,18 @@
             </intent-filter>
         </activity>
 
-        <!-- 刷课后台保活前台服务（自动刷课开启时运行，关闭即停） -->
-        <service
+        <!-- App 内更新安装：FileProvider 共享已下载 APK 给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- 刷课后台保活前台服务（自动刷课开启时运行，关闭即停） -->        <service
             android:name=".shuake.ShuakeKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="specialUse">

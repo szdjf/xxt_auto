@@ -268,7 +268,7 @@ eadChaptersFromDom 读活的 DOM。
 
     /** 用 KeyBackup 里的百炼 key 拼一份国内直连视觉配置（没有 key 返回 null）。 */
     private fun dashscopeVisionBackup(): LlmConfig? {
-        val key = KeyBackup.load(this)["dashscope"] ?: return null
+        val key = KeyBackup.load(this, settings.backupPassphrase.ifBlank { null })["dashscope"] ?: return null
         if (key.isBlank()) return null
         return LlmConfig(
             providerId = "dashscope",
@@ -481,6 +481,17 @@ eadChaptersFromDom 读活的 DOM。
         if (restoredKeys > 0) {
             state.addLog("llm", "info", "已从 Download/xxt_auto/keys.json 恢复 $restoredKeys 个厂商的 API Key")
         }
+
+        // App 内更新：启动后后台悄悄查 GitHub 最新版（失败静默，有新版才弹窗）
+        Thread {
+            val info = top.xxtauto.app.app.AppUpdater.checkLatest(applicationContext)
+            if (info != null) {
+                runOnUiThread {
+                    state.updateInfo = info
+                    state.addLog("update", "info", "发现新版本 v${info.versionName}，已提示更新")
+                }
+            }
+        }.start()
 
         /**
          * **申请存储权限**（2026-11-06 加 · Android 10 兼容）。

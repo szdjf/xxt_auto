@@ -1249,6 +1249,7 @@ private fun KeyStorageCard(
     // 每次重组都重新查（用户可能在系统设置里刚授权回来）
     var granted by remember { mutableStateOf(top.xxtauto.app.app.KeyBackup.hasPermission(ctx)) }
     var backupMsg by remember { mutableStateOf<String?>(null) }
+    var passphrase by remember { mutableStateOf(settings.backupPassphrase) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1294,6 +1295,22 @@ private fun KeyStorageCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.xxt.textSecondary,
                 )
+                Spacer(Modifier.height(XxtDimens.spaceSm))
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = { passphrase = it },
+                    label = { Text("备份口令（换手机恢复用，可留空）") },
+                    placeholder = { Text("留空 = 只在本机自动恢复；填了 = 换手机输同一口令也能恢复") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(XxtDimens.spaceXs))
+                Text(
+                    "⚠️ 口令只在备份/恢复那一刻用，不写进备份文件；请自己记牢，App 里看不回。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.xxt.textSecondary,
+                )
             }
 
             backupMsg?.let {
@@ -1310,12 +1327,14 @@ private fun KeyStorageCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(XxtDimens.spaceSm)) {
                     OutlinedButton(
                         onClick = {
+                            settings.backupPassphrase = passphrase
+                            val pass = passphrase.ifBlank { null }
                             // 把当前所有厂商的 key 都刷一遍备份
                             var n = 0
                             top.xxtauto.app.llm.LlmProviders.all.forEach { p ->
                                 val k = settings.apiKeyFor(p.id)
                                 if (k.isNotBlank()) {
-                                    top.xxtauto.app.app.KeyBackup.save(ctx, p.id, k)
+                                    top.xxtauto.app.app.KeyBackup.save(ctx, p.id, k, pass)
                                     n++
                                 }
                             }
@@ -1326,6 +1345,7 @@ private fun KeyStorageCard(
                                     ctx,
                                     top.xxtauto.app.app.SettingsStore.CAPTCHA_BACKUP_ID,
                                     captchaKey,
+                                    pass,
                                 )
                                 n++
                             }
@@ -1339,7 +1359,8 @@ private fun KeyStorageCard(
 
                     OutlinedButton(
                         onClick = {
-                            val n = settings.restoreKeysFromBackup()
+                            settings.backupPassphrase = passphrase
+                            val n = settings.restoreKeysFromBackup(passphrase.ifBlank { null })
                             backupMsg = if (n > 0) {
                                 "从备份恢复了 $n 个厂商的 Key，回上面看看"
                             } else {

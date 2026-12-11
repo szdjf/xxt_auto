@@ -347,6 +347,13 @@ class AppState {
      */
     var showDisclaimer by mutableStateOf(false)
 
+    /** App 内更新检查结果（有新版时非空，驱动升级弹窗）。 */
+    var updateInfo by mutableStateOf<UpdateInfo?>(null)
+    /** 更新下载进度（0~1），-1 表示不在下载。 */
+    var updateProgress by mutableStateOf(-1f)
+    /** 更新下载失败提示。 */
+    var updateError by mutableStateOf<String?>(null)
+
     var loginBusy by mutableStateOf(false)
     var loginError by mutableStateOf<String?>(null)
 
@@ -2840,6 +2847,20 @@ data class BlankWork(
 )
 
 /**
+ * **App 内更新信息**（GitHub Release 检查）。
+ *
+ * 检查源：`https://api.github.com/repos/szdjf/xxt_auto/releases/latest`（公开仓库，免 token）。
+ * 有新版时填这里，AppRoot 弹窗提示，点「立即更新」下载 APK 并调系统安装器覆盖安装。
+ */
+data class UpdateInfo(
+    val versionName: String,
+    val versionCode: Int,
+    val apkUrl: String,
+    val releaseNotes: String,
+    val htmlUrl: String,
+)
+
+/**
  * 设置存储（SharedPreferences 封装）。
  *
  * ⚠️ 2026-07-07 修：这里原来缺了 `class SettingsStore(context: Context) {` 的类头，
@@ -2866,9 +2887,9 @@ class SettingsStore(context: Context) {
      *
      * 返回恢复成功的厂商数（给 MainActivity 打日志用）。
      */
-    fun restoreKeysFromBackup(): Int {
+    fun restoreKeysFromBackup(passphrase: String? = null): Int {
         if (!KeyBackup.hasPermission(appContext)) return 0
-        val saved = KeyBackup.load(appContext)
+        val saved = KeyBackup.load(appContext, passphrase)
         if (saved.isEmpty()) return 0
         var restored = 0
         saved.forEach { (pid, key) ->
@@ -2927,13 +2948,24 @@ class SettingsStore(context: Context) {
      *    卸载重装后 `restoreKeysFromBackup()` 能读回来，用户不用重打。
      *    没存储权限时 `KeyBackup.save` 内部静默跳过，不影响功能。
      */
+    /**
+     * **备份口令**（B 方案：用户可能会换手机）。
+     *
+     * 填了口令 → `keys.json` 用 PBKDF2(口令) 加密，换手机输同一口令即可恢复；
+     * 留空 → 设备模式（ANDROID_ID 派生），同机自动恢复、换机解不开。
+     * 口令只存 App 私有 SP（卸载即丢，换机靠用户记忆重新输入）。
+     */
+    var backupPassphrase: String
+        get() = sp.getString("backupPassphrase", "") ?: ""
+        set(v) = sp.edit().putString("backupPassphrase", v).apply()
+
     var apiKey: String
         get() = sp.getString("apiKey", "") ?: ""
         set(v) {
             sp.edit().putString("apiKey", v).apply()
             // 双写外部备份（按当前厂商记）
             if (v.isNotBlank()) {
-                KeyBackup.save(appContext, providerId, v)
+                KeyBackup.save(appContext, providerId, v, backupPassphrase.ifBlank { null })
             }
         }
 
@@ -2960,7 +2992,7 @@ class SettingsStore(context: Context) {
         // 外部备份按厂商记（apiKey 的 setter 已按当前厂商写了一份，
         // 这里再显式写一遍，保证切厂商时也不会记错）
         if (key.isNotBlank()) {
-            KeyBackup.save(appContext, providerId, key)
+            KeyBackup.save(appContext, providerId, key, backupPassphrase.ifBlank { null })
         }
     }
 
@@ -3006,10 +3038,10 @@ class SettingsStore(context: Context) {
         set(v) {
             sp.edit().putString("captchaApiKey", v).apply()
             if (v.isNotBlank()) {
-                KeyBackup.save(appContext, CAPTCHA_BACKUP_ID, v)
+                KeyBackup.save(appContext, CAPTCHA_BACKUP_ID, v, backupPassphrase.ifBlank { null })
             } else {
                 // 显式清空 → 备份里也删掉这一项
-                KeyBackup.save(appContext, CAPTCHA_BACKUP_ID, "")
+                KeyBackup.save(appContext, CAPTCHA_BACKUP_ID, "", backupPassphrase.ifBlank { null })
             }
         }
 

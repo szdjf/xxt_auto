@@ -595,6 +595,99 @@ fun AppRoot(
             },
         )
     }
+
+    // ── App 内更新弹窗（2026-12-11 加）──────────────────────────────
+    // 启动时后台查 GitHub Release（MainActivity）；有新版非空 → 这里弹窗。
+    // 「立即更新」→ 下载中显示进度 → 下载完调系统安装器覆盖安装（不用卸载）。
+    // 没装应用权限时先跳系统设置授权，授权回来再点一次即可。
+    val upd = state.updateInfo
+    if (upd != null) {
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        val downloading = state.updateProgress >= 0f
+        AlertDialog(
+            onDismissRequest = {
+                if (!downloading) {
+                    top.xxtauto.app.app.AppUpdater.markSkipped(ctx, upd.versionCode)
+                    state.updateInfo = null
+                }
+            },
+            title = { Text("发现新版本 v${upd.versionName}") },
+            text = {
+                Column {
+                    Text(
+                        "不用卸载，直接在 App 里更新就行（登录和 Key 都保留）。",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (upd.releaseNotes.isNotBlank()) {
+                        Spacer(Modifier.height(XxtDimens.spaceSm))
+                        Text(
+                            upd.releaseNotes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 8,
+                        )
+                    }
+                    if (downloading) {
+                        Spacer(Modifier.height(XxtDimens.spaceSm))
+                        LinearProgressIndicator(
+                            progress = { state.updateProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(XxtDimens.spaceXs))
+                        Text(
+                            "正在下载…${(state.updateProgress * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    state.updateError?.let { err ->
+                        Spacer(Modifier.height(XxtDimens.spaceSm))
+                        Text(
+                            err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !downloading,
+                    onClick = {
+                        if (!top.xxtauto.app.app.AppUpdater.canInstall(ctx)) {
+                            top.xxtauto.app.app.AppUpdater.requestInstallPermission(ctx)
+                            state.updateError = "请在系统设置里允许「安装未知来源应用」，回来再点一次「立即更新」"
+                            return@Button
+                        }
+                        state.updateError = null
+                        state.updateProgress = 0f
+                        top.xxtauto.app.app.AppUpdater.downloadApk(
+                            ctx, upd,
+                            onProgress = { state.updateProgress = it },
+                            onDone = { file ->
+                                state.updateProgress = -1f
+                                if (file != null) {
+                                    state.updateInfo = null
+                                    top.xxtauto.app.app.AppUpdater.installApk(ctx, file)
+                                } else {
+                                    state.updateError = "下载失败，请检查网络后重试（或去设置页手动下载）"
+                                }
+                            },
+                        )
+                    },
+                    shape = XxtDimens.pill,
+                ) { Text(if (downloading) "下载中…" else "立即更新") }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !downloading,
+                    onClick = {
+                        top.xxtauto.app.app.AppUpdater.markSkipped(ctx, upd.versionCode)
+                        state.updateInfo = null
+                    },
+                ) { Text("稍后") }
+            },
+        )
+    }
 }
 
 /**
