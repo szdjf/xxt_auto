@@ -55,8 +55,8 @@ android {
          *
          * `versionCode` 必须**单调递增**（34 → 40），否则覆盖安装会被拒。
          */
-        versionCode = 61
-        versionName = "4.2.9"
+        versionCode = 62
+        versionName = "4.2.10"
         resourceConfigurations += listOf("zh", "en")
 
         /**

@@ -1,6 +1,7 @@
 package top.xxtauto.app.llm
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -152,17 +153,26 @@ class VisionTokenBudgetTest {
      * | sensenova-6.9-flash | 3/4 | 0.69 | 商汤链首位 |
      * | sensenova-6.8-flash | 2/4 | 0.79 | 分高但半数答案在 reasoning，退第二 |
      * | glm-4v-flash | 4/4 | 0.61 | 智谱链首位（唯一的稳定免费视觉档） |
-     * | glm-4.6v-flash | 0/4（全 429） | — | 免费但当前被挤爆，只能排后面等着 |
+     * | glm-4.6v-flash | 0/4（全 429） | — | 官方标免费但实测一直挤爆，**已从链里删掉** |
      *
-     * 谁要是把 4.6V 挪到前面，图片题每题都会白等一次 429；谁要把 6.8-flash
-     * 挪回商汤链首位，等于把成功率从 75% 降回 50%。
+     * 谁要把 6.8-flash 挪回商汤链首位，等于把成功率从 75% 降回 50%。
+     * 至于「用不了的模型」—— 用户明确要求直接删掉，不要再留着白等 429。
      */
     @Test
     fun `视觉链首位必须是实测成功率最高的模型`() {
         assertEquals("sensenova-6.9-flash", Solver.SENSENOVA_VISION_CHAIN.first())
         assertEquals("glm-4v-flash", Solver.ZHIPU_VISION_CHAIN.first())
-        // 4.6V 仍然保留在链里 —— 限制是临时的，拥堵解除后应当自动顶上
-        assertTrue(Solver.ZHIPU_VISION_CHAIN.contains("glm-4.6v-flash"))
+    }
+
+    @Test
+    fun `用不了的模型不许留在视觉链里`() {
+        // 4.6V 长期 429、4.5V 余额不足、u1.6-lite 服务池不可用（均 2026-12-16 实测）
+        assertFalse(
+            "glm-4.6v-flash 实测一直 429，不应再留在链里",
+            Solver.ZHIPU_VISION_CHAIN.contains("glm-4.6v-flash"),
+        )
+        assertFalse(Solver.ZHIPU_VISION_CHAIN.contains("glm-4.5v"))
+        assertFalse(Solver.SENSENOVA_VISION_CHAIN.contains("sensenova-u1.6-lite"))
     }
 
     @Test

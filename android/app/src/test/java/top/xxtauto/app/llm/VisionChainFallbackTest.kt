@@ -71,7 +71,7 @@ class VisionChainFallbackTest {
         server.stop(0)
     }
 
-    /** 走智谱分支：`isZhipuEndpoint` 认 providerId，链上会有 4v-flash → 4.6v → thinking。 */
+    /** 走智谱分支：`isZhipuEndpoint` 认 providerId，链上现在是 4v-flash → 4.1v-thinking（4.6v 因长期 429 已删）。 */
     private fun cfg() = LlmConfig(
         providerId = "zhipu",
         baseUrl = "http://127.0.0.1:${server.address.port}/v1",
@@ -104,13 +104,13 @@ class VisionChainFallbackTest {
     @Test
     fun `首个模型只吐散文时继续试下一个模型`() {
         replies["glm-4v-flash"] = prose
-        replies["glm-4.6v-flash"] = """{"transcription":"表格","answer":"B","confidence":"high"}"""
+        replies["glm-4.1v-thinking-flash"] = """{"transcription":"表格","answer":"B","confidence":"high"}"""
         val r = Solver.solve(client, cfg(), listOf(imageQ()))
         val d = r.drafts.first()
         assertEquals("实际 source=" + d.source + " answer=" + d.answer + " error=" + d.error + " asked=" + asked, "ai", d.source)
         assertEquals("实际 asked=" + asked + " error=" + d.error, "B", d.answer)
         assertNull("拿到正经 JSON 后不应被判为不可靠", d.disputed)
-        assertTrue("应当问过第二个模型，实际=${asked}", asked.contains("glm-4.6v-flash"))
+        assertTrue("应当问过第二个模型，实际=${asked}", asked.contains("glm-4.1v-thinking-flash"))
     }
 
     @Test

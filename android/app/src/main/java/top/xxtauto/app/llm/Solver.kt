@@ -947,7 +947,6 @@ object Solver {
      */
     val ZHIPU_VISION_CHAIN = listOf(
         "glm-4v-flash",
-        "glm-4.6v-flash",
         /**
          * 末位兜底：`glm-4.1v-thinking-flash`（免费，2026-12-16 实测可用、9.7s）。
          * ⚠️ 它**会把思考过程混在 content 里**（jsonMode 下也一样），
