@@ -1065,7 +1065,26 @@ class WebShell(
             webView.clearHistory()
             webView.loadUrl("https://passport2.chaoxing.com/mlogin?fid=&newversion=true&refer=https%3A%2F%2Fi.chaoxing.com")
         }
-        state.addLog("shell", "warn", "已清除学习通登录态（cookie / 缓存 / 表单）")
+        /**
+         * **换号必须连旧号的列表缓存一起清**（2026-12-16 加）。
+         *
+         * 用户反馈「换号登录之后没法拉取另一个号的课程」：原来只清 cookie，
+         * 课程/作业缓存还在 → 下次启动把**旧号**的课回填到界面，
+         * 而「拉取我的课程」按钮只在课程为空时显示，新号的课根本拉不了。
+         * 这里同时清：① 磁盘缓存（ListCache）② 内存里的课程/章节/作业列表。
+         */
+        runCatching { top.xxtauto.app.app.ListCache(activity).clearAccountData() }
+        state.homeworks = emptyList()
+        with(state.shuake) {
+            courses = emptyList()
+            chapters = emptyList()
+            tasks = emptyList()
+            selectedCourse = null
+            selectedChapter = null
+            phase = "空闲"
+            statusText = ""
+        }
+        state.addLog("shell", "warn", "已清除学习通登录态（cookie / 缓存 / 表单），并清掉旧号的课程/作业列表缓存")
     }
 
     fun destroy() {

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -458,6 +459,41 @@ fun ShuakeScreen(
                 val noBrushCourses = state.courses.filter { it.courseId in state.noBrushCourseIds }
                 /** 归档区是否有内容（决定要不要画分隔线）。 */
                 val hasArchive = doneCourses.isNotEmpty() || noBrushCourses.isNotEmpty()
+                /**
+                 * **课程列表态常驻「刷新课程」**（2026-12-16 加）。
+                 *
+                 * 用户反馈「换号登录之后没法拉取另一个号的课程」：原来「拉取我的课程」
+                 * 只在**课程为空**的空态里才有按钮，列表一旦有数据（包括冷启动回填的
+                 * 缓存）就没有任何重新拉取入口，换号后只能干瞪眼。
+                 * 这里在列表顶部常驻一个轻量入口，拉取中禁用并显示转圈。
+                 */
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = XxtDimens.spaceMd),
+                ) {
+                    Text(
+                        // 「共 N 门课」已由页面主标题显示，这里只补缓存提示 / 长按教学
+                        state.statusText.takeIf { it.contains("缓存") } ?: "长按课程可标记「不用刷」",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.xxt.textTertiary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                    )
+                    if (state.loadBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else {
+                        TextButton(
+                            onClick = onLoadCourses,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) { Text("刷新课程", style = MaterialTheme.typography.labelMedium) }
+                    }
+                }
                 Spacer(Modifier.height(XxtDimens.spaceSm))
                 /**
                  * **长按提示条**（2026-12-01 加）。
