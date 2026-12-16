@@ -410,7 +410,17 @@ fun ShuakeScreen(
                 val failedCourse = state.selectedCourse?.takeIf {
                     it.courseId.isNotEmpty() &&
                         state.chapters.isEmpty() &&
-                        !state.chapterFetchStarted
+                        !state.chapterFetchStarted &&
+                        /**
+                         * **出错时不挂"没内容"红字**（2026-12-16 加）。
+                         *
+                         * 拉章节超时 / 网络失败时 phase 是「出错」，
+                         * 但 `chapters` 也是空的 —— 老判定会同时显示
+                         * 「拉《…》的章节超时」和「这类课通常没有可刷内容」，
+                         * 两句互相矛盾，用户会以为这门课真的没内容。
+                         * 真正的"空课"是解析成功且 `empty=true`，那条路径 phase 是「选章节」。
+                         */
+                        state.phase != "出错"
                 }
                 /**
                  * ⚠️ **不要重复拼状态文案**（2026-11-05 修）。

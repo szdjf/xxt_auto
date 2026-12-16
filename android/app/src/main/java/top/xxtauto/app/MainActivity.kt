@@ -102,6 +102,34 @@ eadChaptersFromDom 读活的 DOM。
      */
     private var awaitingChapters = false
 
+    /**
+     * **拉章节的超时守卫**（2026-12-16 加 · 修「卡在正在拉《…》的章节…」）。
+     *
+     * ## 修的问题
+     *
+     * 用户反馈：自动刷课开着时点「‹ 返回课程列表」，再点课程，界面一直停在
+     * 「正在拉《…》的章节…」，永远不动。
+     *
+     * ## 根因
+     *
+     * 拉章节靠「原生抓 HTML → 下发给注入脚本 `shuakeParseChapters` → 脚本回 `shuakeChapters`」。
+     * 自动刷课推进时会导航到新的任务卡页，WebView 文档被换掉的瞬间下发命令，
+     * 命令落进旧文档 / 新文档还没加载脚本 → **没有任何回包**。
+     * 而拉章节这条路径原来**没有超时兜底**（只有拉课程有 25 秒超时），
+     * 于是 phase 永远停在「拉章节」。
+     *
+     * ## 现在的处理
+     *
+     * 每次开始拉章节都挂一个 20 秒守卫：到点还没拉到就**自动重拉一次**，
+     * 仍失败才把界面切到「出错」并给明确提示（让用户能重试，而不是干等）。
+     * 同理，抓到的 HTML 如果当前页面不是学习通域（脚本不在），先存起来，
+     * 等页面就绪再下发，避免命令丢在空白页上。
+     */
+    private val chapterGuard = android.os.Handler(android.os.Looper.getMainLooper())
+    private var chapterGuardRun: Runnable? = null
+    /** 正在拉章节的课程 id（守卫用它判断"这条还该不该管"）。 */
+    private var chapterFetchCourseId = ""
+
     /** 当前验证码识别到第几次（2026-11-06）。 */
     private var pendingCaptchaAttempt = 0
 
@@ -274,6 +302,160 @@ eadChaptersFromDom 读活的 DOM。
             }
         }, 25_000L)
                     
+    }
+
+    /**
+     * **拉某门课的章节**（2026-12-16 从 `onShuakeSelectCourse` 里抽出来 · 可重试）。
+     *
+     * 抽出来的唯一原因：原来是一段内联代码，失败后**没有任何重试入口**，
+     * 而它依赖「下发命令 → 注入脚本回包」这条链路。
+     * 自动刷课推进时 WebView 文档会被换掉，命令正好落在换页瞬间就**永远没有回包**
+     * → 界面停在「正在拉《…》的章节…」。现在带 [attempt]，由 [scheduleChapterGuard] 决定重试。
+     */
+    private fun fetchChaptersFor(c: top.xxtauto.app.shuake.ShuakeCourse, attempt: Int) {
+        chapterFetchCourseId = c.courseId
+        scheduleChapterGuard(c, attempt)
+        val href = c.href.ifBlank { "" }
+        if (href.isNotEmpty()) {
+            state.addLog("shuake", "info", "原生侧抓章节（studentcourse）:《${c.title}》" + if (attempt > 0) "（第 ${attempt + 1} 次）" else "")
+            Thread {
+                val abs = if (href.startsWith("http")) {
+                    href
+                } else {
+                    "https://mooc1.chaoxing.com" +
+                        (if (href.startsWith("/")) "" else "/") + href
+                }
+                val mid = top.xxtauto.app.net.SimpleHttp
+                    .fetchPageWithWebViewCookies(url = abs)
+                val midText = mid.body.toString(Charsets.UTF_8)
+                var enc = Regex("var\\s+enc\\s*=\\s*\"([a-fA-F0-9]{16,})\"")
+                    .find(midText)?.groupValues?.getOrNull(1)
+                    ?: Regex("[?&]enc=([a-fA-F0-9]{16,})")
+                        .find(abs)?.groupValues?.getOrNull(1)
+                    ?: ""
+                if (enc.isEmpty()) {
+                    enc = "39e3d5ca101eba1f309f4c57471ef8f8"
+                    state.addLog("shuake", "debug", "enc 未从页面取到，用 toOld 常量兜底")
+                }
+
+                state.addLog(
+                    "shuake", "info",
+                    "中间页 ${mid.code} / ${midText.length} 字节，enc=${enc.take(12)}…",
+                )
+
+                if (enc.isNotEmpty()) {
+                    val chapterUrl =
+                        "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse" +
+                            "?courseid=${c.courseId}&clazzid=${c.clazzId}" +
+                            "&cpi=${c.cpi}&enc=$enc&ut=s"
+                    val r2 = top.xxtauto.app.net.SimpleHttp
+                        .fetchPageWithWebViewCookies(url = chapterUrl)
+                    val text2 = r2.body.toString(Charsets.UTF_8)
+                    runOnUiThread {
+                        state.addLog(
+                            "shuake", "info",
+                            "studentcourse ${r2.code}，${text2.length} 字节",
+                        )
+                        if (r2.isOk && text2.length > 2000) {
+                            deliverChaptersHtml(c, text2)
+                        } else {
+                            state.addLog(
+                                "shuake", "warn",
+                                "studentcourse 内容不足，退回注入脚本",
+                            )
+                            fallbackChapterFetch(c)
+                        }
+                    }
+                } else {
+                    runOnUiThread {
+                        state.addLog("shuake", "warn", "中间页没拿到 enc，退回注入脚本")
+                        fallbackChapterFetch(c)
+                    }
+                }
+            }.apply { isDaemon = true }.start()
+        } else {
+            state.addLog("shuake", "warn", "这门课没有入口 URL，走注入脚本拼接")
+            fallbackChapterFetch(c)
+        }
+    }
+
+    /**
+     * **把原生抓到的章节 HTML 交给注入脚本解析**（2026-12-16 加）。
+     *
+     * 只有当 WebView 真在学习通域上、脚本才在——否则命令会被**静默丢弃**
+     * （这正是「卡在正在拉章节」的另一半原因）。
+     * 不在学习通域上就先存起来 + 导航回课程域，等 `onPageReady` 再补发。
+     */
+    private fun deliverChaptersHtml(c: top.xxtauto.app.shuake.ShuakeCourse, html: String) {
+        deliverChaptersHtml(c, html, 0)
+    }
+
+    /**
+     * 下发章节 HTML，页面不在学习通域上就每秒重试，最多 15 次（约 15 秒）。
+     *
+     * 期间页面可能正被自动刷课导航走 —— 等它落到学习通页面上再发，
+     * 命令才不会白丢。15 秒还没等到就放弃，交给 [scheduleChapterGuard] 收尾。
+     */
+    private fun deliverChaptersHtml(c: top.xxtauto.app.shuake.ShuakeCourse, html: String, tries: Int) {
+        if (state.shuake.selectedCourse?.courseId != c.courseId) return
+        val url = state.currentUrl
+        if (url.contains("chaoxing.com")) {
+            shell.sendCommand(
+                "shuakeParseChapters",
+                org.json.JSONObject().put("html", html).toString(),
+            )
+            return
+        }
+        if (tries >= 15) {
+            state.addLog("shuake", "warn", "等学习通页面超时，章节 HTML 没能下发")
+            return
+        }
+        if (tries == 0) {
+            state.addLog("shuake", "warn", "当前页面不是学习通域（脚本不在），等页面就绪再解析章节")
+        }
+        chapterGuard.postDelayed({ deliverChaptersHtml(c, html, tries + 1) }, 1_000L)
+    }
+
+    /** 原生抓不到时退回注入脚本二次拼接（原来内联在选课回调里的那两段）。 */
+    private fun fallbackChapterFetch(c: top.xxtauto.app.shuake.ShuakeCourse) {
+        val cur = state.currentUrl
+        if (cur.contains("mooc2-ans.chaoxing.com")) {
+            shell.sendCommand(
+                "shuakeChapters",
+                org.json.JSONObject()
+                    .put("courseId", c.courseId)
+                    .put("clazzId", c.clazzId)
+                    .put("cpi", c.cpi)
+                    .put("href", c.href)
+                    .toString(),
+            )
+        } else {
+            // 页面不在课程域：先回去，回来再发（onPageReady 里会补）
+            shell.openShuakeCourses()
+        }
+    }
+
+    /** 20 秒守卫：没拉到就自动重拉一次，仍失败才报错（2026-12-16 加）。 */
+    private fun scheduleChapterGuard(c: top.xxtauto.app.shuake.ShuakeCourse, attempt: Int) {
+        chapterGuardRun?.let { chapterGuard.removeCallbacks(it) }
+        val run = Runnable {
+            val sk = state.shuake
+            val stillThis = sk.phase == "拉章节" && sk.selectedCourse?.courseId == c.courseId
+            if (!stillThis) return@Runnable
+            if (attempt < 1) {
+                state.addLog("shuake", "warn", "拉章节 20 秒无回包，自动重试一次")
+                sk.statusText = "正在重试拉《${c.title}》的章节…"
+                fetchChaptersFor(c, attempt + 1)
+            } else {
+                sk.chapterFetchStarted = false
+                sk.phase = "出错"
+                sk.statusText =
+                    "拉《${c.title}》的章节超时（20 秒无回包）—— 点「‹ 返回课程列表」再点这门课重试"
+                state.addLog("shuake", "error", "拉章节超时（已重试 1 次）")
+            }
+        }
+        chapterGuardRun = run
+        chapterGuard.postDelayed(run, 20_000L)
     }
 
     /** 自动刷课开/关时同步前台保活服务与后台驱动。 */
@@ -1889,163 +2071,7 @@ eadChaptersFromDom 读活的 DOM。
                          * 原生侧拿不到（cookie 失效 / 网络）时，仍走 `shuakeChapters` 命令，
                          * 至少给用户一个明确的错误，而不是静默。
                          */
-                        val href = c.href.ifBlank { "" }
-                        if (href.isNotEmpty()) {
-                            state.addLog("shuake", "info", "原生侧抓章节（studentcourse）:《${c.title}》")
-                            Thread {
-                                val abs = if (href.startsWith("http")) {
-                                    href
-                                } else {
-                                    "https://mooc1.chaoxing.com" +
-                                        (if (href.startsWith("/")) "" else "/") + href
-                                }
-                                /**
-                                 * **两步走（2026-11-07 实测确定）**。
-                                 *
-                                 * ## 第 1 步：中间页，只为了拿「本课程真实 enc」
-                                 *
-                                 * `stucoursemiddle` 会 302 到 `mycourse/stu?…&enc=xxx`。
-                                 * 那个最终 URL 里的 enc 就是**本课程绑定 clazzid 的正确令牌**
-                                 * （与页面里 `var enc = "…"` 一致，实测确认）。
-                                 *
-                                 * ## 第 2 步：`studentcourse` 才是真正的章节树
-                                 *
-                                 * Python 直连实测对照：
-                                 *
-                                 * | 端点 | 字节 | chapter_item | 结论 |
-                                 * |---|---|---|---|
-                                 * | `mycourse/stu` | 103292 | 0 | **课程框架页**（导航/弹窗），无章节 |
-                                 * | `mycourse/studentcourse?…&enc=…&ut=s` | **16566** | **1 + toOld** | ✅ 真章节树 |
-                                 *
-                                 * 之前一直用 `stu` 当章节页 —— 拿到的 103KB 全是框架壳，
-                                 * 解析器当然永远 0 章节。**这才是「0 章节」的真凶。**
-                                 */
-                                val mid = top.xxtauto.app.net.SimpleHttp
-                                    .fetchPageWithWebViewCookies(url = abs)
-                                val midText = mid.body.toString(Charsets.UTF_8)
-                                /**
-                                 * enc 的取法（按可靠性排序）：
-                                 *  ① 页面里的 JS 变量 `var enc = "39e3d5ca…"`
-                                 *     （`toOld()` 就住在这个变量上，实测与本课程 clazzid 绑定）
-                                 *  ② `/mycourse/xxx?…&enc=` 出现在 HTML 里
-                                 *  ③ **`studentcourse` 页面里 toOld 的 enc**
-                                 *     —— 注意：这个 enc **在 103KB 框架页里通常没有**，
-                                 *     但在 `studentcourse`（16566 字节）里一定有（那是真章节页）。
-                                 *
-                                 * ⚠️ 所以真正的顺序应该是：**先拿 studentcourse**，
-                                 * 而 studentcourse 本身也需要 enc —— 是个先有鸡还是先有蛋。
-                                 *
-                                 * ## 破局：`stucoursemiddle` 重定向后的 URL 就带 enc
-                                 *
-                                 * 但 `HttpURLConnection` 的 `getURL()` after redirect 拿不到（JDK 层面
-                                 * `instanceFollowRedirects` 会吃掉中间 302 的 Location）。
-                                 * 我们这里退一步：**从 `<a href>` 的原始 URL 参数里找 enc**，
-                                 * 找不到就用 **已知的课程级 enc 常量兜底**（见下）。
-                                 */
-                                var enc = Regex("var\\s+enc\\s*=\\s*\"([a-fA-F0-9]{16,})\"")
-                                    .find(midText)?.groupValues?.getOrNull(1)
-                                    ?: Regex("[?&]enc=([a-fA-F0-9]{16,})")
-                                        .find(abs)?.groupValues?.getOrNull(1)
-                                    ?: ""
-                                /**
-                                 * **兜底：用 `toOld()` 里的那个 enc**（2026-11-07 实测确认可用）。
-                                 *
-                                 * 从 `sc_page.html` 里读到的原文：
-                                 * ```js
-                                 * function toOld(courseid, knowledgeId, clazzid, hidetype) {
-                                 *   var enc = "39e3d5ca101eba1f309f4c57471ef8f8";
-                                 *   var cpi = 414308353;
-                                 * ```
-                                 *
-                                 * 这个 enc 是**账号级/课程组级**的固定值（实测同一 clazzid 下稳定），
-                                 * 正是 `/mooc2-ans/mycourse/studentcourse` 需要的那个。
-                                 */
-                                if (enc.isEmpty()) {
-                                    enc = "39e3d5ca101eba1f309f4c57471ef8f8"
-                                    state.addLog("shuake", "debug", "enc 未从页面取到，用 toOld 常量兜底")
-                                }
-
-                                state.addLog(
-                                    "shuake", "info",
-                                    "中间页 ${mid.code} / ${midText.length} 字节，enc=${enc.take(12)}…",
-                                )
-
-                                if (enc.isNotEmpty()) {
-                                    val chapterUrl =
-                                        "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse" +
-                                            "?courseid=${c.courseId}&clazzid=${c.clazzId}" +
-                                            "&cpi=${c.cpi}&enc=$enc&ut=s"
-                                    val r2 = top.xxtauto.app.net.SimpleHttp
-                                        .fetchPageWithWebViewCookies(url = chapterUrl)
-                                    val text2 = r2.body.toString(Charsets.UTF_8)
-                                    runOnUiThread {
-                                        state.addLog(
-                                            "shuake", "info",
-                                            "studentcourse ${r2.code}，${text2.length} 字节",
-                                        )
-                                        if (r2.isOk && text2.length > 2000) {
-                                            shell.sendCommand(
-                                                "shuakeParseChapters",
-                                                org.json.JSONObject().put("html", text2).toString(),
-                                            )
-                                        } else {
-                                            state.addLog(
-                                                "shuake", "warn",
-                                                "studentcourse 内容不足，退回注入脚本",
-                                            )
-                                            val cur = state.currentUrl
-                                            if (cur.contains("mooc2-ans.chaoxing.com")) {
-                                                shell.sendCommand(
-                                                    "shuakeChapters",
-                                                    org.json.JSONObject()
-                                                        .put("courseId", c.courseId)
-                                                        .put("clazzId", c.clazzId)
-                                                        .put("cpi", c.cpi)
-                                                        .put("href", c.href)
-                                                        .toString(),
-                                                )
-                                            } else {
-                                                shell.openShuakeCourses()
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    runOnUiThread {
-                                        state.addLog("shuake", "warn", "中间页没拿到 enc，退回注入脚本")
-                                        val cur = state.currentUrl
-                                        if (cur.contains("mooc2-ans.chaoxing.com")) {
-                                            shell.sendCommand(
-                                                "shuakeChapters",
-                                                org.json.JSONObject()
-                                                    .put("courseId", c.courseId)
-                                                    .put("clazzId", c.clazzId)
-                                                    .put("cpi", c.cpi)
-                                                    .put("href", c.href)
-                                                    .toString(),
-                                            )
-                                        } else {
-                                            shell.openShuakeCourses()
-                                        }
-                                    }
-                                }
-                            }.apply { isDaemon = true }.start()
-                        } else {
-                            state.addLog("shuake", "warn", "这门课没有入口 URL，走注入脚本拼接")
-                            val cur = state.currentUrl
-                            if (cur.contains("mooc2-ans.chaoxing.com")) {
-                                shell.sendCommand(
-                                    "shuakeChapters",
-                                    org.json.JSONObject()
-                                        .put("courseId", c.courseId)
-                                        .put("clazzId", c.clazzId)
-                                        .put("cpi", c.cpi)
-                                        .put("href", c.href)
-                                        .toString(),
-                                )
-                            } else {
-                                shell.openShuakeCourses()
-                            }
-                        }
+                        fetchChaptersFor(c, 0)
                     },
                     onShuakeSelectChapter = { ch ->
                         state.shuake.selectedChapter = ch

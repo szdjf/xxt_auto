@@ -1031,11 +1031,19 @@ private fun DraftCard(
          * 否则用户只看到「这题没勾」，不知道是在哪两个答案之间选。
          */
         draft.disputed?.let {
+            /**
+             * 文案分两种（2026-12-16 加）：
+             * - `另一模型…` → 两模型打架；
+             * - 其它（如「答案是从模型正文里抓的字母…」）→ 答案本身不可靠。
+             */
+            val head = if (it.startsWith("另一模型")) {
+                "⚠ 两个模型答案不一致：本题填 ${draft.answer.ifBlank { "（空）" }}，$it。这题默认没勾选，确认后再勾。"
+            } else {
+                "⚠ 这题的答案不可靠，默认没勾选：$it。暂填 ${draft.answer.ifBlank { "（空）" }}，请自己核对后再勾。"
+            }
             Spacer(Modifier.height(XxtDimens.spaceXs))
             Text(
-                "⚠ 两个模型答案不一致：本题填 ${
-                    draft.answer.ifBlank { "（空）" }
-                }，$it。这题默认没勾选，确认后再勾。",
+                head,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.xxt.urgentFg,
             )
