@@ -112,6 +112,15 @@ class ShuakeState {
     var chapters by mutableStateOf<List<ShuakeChapter>>(emptyList())
     var tasks by mutableStateOf<List<ShuakeTask>>(emptyList())
 
+    /**
+     * 章节页页头「已完成任务点: X/Y」—— 服务端记账的真实进度（2026-12-16 加）。
+     *
+     * 只按「整章全过才算完成」的章节数算，刷了一半的章节不算，
+     * 进度条会长时间停在 0%，用户以为没刷上。这里单独记任务点进度给 UI 用。
+     */
+    var pointsDone by mutableStateOf(0)
+    var pointsTotal by mutableStateOf(0)
+
     var selectedCourse by mutableStateOf<ShuakeCourse?>(null)
     var selectedChapter by mutableStateOf<ShuakeChapter?>(null)
 

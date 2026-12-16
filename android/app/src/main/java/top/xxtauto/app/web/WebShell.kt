@@ -23,10 +23,27 @@ import top.xxtauto.app.app.AppState
 /** 首页：学习通个人空间（登录入口）。登录完全由用户在页面里自己完成。 */
 const val HOME_URL = "https://i.chaoxing.com"
 
+/**
+ * 学习通页面脚本靠 UA 里有没有 `ChaoXingStudy` 来判断"是不是学习通 App 内置浏览器"：
+ *
+ * ```
+ * Ext.isChaoxing = navigator.userAgent.indexOf('ChaoXingStudy') > -1
+ * ```
+ *
+ * videojs-ext 上报学习时长的函数开头有一道闸：
+ * ```
+ * if (!Ext.isChaoxing && (Ext.isAndroid || Ext.isIos)) return;   // 安卓/iOS 浏览器直接不上报
+ * ```
+ * 我们的 WebView UA 是安卓默认 UA（含 Android、不含 ChaoXingStudy）→ 命中 return →
+ * 视频播完也不发 `/multimedia/log` 上报 → 学习通不记任务点 → 刷课进度永远 0%。
+ * 所以所有刷课相关 UA 都带上这个标记。
+ */
+const val CX_UA_TAG = " ChaoXingStudy"
+
 /** 保持手机 UA（默认）。作业相关页面支持手机版。 */
 const val MOBILE_UA =
     "Mozilla/5.0 (Linux; Android 10; M2007J3SC Build/QKQ1.200616.002) AppleWebKit/537.36 " +
-        "(KHTML, like Gecko) Version/4.0 Chrome/83.0.4103.101 Mobile Safari/537.36"
+        "(KHTML, like Gecko) Version/4.0 Chrome/83.0.4103.101 Mobile Safari/537.36" + CX_UA_TAG
 
 /**
  * 全局作业列表页（手机版，服务端渲染 HTML）。
@@ -155,6 +172,13 @@ class WebShell(
             cacheMode = WebSettings.LOAD_DEFAULT
             // 保持系统移动端 UA：这是手机 App，不伪装桌面浏览器。
             // 若后续需要对照桌面版 DOM，在这里切换 userAgentString（见《考察报告》§f.4-18）。
+        }
+
+        // 2026-12-16：默认 UA 也补上 ChaoXingStudy 标记。
+        // 没切过 UA 时（例如 App 重启后直接停在刷课页）WebView 用的是系统默认 UA，
+        // 不含该标记 → isChaoxing=false → 安卓 UA 会被判成"普通手机浏览器"→ 视频不上报。
+        if (!webView.settings.userAgentString.contains("ChaoXingStudy")) {
+            webView.settings.userAgentString = webView.settings.userAgentString + CX_UA_TAG
         }
 
         // ⚠️ 把 WebView 当前的真实 UA 镜像给原生 HTTP（2026-11-10）：
@@ -998,7 +1022,7 @@ class WebShell(
     fun setDesktopUserAgent(desktop: Boolean) {
         val ua = if (desktop) {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" + CX_UA_TAG
         } else {
             MOBILE_UA
         }

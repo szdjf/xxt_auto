@@ -79,8 +79,33 @@ export interface ChapterItem {
 /** 从一个章节块 HTML/DOM 判定是否已完成（见 ChapterItem.finished 说明）。 */
 function chapterFinished(block: string): boolean {
   if (/icon_yiwanc/i.test(block)) return true;
-  const tip = /<span class="bntHoverTips">([^<]*)<\/span>/i.exec(block)?.[1] ?? "";
-  return tip.trim() === "已完成";
+  const tip = (/<span class="bntHoverTips">([^<]*)<\/span>/i.exec(block)?.[1] ?? "").trim();
+  if (tip === "已完成") return true;
+  /**
+   * 新版章节行（2026-12-16 实测）：
+   *   `<span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点</span>`
+   * 数字是「待完成任务点」个数 —— 为 0 说明这一章的任务点全过了。
+   * （1.5 视频 isPassed=true 但章节行仍显示 1 个待完成，所以这个判定要配合
+   *   `icon_yiwanc` / tip=已完成 一起用，单看 pending=0 只在数据刷新后出现。）
+   */
+  const pend = /class=["'][^"']*catalog_points_yi[^"']*["'][^>]*>\s*(\d+)\s*</i.exec(block);
+  if (pend && Number(pend[1]) === 0) return true;
+  return false;
+}
+
+/**
+ * 章节页头部的「已完成任务点: 10/26」总进度（2026-12-16 加）。
+ *
+ * 实测 `<h2 class="xs_head_name"> <i ...></i> 已完成任务点: <span style="color:#00B368">10</span>/26 ...`。
+ * 这是服务端真正记账的任务点数 —— 章节级 finished 要等整章任务点全过才亮，
+ * 只按章节数算进度会长时间显示 0%，用户以为没刷上。
+ */
+export function parsePointsProgress(html: string): { done: number; total: number } {
+  const m =
+    /已完成任务点[：:]\s*(?:<[^>]+>\s*)*(\d+)\s*<\/span>\s*\/\s*(\d+)/i.exec(html) ??
+    /已完成任务点[：:]\s*(\d+)\s*\/\s*(\d+)/i.exec(html);
+  if (!m) return { done: 0, total: 0 };
+  return { done: Number(m[1]) || 0, total: Number(m[2]) || 0 };
 }
 
 export interface ShuakeTask {
@@ -259,6 +284,10 @@ export function parseChapterTree(html: string): {
   cpi: string | null;
   /** 页面是否明确说"没有章节内容"（2026-11-05 加）。 */
   empty: boolean;
+  /** 已完成任务点数（页头「已完成任务点: X/Y」里的 X，2026-12-16 加）。 */
+  pointsDone: number;
+  /** 任务点总数。 */
+  pointsTotal: number;
 } {
   const enc = inputValueById(html, "enc");
   const courseId = inputValueById(html, "courseId");
@@ -438,6 +467,7 @@ export function parseChapterTree(html: string): {
     }
   }
 
+  const pts = parsePointsProgress(html);
   return {
     chapters,
     enc,
@@ -446,6 +476,8 @@ export function parseChapterTree(html: string): {
     cpi,
     // 明确"没内容" = nodata 标记 或 0/0 任务点（且确实一个章节都没解析出来）
     empty: chapters.length === 0 && (hasNoData || zeroTotal),
+    pointsDone: pts.done,
+    pointsTotal: pts.total,
   };
 }
 
@@ -478,6 +510,8 @@ export function parseChaptersFromDom(root?: ParentNode): {
   courseId: string | null;
   clazzId: string | null;
   cpi: string | null;
+  pointsDone: number;
+  pointsTotal: number;
 } {
   const scope: ParentNode = root ?? document;
   const pick = (id: string): string | null => {
@@ -505,7 +539,13 @@ export function parseChaptersFromDom(root?: ParentNode): {
     const row = el.closest(".chapter_item, li, tr") ?? el;
     if (/icon_yiwanc/i.test(row.className)) return true;
     const tip = row.querySelector(".bntHoverTips")?.textContent?.trim() ?? "";
-    return tip === "已完成";
+    if (tip === "已完成") return true;
+    const pendEl = row.querySelector(".catalog_points_yi");
+    if (pendEl) {
+      const n = Number((pendEl.textContent ?? "").trim());
+      if (!Number.isNaN(n)) return n === 0;
+    }
+    return false;
   };
   const pushChapter = (chapterId: string, title: string, index: string, finished: boolean) => {
     if (!chapterId || seen.has(chapterId)) return;
@@ -561,7 +601,13 @@ export function parseChaptersFromDom(root?: ParentNode): {
     }
   }
 
-  return { chapters, enc, courseId, clazzId, cpi };
+  // 页头「已完成任务点: 10/26」—— 服务端记账的真实进度（2026-12-16）
+  const headText = ((scope as ParentNode).querySelector?.(".xs_head_name")?.textContent ?? "").replace(/\s+/g, "");
+  const hm = /已完成任务点[：:](\d+)\/(\d+)/.exec(headText);
+  const pointsDone = hm ? Number(hm[1]) || 0 : 0;
+  const pointsTotal = hm ? Number(hm[2]) || 0 : 0;
+
+  return { chapters, enc, courseId, clazzId, cpi, pointsDone, pointsTotal };
 }
 
 // ── 任务卡片 ──────────────────────────────────────────────
