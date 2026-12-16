@@ -1687,7 +1687,10 @@ private fun SpeedPanel(
                         )
                         Text(
                             when {
-                                state.autoRunning && state.autoAction != null -> state.autoAction!!
+                                // 2026-12-16 修：这里原来读 state.autoAction，但宿主只往
+                                // autoActionText 写（onShuakeSpeed），autoAction 永远是 null
+                                // → 副标题永远显示默认文案，看不到实际在干什么。
+                                state.autoRunning && state.autoActionText != null -> state.autoActionText!!
                                 state.autoRunning -> "每 3 秒检查一次，播完自动进下一节"
                                 state.autoStartedOnce -> "再打开就继续自动推进"
                                 else -> "打开后自己播放 + 播完自动下一节"
