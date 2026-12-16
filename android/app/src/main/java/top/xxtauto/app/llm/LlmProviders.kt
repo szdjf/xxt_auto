@@ -92,11 +92,12 @@ object LlmProviders {
         defaultModel = "glm-4.7-flash",
         cost = LlmProvider.Cost.FREE,
         consoleUrl = "https://bigmodel.cn/usercenter/proj-mgmt/apikeys",
-        freeNote = "**官方定价页明确全免费的只有两档**：\n" +
+        freeNote = "**实测能用的免费档**：\n" +
             "  • 文本 `glm-4.7-flash`（200K 上下文）\n" +
-            "  • **视觉 `glm-4.6v-flash`（128K，图片题用这个）**\n" +
-            "两档都是输入/输出/缓存全免费，且 `open.bigmodel.cn` 国内直连、不用梯子。\n" +
-            "⚠️ 旧的 `glm-4v-flash` 也免费，但 `max_tokens` 硬上限 1024，作兜底用。",
+            "  • **视觉 `glm-4v-flash`（图片题用这个，实测稳定）**\n" +
+            "两档都是输入/输出全免费，且 `open.bigmodel.cn` 国内直连、不用梯子。\n" +
+            "⚠️ `glm-4.6v-flash` 官方虽标全免费，但实测长期 429「访问量过大」，**已在 4.2.10 从链里删掉**；\n" +
+            "`glm-4.1v-thinking-flash` 能用但会吐思考过程，只作末位兜底。",
     )
 
     /** 硅基流动：注册送额度，模型多。 */

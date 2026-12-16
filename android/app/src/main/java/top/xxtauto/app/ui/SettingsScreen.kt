@@ -769,12 +769,13 @@ fun SettingsScreen(
                 ),
                 Triple(
                     /**
-                     * **2026-12-15 改**：原来这里是 `glm-4v-plus` —— 那是**付费档**，
-                     * 且老 4V 档 `max_tokens` 硬上限 1024，长表格题容易被截断。
-                     * 换成官方标「输入/输出/缓存全免费」的 `glm-4.6v-flash`（9B，128K 上下文）。
+                     * **2026-12-16 改**：这里原本是 `glm-4.6v-flash`（官方标「全免费」），
+                     * 但实测**长期 429「该模型当前访问量过大」**，一次都没成功过 ——
+                     * 留着只会让验证码永远识别失败。换成实测稳定的 `glm-4v-flash`
+                     * （付费档 `glm-4v-plus` 不要用）。
                      */
-                    "智谱-4.6V免费",
-                    "glm-4.6v-flash",
+                    "智谱-4V免费",
+                    "glm-4v-flash",
                     "https://open.bigmodel.cn/api/paas/v4",
                 ),
                 Triple(
@@ -1524,8 +1525,9 @@ private fun configGuide(providerId: String): String? = when (providerId) {
         "④ 点「添加新 API Key」→ 复制生成的 Key\n" +
         "⑤ 回到 App，粘到上面的「API Key」框里\n" +
         "⑥ 点「测试连接」，显示成功就能用了\n" +
-        "免费档（官方定价页写明输入/输出全免费）：文本 glm-4.7-flash、视觉 glm-4.6v-flash；\n" +
-        "图片题请把「视觉模型」填 glm-4.6v-flash（国内直连，不用梯子）"
+        "免费档：文本 glm-4.7-flash、视觉 glm-4v-flash；\n" +
+        "图片题请把「视觉模型」填 glm-4v-flash（国内直连，不用梯子）。\n" +
+        "⚠️ glm-4.6v-flash 官方虽标「全免费」，但实测长期 429「访问量过大」，别用。"
 
     "siliconflow" ->
         "① 点上面的「去拿 Key ↗」打开硅基流动（或在电脑浏览器访问 cloud.siliconflow.cn）\n" +
