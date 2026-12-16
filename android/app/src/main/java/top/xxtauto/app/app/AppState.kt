@@ -2028,6 +2028,14 @@ class AppState {
         val chapters = shuake.chapters
         val curId = shuake.selectedChapter?.chapterId
         val idx = chapters.indexOfFirst { it.chapterId == curId }
+        /**
+         * ⚠️ **找不到当前章节就别切**（2026-12-16 修）：`drop(idx + 1)` 在 idx = -1 时
+         * 变成 `drop(0)` → 会从课程**第一章**重新开刷，死循环。
+         */
+        if (idx < 0) {
+            addLog("shuake", "warn", "当前章节不在章节列表里，无法自动切下一章（请手动选章节）")
+            return
+        }
         /** 下一章：向后找第一个未完成章节，已完成章节直接跳过（2026-11-28 加）。 */
         val next = chapters.drop(idx + 1).firstOrNull { !it.finished }
         if (next == null) {

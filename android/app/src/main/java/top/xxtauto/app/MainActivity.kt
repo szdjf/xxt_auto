@@ -167,6 +167,11 @@ eadChaptersFromDom 读活的 DOM。
         override fun run() {
             if (!state.shuake.autoRunning) {
                 // 任何路径把自动刷课关了（含「已是最后一章」）→ 这里兜底收掉服务
+                // 2026-12-16 加：顺手给页面补一条 shuakeAuto{on:false}，
+                // 清掉注入脚本 sessionStorage 里的自动开关。以前只有手动关开关才发这条，
+                // 宿主自己（「已是最后一章」）关掉时页面里还留着开关 → 下次打开章节
+                // loadAuto() 又把 autoTick 拉起来，界面显示关了却还在自动滚/报要下一章。
+                shell.sendCommand("shuakeAuto", "{\"on\":false}")
                 top.xxtauto.app.shuake.ShuakeKeepAliveService.stop(this@MainActivity)
                 return
             }

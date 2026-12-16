@@ -600,7 +600,23 @@ let lastNoVideoDiagAt = 0;
 *
 * 用于「切任务后的宽限期」：iframe 里的 `<video>` 要几秒才生出来，
 * 期间误判成「文档类」会导致找不到下一节按钮。 */
-let lastDocUrl = "";let lastDocUrlChangedAt = 0;  function loadAuto(): { rate: number } | null {    try {      const raw = sessionStorage.getItem(AUTO_KEY);      return raw ? (JSON.parse(raw) as { rate: number }) : null;    } catch {      return null;    }  }  function saveAuto(v: { rate: number } | null): void {    try {      if (v === null) sessionStorage.removeItem(AUTO_KEY);      else sessionStorage.setItem(AUTO_KEY, JSON.stringify(v));    } catch {      // ignore
+let lastDocUrl = "";let lastDocUrlChangedAt = 0;
+  /**
+   * **「当前任务完了」到「整章可以切走」之间的等待**（2026-12-16 加）。
+   *
+   * 多任务点章节（视频+文档、两个视频…）里，「视频播完」或「文档滚到底」
+   * **不等于**整章完成 —— 模块还要把 finishJob 发出去，父容器才会带上
+   * `.ans-job-finished`。旧代码一到片尾/到底就 sectionDone → 点下一节
+   * → 宿主直接切到下一章，同章剩下的任务点被整个跳过。
+   *
+   * 现在：先等阅读器/播放器自己上报（每轮 autoTick 看 docFinished()），
+   * 最多等 `SECTION_REPORT_WAIT_MS`；超时仍没上报才按旧行为兜底
+   * （防某些非任务点附件永远不会加这个 class 导致卡死）。
+   */
+  const SECTION_REPORT_WAIT_MS = 12000;
+  let videoDoneSince = 0;
+  let docBottomSince = 0;
+  function loadAuto(): { rate: number } | null {    try {      const raw = sessionStorage.getItem(AUTO_KEY);      return raw ? (JSON.parse(raw) as { rate: number }) : null;    } catch {      return null;    }  }  function saveAuto(v: { rate: number } | null): void {    try {      if (v === null) sessionStorage.removeItem(AUTO_KEY);      else sessionStorage.setItem(AUTO_KEY, JSON.stringify(v));    } catch {      // ignore
 }  }
 
   /** 停掉自动推进。 */
@@ -820,15 +836,15 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 // 图片 PDF 阅读器的内容在跨域隔离帧里，注入 JS 读不到/滚不动 → 标记给主机层滑动
       if (!docFinished(document) && hasCrossOriginFrame(document)) {        docBlocked = true;        action = "跨域文档：主机滑动";      }      if (docFinished(document)) {        // 阅读器自己走完阅读流程、上报成功后加的 `.ans-job-finished` 标记
 sectionDone = true;        action = "文档已完成";
-      } else if (scrollDocument(document)) {        action = "下滚文档";      } else if (docBottomReached(document)) {        /**        
+      } else if (scrollDocument(document)) {        action = "下滚文档";        docBottomSince = 0;      } else if (docBottomReached(document)) {        /**        
 * 滚到底了：翻页式阅读器先试「下一页」；        
 * 没有下一页按钮 → 这一节读完，走与视频播完相同的切节逻辑。         */
-        if (clickDocNextPage(document)) {          action = "文档翻页";        } else {          sectionDone = true;        }      }    } else if (st.videoCount > 0) {      /**      
+        if (clickDocNextPage(document)) {          action = "文档翻页";          docBottomSince = 0;        } else {          /** 滚到底 ≠ 已上报完成（2026-12-16）：先等 .ans-job-finished，超时再兜底。 */          if (docBottomSince === 0) docBottomSince = Date.now();          if (Date.now() - docBottomSince < SECTION_REPORT_WAIT_MS) {            action = "等文档上报完成";          } else {            sectionDone = true;          }        }      } else {        docBottomSince = 0;      }    } else if (st.videoCount > 0) {      /**      
 * **用 setSpeed 返回的进度判"播完"**（2026-11-08 修）。      
 * `st.currentTime` / `st.duration` 来自 iframe 内的真 video，      
 * 不再依赖顶层 `document.querySelector("video")`。       */
-      const done =        st.duration > 0 && st.currentTime >= st.duration - 2;      if (done) {        sectionDone = true;      } else if (!st.playing) {        // 没播 → 播它
-        if (ensurePlaying(document)) action = "已恢复播放";      }    }    if (sectionDone) {      // 这一节完成了 → 点下一节（**同一节 8 秒内不重复点**，避免连点）
+      const done =        st.duration > 0 && st.currentTime >= st.duration - 2;      if (done) {        /**         * **视频播完 ≠ 整章完成**（2026-12-16 加）。         * 同章还可能挂着别的任务点（文档 / 第二个视频）。         * 旧代码 done 就直接 sectionDone → 宿主切下一章，剩下的任务点全被跳过。         * 现在要等 docFinished()（所有可自动完成任务点都带 .ans-job-finished）         * 为真才切；等的时候下一轮视频模块会被 videos() 过滤掉 → 自动转文档/下一个视频分支。         */        if (docFinished(document)) {          sectionDone = true;        } else {          if (videoDoneSince === 0) videoDoneSince = Date.now();          if (Date.now() - videoDoneSince < SECTION_REPORT_WAIT_MS) {            action = "视频播完，等同章其它任务点";          } else {            sectionDone = true;          }        }      } else {        videoDoneSince = 0;        if (!st.playing) {          // 没播 → 播它
+          if (ensurePlaying(document)) action = "已恢复播放";        }      }    }    if (sectionDone) {      // 这一节完成了 → 点下一节（**同一节 8 秒内不重复点**，避免连点）
       const now = Date.now();      if (now - autoNextClickedAt > 8000) {        autoNextClickedAt = now;        const ok = clickNext(document);        action = ok ? "已点下一节" : "完成了但找不到下一节";        if (!ok) {            /**            
 * **原生注入页没有「下一节」按钮 → 交宿主切章**（2026-11-11 加）。            
 *            
