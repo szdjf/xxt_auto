@@ -417,7 +417,7 @@ object Solver {
         var usedCand: LlmConfig? = null
         val diag = StringBuilder()
         for ((idx, cand) in candidates.withIndex()) {
-            val (res, model, d) = attemptVisionChain(client, cand, msgs)
+            val (res, model, d) = attemptVisionChain(client, cand, msgs, q.type)
             usedModel = model
             if (idx > 0) diag.append(" || 兜底#$idx: ")
             diag.append(d)
@@ -455,7 +455,8 @@ object Solver {
          * 2. 失败 → 抓第一个独立的大写选项字母（A~H）
          * 3. 再失败 → 取首行非空文本（截断 120 字）
          */
-        val answer = parseAnswer(ok.content, q.type)
+        val parsed = parseAnswerEx(ok.content, q.type)
+        val answer = parsed.answer
         if (answer.isEmpty()) {
             return AnswerDraft(
                 q.qid, "", "manual", "unknown",
@@ -478,13 +479,30 @@ object Solver {
          * 填空题/简答不适用：同一道题有无数种合法写法，字符不同不代表答案不同。
          */
         val disputed = crossCheck(client, q, msgs, answer, candidates, usedCand, usedModel)
-        val conf = if (disputed != null) "low" else "medium"
-        if (disputed != null) {
-            android.util.Log.d("XXT", "[vision] ${q.qid} 两模型不一致：主=$answer；$disputed")
+        /**
+         * **「从正文里猜的字母」不当 AI 答案**（2026-12-16 加）。
+         *
+         * 选择题的答案若不是从 JSON 里取出来的、也不是短回复（如 `A`/`答案是A`），
+         * 就说明是长正文里抓的一个字母 —— 实测思考型模型会把思考写进 content，
+         * 里面随便一个 `A`/`B` 都能被抓成「答案」，填进去等于随机选。
+         * 这种一律按不可靠处理：`disputed` 非空 → 预览页**默认不勾**、显示原因，
+         * 用户扫一眼自己填，比拿垃圾选项去交卷好。
+         */
+        val proseGuess = if (disputed == null && !parsed.fromJson &&
+            (q.type == "single" || q.type == "multiple" || q.type == "judge")
+        ) {
+            "答案是从模型正文里抓的字母（$usedModel 把思考写进了正文），不可靠"
+        } else {
+            null
+        }
+        val finalDisputed = disputed ?: proseGuess
+        val conf = if (finalDisputed != null) "low" else "medium"
+        if (finalDisputed != null) {
+            android.util.Log.d("XXT", "[vision] ${q.qid} 答案不可靠：主=$answer；$finalDisputed")
         }
         return AnswerDraft(
             q.qid, answer, "ai", conf,
-            model = usedModel, tokens = ok.completionTokens, disputed = disputed,
+            model = usedModel, tokens = ok.completionTokens, disputed = finalDisputed,
         )
     }
 
@@ -496,24 +514,68 @@ object Solver {
      *
      * 三级兜底：JSON `answer` → 裸选项字母（仅选择题）→ 首行文本（截断 120 字）。
      */
-    private fun parseAnswer(raw: String, type: String): String {
-        val txt = raw.trim()
+    private fun parseAnswer(raw: String, type: String): String =
+        parseAnswerEx(raw, type).answer
+
+    /**
+     * **解析结果 + 来源**（2026-12-16 加，修「视觉兜底会给出垃圾选项」）。
+     *
+     * 只多带一个布尔：这个答案是**从 JSON 里正经取出来的**，还是
+     * **从模型正文里瞎抓的一个字母**。后者完全不可靠 —— 实测
+     * `glm-4.1v-thinking-flash` 会把思考过程写进 content（中文里夹着
+     * "V1、A、B"这类字符），旧逻辑从正文里抓第一个 A~H 当答案，
+     * 于是「答案」其实是思考过程里的随便一个字母，还被当成 AI 答案默认勾选。
+     */
+    data class ParsedAnswer(val answer: String, val fromJson: Boolean)
+
+    internal fun parseAnswerEx(raw: String, type: String): ParsedAnswer {
+        /** 先剥掉 `<think>…</think>` / `<reasoning>…</reasoning>`；整段都是没闭合的思考 → 没答案。 */
+        val cleaned = stripThink(raw)
+        if (cleaned.isBlank()) return ParsedAnswer("", false)
         val fromJson = try {
-            val obj = JSONObject(JsonExtract.extract(txt) ?: txt)
+            val obj = JSONObject(JsonExtract.extract(cleaned) ?: cleaned)
             obj.optString("answer").trim()
         } catch (_: Exception) {
             ""
         }
-        if (fromJson.isNotEmpty()) return fromJson
+        if (fromJson.isNotEmpty()) return ParsedAnswer(fromJson, true)
 
-        Regex("(?:^|[^A-Za-z])([A-H])(?:[^A-Za-z]|$)").find(txt)?.let { m ->
-            if (type == "single" || type == "multiple" || type == "judge") {
-                return m.groupValues[1]
+        val isChoice = type == "single" || type == "multiple" || type == "judge"
+        if (isChoice) {
+            Regex("(?:^|[^A-Za-z])([A-H])(?:[^A-Za-z]|$)").find(cleaned)?.let { m ->
+                /**
+                 * 只有「整段回复短得像一个答案」（≤ 12 字，如 `A`、`答案是 A`、`选B`）
+                 * 才当可信；长正文里抓到的字母一律 fromJson=false，交给上层判不可靠。
+                 */
+                val short = cleaned.length <= 12
+                return ParsedAnswer(m.groupValues[1], short)
             }
         }
-        return txt.lineSequence().map { it.trim().trim('"', '\'', '。', '.', ',') }
+        val first = cleaned.lineSequence().map { it.trim().trim('"', '\'', '。', '.', ',') }
             .firstOrNull { it.isNotBlank() && !it.startsWith("{") }
             ?.take(120) ?: ""
+        return ParsedAnswer(first, false)
+    }
+
+    /**
+     * 剥掉模型写进 content 的思考块。
+     *
+     * 三种情况：
+     * 1. 正常 `…<think>思考</think>正文` → 取正文；
+     * 2. 正文在思考前面 → 取思考之前那段；
+     * 3. **只有一段没闭合的 `<think>`**（被 token 上限截断）→ 返回空串，
+     *    让上层走「模型没给出答案」而不是拿被截断的思考去猜。
+     */
+    internal fun stripThink(raw: String): String {
+        var s = raw
+        s = Regex("(?s)<think>(.*?)</think>", RegexOption.IGNORE_CASE).replace(s, " ")
+        s = Regex("(?s)<reasoning>(.*?)</reasoning>", RegexOption.IGNORE_CASE).replace(s, " ")
+        if (Regex("<think>|<reasoning>", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
+            /** 还有没闭合的思考块：只保留它之前的内容（通常为空）。 */
+            val at = Regex("<think>|<reasoning>", RegexOption.IGNORE_CASE).find(s)!!.range.first
+            s = s.substring(0, at)
+        }
+        return s.trim()
     }
 
     /**
@@ -555,7 +617,7 @@ object Solver {
                 }.firstOrNull { it != usedModel } ?: return null
                 used.copy(model = alt)
             }
-        val (r2, model2, _) = attemptVisionChain(client, second, msgs)
+        val (r2, model2, _) = attemptVisionChain(client, second, msgs, q.type)
         if (r2 !is LlmResult.Ok) return null
         val a2 = parseAnswer(r2.content, q.type)
         if (a2.isBlank()) return null
@@ -587,6 +649,12 @@ object Solver {
         client: LlmClient,
         cfg: LlmConfig,
         msgs: List<ChatMessage>,
+        /**
+         * 题型（2026-12-16 加）：选择题时用来判断这次回复是不是**弱答案**
+         * （内容全靠 `reasoning_content` 兜上来的散文，答案是从里面抓的字母）。
+         * 弱答案不立刻定稿 —— 先记下来继续往下试，试完都没强答案才用它。
+         */
+        type: String = "",
     ): Triple<LlmResult, String, String> {
         val chain: List<String> = when {
             isOvhEndpoint(cfg.baseUrl) ->
@@ -609,6 +677,9 @@ object Solver {
         diag.append(" models=${chain.joinToString("/")}")
         var r: LlmResult = LlmResult.Err(LlmErrorKind.Network, "未调用")
         var usedModel = cfg.model
+        /** 弱答案备份（见 [type] 注释）：先记下来，继续试后面的模型。 */
+        var weak: Pair<LlmResult.Ok, String>? = null
+        val isChoice = type == "single" || type == "multiple" || type == "judge"
         for (model in chain) {
             val stepCfg = if (model == cfg.model) cfg else cfg.copy(model = model)
             usedModel = stepCfg.model
@@ -641,6 +712,19 @@ object Solver {
             val budget = visionTokenBudget(stepCfg)
             r = client.chat(stepCfg, msgs, jsonMode = true, maxTokens = budget)
             if (r is LlmResult.Ok) {
+                /**
+                 * **弱答案不立刻收工**（2026-12-16 加，修「兜底给出垃圾选项」）。
+                 *
+                 * 商汤 6.8-flash 这类模型常常 `content` 为空、正文全在
+                 * `reasoning_content` 里，`LlmClient` 会把 reasoning 当 content 返回。
+                 * 选择题从这个散文里抓出来的字母基本等于随机 —— 先存着，
+                 * 让链上下一个模型（如 6.9-flash / glm-4v-flash）有机会给正经 JSON。
+                 */
+                if (isChoice && !parseAnswerEx(r.content, type).fromJson) {
+                    if (weak == null) weak = r to model
+                    diag.append(" | $model 弱答案（非 JSON，继续试）")
+                    continue
+                }
                 diag.append(" | $model OK")
                 break
             }
@@ -660,6 +744,13 @@ object Solver {
              * BadRequest 继续试链上下一个模型。
              */
             if (err.kind == LlmErrorKind.Unauthorized) break
+        }
+        /** 整条链都没强答案 → 用早先那个弱答案（上层会标「不可靠、默认不勾」）。 */
+        if (r !is LlmResult.Ok) {
+            weak?.let {
+                r = it.first
+                usedModel = it.second
+            }
         }
         return Triple(r, usedModel, diag.toString())
     }
@@ -857,6 +948,13 @@ object Solver {
     val ZHIPU_VISION_CHAIN = listOf(
         "glm-4v-flash",
         "glm-4.6v-flash",
+        /**
+         * 末位兜底：`glm-4.1v-thinking-flash`（免费，2026-12-16 实测可用、9.7s）。
+         * ⚠️ 它**会把思考过程混在 content 里**（jsonMode 下也一样），
+         *    所以答案只认严格 JSON；正文里抓出来的字母一律按「不可靠」处理
+         *    （见 `solveImageOne` 的 `proseGuess` 分支），不会被默认勾选。
+         */
+        "glm-4.1v-thinking-flash",
     )
 
     /** 百炼端点判断（含 USB 桥本机 8787 转发）。 */
@@ -896,6 +994,9 @@ object Solver {
      * 整条视觉链因此全灭。所以这里给到上限值，不多给。
      */
     private const val ZHIPU_VISION_MAX_TOKENS = 1024
+
+    /** 智谱 thinking 视觉档的预算（2026-12-16 实测 3000 可 finish=stop 并吐 JSON）。 */
+    private const val ZHIPU_THINKING_VISION_MAX_TOKENS = 3000
 
     /**
      * **思考型视觉模型的 token 预算**（2026-12-07 加）。
@@ -938,6 +1039,13 @@ object Solver {
         isOvhEndpoint(cfg.baseUrl) && cfg.model.contains("Qwen3", ignoreCase = true) ->
             OVH_REASONING_MAX_TOKENS
         isDashscopeEndpoint(cfg) -> 1500
+        /**
+         * 智谱 glm-4.1v-thinking-flash（2026-12-16 实测）：思考**写在 content 里**，
+         * 1024 只够思考（截断），给 3000 实测 finish=stop 且能吐出 JSON。
+         * 所以先匹配它，再落到 GLM-4V 的 1024 硬上限。
+         */
+        isZhipuEndpoint(cfg) && cfg.model.contains("thinking", ignoreCase = true) ->
+            ZHIPU_THINKING_VISION_MAX_TOKENS
         /** 智谱 GLM-4V：厂商硬上限 1024，超了直接 400。 */
         isZhipuEndpoint(cfg) -> ZHIPU_VISION_MAX_TOKENS
         /** 商汤/豆包等思考型：给足，避免被思考吃光 content。 */
@@ -1174,12 +1282,36 @@ object Solver {
     }
 
     /** 答案形态检查。返回 null 表示通过，否则返回问题描述。 */
-    fun checkShape(q: SolveQuestion, answer: String): String? {
+    internal fun checkShape(q: SolveQuestion, answer: String): String? {
+        /**
+         * **选项字母必须真的存在**（2026-12-16 加）。
+         *
+         * 之前只查「单选是否给了多个」「多选是否给了 ≥2 个」，从不查
+         * 「这个字母是不是本题的选项」—— 模型给个 `E`、而本题只有 A~D 时，
+         * 上层照样当 AI 答案默认勾选，填进去等于空填（甚至点不中选项）。
+         * 选项集合能从采集到的题目里拿到（`value` 就是 A/B/C…），
+         * 拿不到（题库没采到选项）就跳过这项校验，不误杀。
+         */
+        val avail = q.options
+            .map { it.value.trim().uppercase() }
+            .filter { it.matches(Regex("[A-H]")) }
+            .toSet()
+        fun letterProblem(a: String): String? {
+            if (avail.isEmpty()) return null
+            val letters = a.uppercase().filter { it in 'A'..'H' }.map { it.toString() }.toSet()
+            if (letters.isEmpty()) return null
+            val bad = letters - avail
+            if (bad.isEmpty()) return null
+            return "答案字母（${bad.joinToString("")}）不在本题选项里（只有 ${avail.sorted().joinToString("")}）"
+        }
         return when (q.type) {
             "single" -> {
                 // 单选只能一个选项
                 val n = answer.split("、", ",", "，").count { it.isNotBlank() }
-                if (n > 1) "单选题却给了多个答案" else null
+                when {
+                    n > 1 -> "单选题却给了多个答案"
+                    else -> letterProblem(answer)
+                }
             }
 
             "judge" -> {
@@ -1204,7 +1336,10 @@ object Solver {
 
             "multiple" -> {
                 val n = answer.split("、", ",", "，").count { it.isNotBlank() }
-                if (n < 2) "多选题只给了 $n 个答案" else null
+                when {
+                    n < 2 -> "多选题只给了 $n 个答案"
+                    else -> letterProblem(answer)
+                }
             }
 
             else -> null

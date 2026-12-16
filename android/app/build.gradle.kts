@@ -55,8 +55,8 @@ android {
          *
          * `versionCode` 必须**单调递增**（34 → 40），否则覆盖安装会被拒。
          */
-        versionCode = 60
-        versionName = "4.2.8"
+        versionCode = 61
+        versionName = "4.2.9"
         resourceConfigurations += listOf("zh", "en")
 
         /**
@@ -129,6 +129,17 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    testOptions {
+
+        // 图片题路径里有 android.util.Log 调用；纯 JVM 单测下这些桩会抛
+
+        // 「not mocked」，必须让它们返回默认值，否则视觉链的端到端测试永远 0 题。
+
+        unitTests.isReturnDefaultValues = true
+
+    }
+
 
     buildFeatures {
         compose = true
