@@ -1835,6 +1835,9 @@ class AppState {
          */
         shuake.chapterFetchStarted = false
         shuake.courseEnc = obj.optString("enc").takeIf { it.isNotBlank() }
+        // 页头「已完成任务点: X/Y」总进度（2026-12-16 加，章节没整章过时也能量出真实进度）
+        shuake.pointsDone = obj.optInt("pointsDone", 0)
+        shuake.pointsTotal = obj.optInt("pointsTotal", 0)
         shuake.phase = "选章节"
         /**
          * **区分「确实没内容」和「拉取失败」**（2026-11-05 修）。

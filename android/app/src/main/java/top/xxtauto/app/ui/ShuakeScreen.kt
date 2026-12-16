@@ -172,9 +172,21 @@ fun ShuakeScreen(
                     scopeUnit = "个任务点"
                 }
                 state.chapters.isNotEmpty() -> {
-                    scopeTotal = state.chapters.size
-                    scopeDone = state.chapters.count { it.finished }
-                    scopeUnit = "个章节"
+                    /**
+                     * 优先用服务端页头的「已完成任务点 X/Y」算进度（2026-12-16 加）。
+                     *
+                     * 章节级 finished 是「整章任务点全过」才亮：刷了视频但章节里还有
+                     * 文档任务点时章节不算完成，只按章节数算进度会长期显示 0%。
+                     */
+                    if (state.pointsTotal > 0) {
+                        scopeTotal = state.pointsTotal
+                        scopeDone = state.pointsDone
+                        scopeUnit = "个任务点"
+                    } else {
+                        scopeTotal = state.chapters.size
+                        scopeDone = state.chapters.count { it.finished }
+                        scopeUnit = "个章节"
+                    }
                 }
                 else -> {
                     scopeTotal = 0

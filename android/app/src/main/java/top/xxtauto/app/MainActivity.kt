@@ -1732,6 +1732,8 @@ eadChaptersFromDom 读活的 DOM。
                         state.shuake.selectedCourse = c
                         state.shuake.chapters = emptyList()
                         state.shuake.tasks = emptyList()
+                        state.shuake.pointsDone = 0
+                        state.shuake.pointsTotal = 0
                         state.shuake.phase = "拉章节"
                         state.shuake.statusText = "正在拉《${c.title}》的章节…"
                         /**
