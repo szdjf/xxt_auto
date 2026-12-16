@@ -184,6 +184,17 @@ eadChaptersFromDom 读活的 DOM。
         }
     }
 
+    /**
+     * 当前登录账号的 `_uid`（学习通身份 cookie；未登录/拿不到返回空串）。
+     * 2026-12-16 加：用于把课程/作业缓存绑定到账号，换号后自动丢弃旧号缓存。
+     */
+    private fun currentUid(): String {
+        val raw = runCatching {
+            android.webkit.CookieManager.getInstance().getCookie("https://mooc1.chaoxing.com/")
+        }.getOrNull() ?: return ""
+        return Regex("(?:^|;\\s*)_uid=([^;\\s]+)").find(raw)?.groupValues?.getOrNull(1)?.trim() ?: ""
+    }
+
     /** 自动刷课开/关时同步前台保活服务与后台驱动。 */
     private fun syncShuakeKeepAlive(on: Boolean) {
         if (on) {
@@ -757,7 +768,15 @@ eadChaptersFromDom 读活的 DOM。
                 url.contains("mooc2-ans.chaoxing.com") -> {
                     val sk = state.shuake
                     when {
-                        sk.courses.isEmpty() -> {
+                        /**
+                         * **列表非空时也允许重新拉**（2026-12-16 修「刷新课程卡在正在切到课程域」）。
+                         *
+                         * 原来只在 `courses.isEmpty()` 时才发解析命令；课程列表态加了
+                         * 「刷新课程」后，`onShuakeLoadCourses` 把 phase 置为「拉课程」
+                         * 再导航过来，但这里因为列表非空**什么都不发**，
+                         * 界面就一直停在「正在切到课程域…」。
+                         */
+                        sk.courses.isEmpty() || sk.phase == "拉课程" -> {
                             sk.phase = "拉课程"
                             sk.statusText = "正在拉课程列表…"
                             sk.loadProgress("正在解析课程列表…")
@@ -933,6 +952,20 @@ eadChaptersFromDom 读活的 DOM。
          * 恢复到界面（秒开），网络拉取在后台照常进行，新数据到了就覆盖。
          */
         val listCache = ListCache(this)
+        /**
+         * **换号登录 → 丢弃旧号缓存**（2026-12-16 加）。
+         *
+         * 用户反馈「换号登录之后没法拉取另一个号的课程」：缓存不带账号标识，
+         * 旧号的课程被回填，而「拉取我的课程」按钮只在课程为空时才显示。
+         * 这里拿 cookie 里的 `_uid` 与缓存记录比对，不一致就清掉再回填。
+         * cookie 里拿不到 uid（刚退出登录）时不误清，留给登录后的写入覆盖。
+         */
+        val curUid = currentUid()
+        val cachedUid = listCache.cacheUid()
+        if (curUid.isNotBlank() && cachedUid.isNotBlank() && curUid != cachedUid) {
+            listCache.clearAccountData()
+            state.addLog("shuake", "info", "检测到换了账号（uid 变化），已清掉旧号的课程/作业缓存")
+        }
         // 失效作业名单持久化（2026-12-07 #23）：冷启动回填，判定失效即落盘
         val expiredStore = ExpiredStore(applicationContext)
         state.loadExpired(expiredStore.all())
@@ -951,8 +984,8 @@ eadChaptersFromDom 读活的 DOM。
             state.shuake.phase = "选课程"
             state.shuake.statusText = "缓存 ${it.size} 门课 · 点「拉取我的课程」可刷新"
         }
-        state.onHomeworksPersist = { listCache.saveHomeworks(it) }
-        state.onCoursesPersist = { listCache.saveCourses(it) }
+        state.onHomeworksPersist = { listCache.saveHomeworks(it); listCache.saveCacheUid(currentUid()) }
+        state.onCoursesPersist = { listCache.saveCourses(it); listCache.saveCacheUid(currentUid()) }
 
         /**
          * **课程级归档偏好回填**（2026-12-01 加，需求二 / 需求三）。
@@ -1718,13 +1751,20 @@ eadChaptersFromDom 读活的 DOM。
                          */
                         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                             val sk = state.shuake
-                            if (sk.phase == "拉课程" && sk.courses.isEmpty()) {
-                                sk.phase = "出错"
-                                sk.statusText =
-                                    "拉课程超时（25 秒无响应）—— 检查是否已登录学习通，或点「拉取我的课程」重试"
+                            if (sk.phase == "拉课程") {
                                 sk.loadEnd()
                                 state.bgTaskAbort()
-                                state.addLog("shuake", "error", "拉课程超时（25 秒）")
+                                if (sk.courses.isEmpty()) {
+                                    sk.phase = "出错"
+                                    sk.statusText =
+                                        "拉课程超时（25 秒无响应）—— 检查是否已登录学习通，或点「拉取我的课程」重试"
+                                    state.addLog("shuake", "error", "拉课程超时（25 秒）")
+                                } else {
+                                    // 刷新超时：保留旧列表，只是让转圈停下（2026-12-16）
+                                    sk.phase = "选课程"
+                                    sk.statusText = "刷新超时（25 秒无响应），仍是上次的 ${sk.courses.size} 门课 · 可再点「刷新课程」"
+                                    state.addLog("shuake", "warn", "刷新课程超时（25 秒），保留旧列表")
+                                }
                             }
                         }, 25_000L)
                     },

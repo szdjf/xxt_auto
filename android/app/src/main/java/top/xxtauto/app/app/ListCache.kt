@@ -28,6 +28,34 @@ class ListCache(context: Context) {
 
     private val sp = context.getSharedPreferences("xxt_list_cache", Context.MODE_PRIVATE)
 
+    // ── 账号绑定（2026-12-16 加：换号登录后缓存串号）────────────────
+    //
+    // 作业/课程缓存是**按账号**的数据，但之前缓存里不带账号标识：
+    // 设置页「退出登录（换账号）」只清 cookie，缓存原样留着；
+    // 换号后冷启动仍把**旧号**的课程回填到界面，而「拉取我的课程」按钮
+    // 只在课程为空时才显示 → 旧号列表霸屏，新号的课根本拉不了。
+    //
+    // 现在：缓存落盘时顺手记下 `_uid`；启动时 cookie 里的 `_uid` 与记录不一致
+    // → 丢弃课程/作业缓存（归档偏好是账号级设置，一并清，避免 courseId 串号）。
+
+    /** 记录"这份缓存属于哪个账号"（学习通 `_uid` cookie；拿不到就记空）。 */
+    fun saveCacheUid(uid: String) {
+        runCatching { sp.edit().putString("cacheUid", uid).apply() }
+    }
+
+    fun cacheUid(): String = runCatching { sp.getString("cacheUid", "") ?: "" }.getOrDefault("")
+
+    /** 换号：清掉课程/作业/归档缓存（题目缓存 PaperCache 是按作业 key 的，不受影响）。 */
+    fun clearAccountData() {
+        runCatching {
+            sp.edit()
+                .remove("homeworks").remove("homeworksAt")
+                .remove("courses").remove("coursesAt")
+                .remove("courseArchive").remove("courseArchiveAt")
+                .apply()
+        }
+    }
+
     // ── 作业列表 ────────────────────────────────────────────
 
     fun saveHomeworks(list: List<HomeworkItem>) {
