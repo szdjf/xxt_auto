@@ -189,10 +189,91 @@ eadChaptersFromDom 读活的 DOM。
      * 2026-12-16 加：用于把课程/作业缓存绑定到账号，换号后自动丢弃旧号缓存。
      */
     private fun currentUid(): String {
-        val raw = runCatching {
-            android.webkit.CookieManager.getInstance().getCookie("https://mooc1.chaoxing.com/")
-        }.getOrNull() ?: return ""
-        return Regex("(?:^|;\\s*)_uid=([^;\\s]+)").find(raw)?.groupValues?.getOrNull(1)?.trim() ?: ""
+        val cm = android.webkit.CookieManager.getInstance()
+        // `_uid` 在不同登录路径下落在不同 host（passport2 / mooc1 / mooc2-ans），逐个域名找
+        for (url in listOf(
+            "https://mooc1.chaoxing.com/",
+            "https://mooc2-ans.chaoxing.com/",
+            "https://mooc1-api.chaoxing.com/",
+            "https://chaoxing.com/",
+            "https://passport2.chaoxing.com/",
+        )) {
+            val raw = runCatching { cm.getCookie(url) }.getOrNull() ?: continue
+            val uid = Regex("(?:^|;\\s*)_uid=([^;\\s]+)").find(raw)?.groupValues?.getOrNull(1)?.trim()
+            if (!uid.isNullOrBlank()) return uid
+        }
+        return ""
+    }
+
+    /**
+     * **拉课程（刷课页「拉取我的课程」/「刷新课程」/ 换号后自动重拉 共用）**。
+     *
+     * 2026-12-16 从 AppRoot 的 onShuakeLoadCourses lambda 里抽出来，
+     * 换号登录后 onAutoSession 也要调它，lambda 外部拿不到。
+     */
+    private fun loadShuakeCourses() {
+        /**
+         * 进度可视化（2026-11-05 需求3）。
+         *
+         * 用户原话：「刷课拉取课程好慢好慢…给个进度条啥的，
+         * 不然干等很难受，跳转页面也要能做到后台一直拉取」。
+         *
+         * 关键：loadBusy 是 AppState 级别的状态（不是 BufferScope），
+         * 所以用户切到别的 tab，进度条依然在顶部横幅显示。
+         */
+        state.shuake.phase = "拉课程"
+        state.shuake.statusText = "正在切到课程域…"
+        state.shuake.loadBegin("正在切到课程域…")
+        state.bgTaskStart("正在拉取课程列表", AppTab.Shuake)
+        state.bgTaskProgress("正在切到课程域…")
+        /**
+         * **标记导航开始时间**（2026-11-06 修登录死循环）。
+         *
+         * 切课程域会让页面短暂跳到登录页（302 中间态），
+         * 必须让会话失效检测知道「这是导航，不是真失效」。
+         */
+        state.lastShuakeNavAt = System.currentTimeMillis()
+        /**
+         * ⚠️ **拉课程必须切桌面 UA**（2026-11-06 定稿）。
+         *
+         * 实测：所有成功拉到 53 门的运行（16:08 / 18:29 日志）
+         * 都有「切到桌面 UA」。中间一度去掉它，结果
+         * `mooc2-ans` 桌面版页面直接 302 到 mlogin → CORS 失败。
+         *
+         * 死循环的真正原因不是 UA，而是**会话失效检测误杀导航中间态**，
+         * 那个已经单独修好（AppState 的 navigating 判断）。
+         */
+        shell.setDesktopUserAgent(true)
+        shell.openShuakeCourses()
+        startShuakePolling()
+        /**
+         * **拉课程超时保护**（2026-11-05 加）。
+         *
+         * 用户反馈：「刷课拉不下来」——实测卡在「正在解析课程列表…」永不结束。
+         *
+         * 原因是脚本失败时只写日志不改状态，界面就一直转圈。
+         * 除了让脚本报错（已修），这里再加一道**兜底超时**：
+         * 25 秒还没拿到课程列表就判定失败，让用户能重试。
+         */
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            val sk = state.shuake
+            if (sk.phase == "拉课程") {
+                sk.loadEnd()
+                state.bgTaskAbort()
+                if (sk.courses.isEmpty()) {
+                    sk.phase = "出错"
+                    sk.statusText =
+                        "拉课程超时（25 秒无响应）—— 检查是否已登录学习通，或点「拉取我的课程」重试"
+                    state.addLog("shuake", "error", "拉课程超时（25 秒）")
+                } else {
+                    // 刷新超时：保留旧列表，只是让转圈停下（2026-12-16）
+                    sk.phase = "选课程"
+                    sk.statusText = "刷新超时（25 秒无响应），仍是上次的 ${sk.courses.size} 门课 · 可再点「刷新课程」"
+                    state.addLog("shuake", "warn", "刷新课程超时（25 秒），保留旧列表")
+                }
+            }
+        }, 25_000L)
+                    
     }
 
     /** 自动刷课开/关时同步前台保活服务与后台驱动。 */
@@ -953,19 +1034,48 @@ eadChaptersFromDom 读活的 DOM。
          */
         val listCache = ListCache(this)
         /**
-         * **换号登录 → 丢弃旧号缓存**（2026-12-16 加）。
+         * **换号登录 → 清旧号列表并自动重拉课程**（2026-12-16 加）。
          *
-         * 用户反馈「换号登录之后没法拉取另一个号的课程」：缓存不带账号标识，
-         * 旧号的课程被回填，而「拉取我的课程」按钮只在课程为空时才显示。
-         * 这里拿 cookie 里的 `_uid` 与缓存记录比对，不一致就清掉再回填。
-         * cookie 里拿不到 uid（刚退出登录）时不误清，留给登录后的写入覆盖。
+         * 用户反馈：「换完账号之前账号要刷的课程还在页面中，换账号不应该重新拉取课程吗？」
+         * 课程/作业缓存原来不带账号标识，换号后旧号的课还在界面上。
+         *
+         * 这里比对 cookie 里的 `_uid` 与缓存记录的账号：不一致 → 清掉旧号的
+         * 课程/作业（磁盘 + 内存），并晚 10 秒自动重拉课程（作业列表要先在同一个
+         * WebView 里加载解析完，两个导航不能同时发）。
+         *
+         * 调用点：冷启动、网页登录成功（onAutoSession）、App 自绘登录页登录成功。
          */
-        val curUid = currentUid()
-        val cachedUid = listCache.cacheUid()
-        if (curUid.isNotBlank() && cachedUid.isNotBlank() && curUid != cachedUid) {
-            listCache.clearAccountData()
-            state.addLog("shuake", "info", "检测到换了账号（uid 变化），已清掉旧号的课程/作业缓存")
+        val onAccountMaybeSwitched: () -> Unit = {
+            val uidNow = currentUid()
+            val knownUid = listCache.cacheUid()
+            val switched = uidNow.isNotBlank() && knownUid.isNotBlank() && uidNow != knownUid
+            if (switched) {
+                listCache.clearAccountData()
+                state.homeworks = emptyList()
+                with(state.shuake) {
+                    courses = emptyList()
+                    chapters = emptyList()
+                    tasks = emptyList()
+                    selectedCourse = null
+                    selectedChapter = null
+                    pointsDone = 0
+                    pointsTotal = 0
+                    phase = "空闲"
+                    statusText = ""
+                }
+                state.addLog("shuake", "info", "检测到换了账号，已清掉旧号的课程/作业，10 秒后自动重新拉取课程")
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (state.loggedIn && state.shuake.courses.isEmpty() && state.shuake.phase != "拉课程") {
+                        loadShuakeCourses()
+                    }
+                }, 10_000L)
+            }
+            if (uidNow.isNotBlank()) listCache.saveCacheUid(uidNow)
+            if (!switched) {
+                state.addLog("shuake", "info", "账号核对：当前 uid=${uidNow.ifBlank { "（未读到）" }}，缓存归属=${knownUid.ifBlank { "（无记录）" }}，无需重拉")
+            }
         }
+        onAccountMaybeSwitched()
         // 失效作业名单持久化（2026-12-07 #23）：冷启动回填，判定失效即落盘
         val expiredStore = ExpiredStore(applicationContext)
         state.loadExpired(expiredStore.all())
@@ -1127,6 +1237,15 @@ eadChaptersFromDom 读活的 DOM。
                     "启动时已把 ${Redact.countOnly("cookie", migrated)} 迁移到课程域（刷课可直接用）",
                 )
             }
+            /**
+             * **换号登录 → 清旧号列表并自动重拉课程**（2026-12-16 加）。
+             *
+             * 用户反馈：「换完账号之前账号要刷的课程还在页面中，换账号不应该重新拉取课程吗？」
+             * 退出登录按钮不一定被用到（会话失效 → 网页登录页直接换号），
+             * 所以在「检测到会话」这个所有登录路径都会经过的回调里比对账号：
+             * cookie 里的 `_uid` 与缓存记录不一致 → 清旧号课程/作业，并自动重拉。
+             */
+            onAccountMaybeSwitched()
             /**
              * 已在列表页（冷启动直达）或列表已有数据（缓存恢复）时不重复导航，
              * 省一次整页加载；否则照常拉一次。
@@ -1521,6 +1640,8 @@ eadChaptersFromDom 读活的 DOM。
                                      *    这里要的是"不可见但运行"，正好是 INVISIBLE 的语义。
                                      */
                                     state.showWebLogin = false
+                                    // 自绘登录页登录成功同样要走换号检测（2026-12-16）
+                                    onAccountMaybeSwitched()
                                     android.os.Handler(android.os.Looper.getMainLooper())
                                         .postDelayed({
                                             shell.openWorklist()
@@ -1706,68 +1827,7 @@ eadChaptersFromDom 读活的 DOM。
                     onCaptchaRefresh = { fetchSubmitCaptcha() },
 
                     // ── 刷课（M4.5）─────────────────────────────────
-                    onShuakeLoadCourses = {                        /**
-                         * 进度可视化（2026-11-05 需求3）。
-                         *
-                         * 用户原话：「刷课拉取课程好慢好慢…给个进度条啥的，
-                         * 不然干等很难受，跳转页面也要能做到后台一直拉取」。
-                         *
-                         * 关键：loadBusy 是 AppState 级别的状态（不是 BufferScope），
-                         * 所以用户切到别的 tab，进度条依然在顶部横幅显示。
-                         */
-                        state.shuake.phase = "拉课程"
-                        state.shuake.statusText = "正在切到课程域…"
-                        state.shuake.loadBegin("正在切到课程域…")
-                        state.bgTaskStart("正在拉取课程列表", AppTab.Shuake)
-                        state.bgTaskProgress("正在切到课程域…")
-                        /**
-                         * **标记导航开始时间**（2026-11-06 修登录死循环）。
-                         *
-                         * 切课程域会让页面短暂跳到登录页（302 中间态），
-                         * 必须让会话失效检测知道「这是导航，不是真失效」。
-                         */
-                        state.lastShuakeNavAt = System.currentTimeMillis()
-                        /**
-                         * ⚠️ **拉课程必须切桌面 UA**（2026-11-06 定稿）。
-                         *
-                         * 实测：所有成功拉到 53 门的运行（16:08 / 18:29 日志）
-                         * 都有「切到桌面 UA」。中间一度去掉它，结果
-                         * `mooc2-ans` 桌面版页面直接 302 到 mlogin → CORS 失败。
-                         *
-                         * 死循环的真正原因不是 UA，而是**会话失效检测误杀导航中间态**，
-                         * 那个已经单独修好（AppState 的 navigating 判断）。
-                         */
-                        shell.setDesktopUserAgent(true)
-                        shell.openShuakeCourses()
-                        startShuakePolling()
-                        /**
-                         * **拉课程超时保护**（2026-11-05 加）。
-                         *
-                         * 用户反馈：「刷课拉不下来」——实测卡在「正在解析课程列表…」永不结束。
-                         *
-                         * 原因是脚本失败时只写日志不改状态，界面就一直转圈。
-                         * 除了让脚本报错（已修），这里再加一道**兜底超时**：
-                         * 25 秒还没拿到课程列表就判定失败，让用户能重试。
-                         */
-                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            val sk = state.shuake
-                            if (sk.phase == "拉课程") {
-                                sk.loadEnd()
-                                state.bgTaskAbort()
-                                if (sk.courses.isEmpty()) {
-                                    sk.phase = "出错"
-                                    sk.statusText =
-                                        "拉课程超时（25 秒无响应）—— 检查是否已登录学习通，或点「拉取我的课程」重试"
-                                    state.addLog("shuake", "error", "拉课程超时（25 秒）")
-                                } else {
-                                    // 刷新超时：保留旧列表，只是让转圈停下（2026-12-16）
-                                    sk.phase = "选课程"
-                                    sk.statusText = "刷新超时（25 秒无响应），仍是上次的 ${sk.courses.size} 门课 · 可再点「刷新课程」"
-                                    state.addLog("shuake", "warn", "刷新课程超时（25 秒），保留旧列表")
-                                }
-                            }
-                        }, 25_000L)
-                    },
+                    onShuakeLoadCourses = { loadShuakeCourses() },
                     onShuakeSelectCourse = { c ->
                         state.shuake.selectedCourse = c
                         state.shuake.chapters = emptyList()
@@ -2735,6 +2795,12 @@ eadChaptersFromDom 读活的 DOM。
         super.onPause()
         // 小米/MIUI 上不主动落盘可能丢登录态
         shell.flushCookies()
+        top.xxtauto.app.app.AppUpdater.setForeground(false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        top.xxtauto.app.app.AppUpdater.setForeground(true)
     }
 
     override fun onDestroy() {
