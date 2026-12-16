@@ -71,6 +71,16 @@ data class AnswerDraft(
     val tokens: Int = 0,
     /** 校验失败时的原因（此时 source=manual）。 */
     val error: String? = null,
+    /**
+     * **双模型交叉校验的分歧说明**（2026-12-15 加）。
+     *
+     * 图片选择题会让第二个厂商的模型再答一遍：两个模型答案**不一致**时，
+     * 这里写明「另一模型答 X（模型名）」，置信度同时降为 `low`，
+     * 确认页默认**不勾选**这题 —— 让用户自己看一眼，而不是让 AI 硬猜一个。
+     *
+     * 为 null = 没做交叉校验，或两边答案一致（一致就不必打扰用户）。
+     */
+    val disputed: String? = null,
 )
 
 /** 一次作答的结果。 */
@@ -308,7 +318,11 @@ object Solver {
         }
         pool.shutdown()
         val rounds = (imageQs.size + IMAGE_CONCURRENCY - 1) / IMAGE_CONCURRENCY
-        val waitSec = (rounds * (cfg.imageTimeoutMs / 1000 * 3 + 30)).toLong()
+        /**
+         * 每题最坏要跑「主模型 + 交叉校验模型」两次，单题超时预算翻倍，
+         * 否则交叉校验还没回来整池就被 awaitTermination 超时截断（2026-12-15）。
+         */
+        val waitSec = (rounds * (cfg.imageTimeoutMs / 1000 * 4 + 30)).toLong()
         pool.awaitTermination(waitSec, java.util.concurrent.TimeUnit.SECONDS)
         futures.forEach { runCatching { it.get() } }
         return drafts
@@ -399,6 +413,8 @@ object Solver {
         }
         var r: LlmResult = LlmResult.Err(LlmErrorKind.Network, "未调用")
         var usedModel = cfg.model
+        /** 出答案的那份配置 —— 交叉校验要据此挑一个**不同厂商**的配置来复核。 */
+        var usedCand: LlmConfig? = null
         val diag = StringBuilder()
         for ((idx, cand) in candidates.withIndex()) {
             val (res, model, d) = attemptVisionChain(client, cand, msgs)
@@ -406,7 +422,10 @@ object Solver {
             if (idx > 0) diag.append(" || 兜底#$idx: ")
             diag.append(d)
             r = res
-            if (res is LlmResult.Ok) break
+            if (res is LlmResult.Ok) {
+                usedCand = cand
+                break
+            }
         }
         android.util.Log.d("XXT", "[llm] $diag")
         val latency = System.currentTimeMillis() - started
@@ -436,30 +455,7 @@ object Solver {
          * 2. 失败 → 抓第一个独立的大写选项字母（A~H）
          * 3. 再失败 → 取首行非空文本（截断 120 字）
          */
-        val answer = run {
-            /** ① JSON 路径。 */
-            val fromJson = try {
-                val obj = JSONObject(ok.content.let { JsonExtract.extract(it) ?: it })
-                obj.optString("answer").trim()
-            } catch (_: Exception) {
-                ""
-            }
-            if (fromJson.isNotEmpty()) return@run fromJson
-
-            val txt = ok.content.trim()
-            /** ② 裸选项字母：单独出现的 A~H（避免从单词里误抓）。 */
-            Regex("(?:^|[^A-Za-z])([A-H])(?:[^A-Za-z]|$)").find(txt)?.let { m ->
-                val letter = m.groupValues[1]
-                /** 只有题目确实是选择题时才认字母。 */
-                if (q.type == "single" || q.type == "multiple" || q.type == "judge") {
-                    return@run letter
-                }
-            }
-            /** ③ 文本兜底：首行非空、去引号、截断。 */
-            txt.lineSequence().map { it.trim().trim('"', '\'', '。', '.', ',') }
-                .firstOrNull { it.isNotBlank() && !it.startsWith("{") }
-                ?.take(120) ?: ""
-        }
+        val answer = parseAnswer(ok.content, q.type)
         if (answer.isEmpty()) {
             return AnswerDraft(
                 q.qid, "", "manual", "unknown",
@@ -472,7 +468,108 @@ object Solver {
         if (bad != null) {
             return AnswerDraft(q.qid, answer, "manual", "unknown", model = usedModel, tokens = ok.completionTokens, error = bad)
         }
-        return AnswerDraft(q.qid, answer, "ai", "medium", model = usedModel, tokens = ok.completionTokens)
+        /**
+         * **双模型交叉校验**（2026-12-15 加，用户确认要做）。
+         *
+         * 只在**图片选择题**上做（单选/多选/判断）：这三个题型「错」和「空」都是 0 分，
+         * 但「两个模型答案不一致」说明这题本身就有歧义或图看不清 ——
+         * 与其硬填一个，不如标出来让用户扫一眼。
+         *
+         * 填空题/简答不适用：同一道题有无数种合法写法，字符不同不代表答案不同。
+         */
+        val disputed = crossCheck(client, q, msgs, answer, candidates, usedCand, usedModel)
+        val conf = if (disputed != null) "low" else "medium"
+        if (disputed != null) {
+            android.util.Log.d("XXT", "[vision] ${q.qid} 两模型不一致：主=$answer；$disputed")
+        }
+        return AnswerDraft(
+            q.qid, answer, "ai", conf,
+            model = usedModel, tokens = ok.completionTokens, disputed = disputed,
+        )
+    }
+
+    /**
+     * **把模型返回的原文解析成答案**（2026-12-15 从 `solveImageOne` 抽出）。
+     *
+     * 抽出来是为了让「交叉校验的第二个模型」复用同一套解析口径 ——
+     * 否则两个模型用不同规则解析，比出来的分歧是假的。
+     *
+     * 三级兜底：JSON `answer` → 裸选项字母（仅选择题）→ 首行文本（截断 120 字）。
+     */
+    private fun parseAnswer(raw: String, type: String): String {
+        val txt = raw.trim()
+        val fromJson = try {
+            val obj = JSONObject(JsonExtract.extract(txt) ?: txt)
+            obj.optString("answer").trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (fromJson.isNotEmpty()) return fromJson
+
+        Regex("(?:^|[^A-Za-z])([A-H])(?:[^A-Za-z]|$)").find(txt)?.let { m ->
+            if (type == "single" || type == "multiple" || type == "judge") {
+                return m.groupValues[1]
+            }
+        }
+        return txt.lineSequence().map { it.trim().trim('"', '\'', '。', '.', ',') }
+            .firstOrNull { it.isNotBlank() && !it.startsWith("{") }
+            ?.take(120) ?: ""
+    }
+
+    /**
+     * **让另一个厂商的模型再答一遍，只返回「分歧说明」**（2026-12-15 加）。
+     *
+     * 设计取舍：
+     * - **只在选择题上做**：填空题/简答的合法写法太多，字符比对必然误报；
+     * - **第二个模型失败就当一致**：它 429/超时不该反过来让题目变成「待人工」，
+     *   否则网络抖一下整卷都变低置信度；
+     * - **多选按字母集合比**：`AB` 与 `BA` 视为同一个答案。
+     *
+     * @return 不一致时的说明文案；一致 / 不适用 / 第二个模型没答出来 → null
+     */
+    private fun crossCheck(
+        client: LlmClient,
+        q: SolveQuestion,
+        msgs: List<ChatMessage>,
+        primary: String,
+        candidates: List<LlmConfig>,
+        usedCand: LlmConfig?,
+        usedModel: String,
+    ): String? {
+        if (q.type != "single" && q.type != "multiple" && q.type != "judge") return null
+        val used = usedCand ?: return null
+        val base = used.normalizedBase
+        /**
+         * 挑复核模型：**优先换厂商**（不同厂商读同一张图的错误方式不雷同）；
+         * 只配了一把 key 时退而求其次 —— 换同厂商的另一个视觉档，
+         * 至少能挡住「单个模型偶发胡说」这一种失败。
+         */
+        val second = candidates.firstOrNull { it.normalizedBase != base }
+            ?: run {
+                val alt = when {
+                    used.providerId == "sensenova" ||
+                        used.baseUrl.contains("sensenova.cn", ignoreCase = true) ->
+                        SENSENOVA_VISION_CHAIN
+                    isZhipuEndpoint(used) -> ZHIPU_VISION_CHAIN
+                    else -> emptyList()
+                }.firstOrNull { it != usedModel } ?: return null
+                used.copy(model = alt)
+            }
+        val (r2, model2, _) = attemptVisionChain(client, second, msgs)
+        if (r2 !is LlmResult.Ok) return null
+        val a2 = parseAnswer(r2.content, q.type)
+        if (a2.isBlank()) return null
+        if (choiceKey(a2) == choiceKey(primary)) return null
+        return "另一模型（$model2）答 $a2"
+    }
+
+    /**
+     * 选择题答案归一化：只取 A~H 字母、去重排序（`BA` = `AB`）。
+     * 非字母答案（如判断题的「对/错」）退化为去空格小写比较。
+     */
+    private fun choiceKey(a: String): String {
+        val letters = a.uppercase().filter { it in 'A'..'H' }.toSortedSet().joinToString("")
+        return letters.ifEmpty { a.trim().lowercase() }
     }
 
     /**
@@ -496,11 +593,20 @@ object Solver {
                 listOf(cfg.model) + OVH_VISION_CHAIN.filter { it != cfg.model }
             isDashscopeEndpoint(cfg) ->
                 listOf(cfg.model) + DASHSCOPE_VISION_CHAIN.filter { it != cfg.model }
+            /** 智谱（2026-12-15 加）：4V 免费档在前，4.6V 在后（当前 429，解除后自动顶上）。 */
+            isZhipuEndpoint(cfg) ->
+                listOf(cfg.model) + ZHIPU_VISION_CHAIN.filter { it != cfg.model }
+            /** 商汤（2026-12-15 加）：按实测成功率排序，6.9-flash 成功率最高。 */
+            isThinkingProneEndpoint(cfg) && (cfg.providerId == "sensenova" ||
+                cfg.baseUrl.contains("sensenova.cn", ignoreCase = true)) ->
+                listOf(cfg.model) + SENSENOVA_VISION_CHAIN.filter { it != cfg.model }
             else -> listOf(cfg.model)
         }
         val diag = StringBuilder()
         val keyHint = if (cfg.apiKey.isBlank()) "空" else "有"
         diag.append("视觉链: base=${cfg.baseUrl.take(70)} key=$keyHint 链长=${chain.size}")
+        /** 把链上的模型名也打出来 —— 真机排查「到底试了哪个模型」不用再猜。 */
+        diag.append(" models=${chain.joinToString("/")}")
         var r: LlmResult = LlmResult.Err(LlmErrorKind.Network, "未调用")
         var usedModel = cfg.model
         for (model in chain) {
@@ -540,8 +646,20 @@ object Solver {
             }
             val err = r as LlmResult.Err
             diag.append(" | $model ${err.kind}(${err.message.take(50)})")
-            /** 配额/限流/服务端/网络类错误才换模型；鉴权/参数错误换了也没用。 */
-            if (err.kind in listOf(LlmErrorKind.Unauthorized, LlmErrorKind.BadRequest)) break
+            /**
+             * **换模型的判据**（2026-12-15 修：「视觉链偶发 BadRequest」）。
+             *
+             * 旧写法 `Unauthorized / BadRequest` 都 `break` —— 于是只要第一个模型
+             * 报一次 400，整条链直接放弃，上层只能掉 OCR 兜底瞎猜。
+             *
+             * 但 400 大量是**模型级参数差异**，不是请求本身非法：
+             * - 智谱 `max_tokens` 上限 1024（超了报码 1210），换到上限更宽的模型就能过；
+             * - 有的模型不认 `json_object` / `enable_thinking`，换掉即可。
+             *
+             * 所以只有「鉴权/额度真错」才值得立刻停（同一个 key 换模型也救不回来）；
+             * BadRequest 继续试链上下一个模型。
+             */
+            if (err.kind == LlmErrorKind.Unauthorized) break
         }
         return Triple(r, usedModel, diag.toString())
     }
@@ -688,6 +806,57 @@ object Solver {
         "qwen3.8-omni-flash",
         "qwen3.5-omni-flash",
         "qwen3-omni-flash",
+    )
+
+    /**
+     * **商汤视觉链**（2026-12-15 加，按实测成功率排序）。
+     *
+     * ## 实测（同一批 4 张真实题图：1 张验证码 + 3 张表格/长文本题图）
+     *
+     * | 模型 | 成功 | 平均分 | 平均耗时 | 备注 |
+     * |---|---|---|---|---|
+     * | **sensenova-6.9-flash** | **3/4** | 0.69 | 8.5s | 新档，成功率最高 |
+     * | sensenova-6.8-flash（旧默认） | 2/4 | 0.79 | 10.3s | 分高但**一半答案塞进 reasoning**，取不到 |
+     * | sensenova-6.8-flash-lite | 3/4 | 0.73 | 16.3s | 小图转写最好（0.88），慢 |
+     *
+     * 旧默认选 6.8-flash 是「看平均分」选出来的，但**成功率比平均分更该作为选链依据**：
+     * 取不到内容就是整题掉 OCR 瞎猜，分数再高也没用。
+     *
+     * ⚠️ 这条链里三档都可能把正文写进 `reasoning`（见 [visionTokenBudget] 的 2048 预算），
+     * 换模型只是提高「至少一个能吐 content」的概率，不是根治。
+     */
+    val SENSENOVA_VISION_CHAIN = listOf(
+        "sensenova-6.9-flash",
+        "sensenova-6.8-flash",
+        "sensenova-6.8-flash-lite",
+    )
+
+    /**
+     * **智谱视觉链**（2026-12-15 加，用户要求「换个免费的视觉模型」）。
+     *
+     * ## 为什么是智谱
+     *
+     * 官方定价页把 `GLM-4.6V-Flash` 列为「输入免费、输出免费、缓存免费」，
+     * 端点在 `open.bigmodel.cn` —— **国内直连，手机不需要梯子**。
+     *
+     * ## 实测（2026-12-15，同一批 4 张题图，真 key）
+     *
+     * | 模型 | 结果 | 说明 |
+     * |---|---|---|
+     * | glm-4.6v-flash | **4/4 全 429** `code 1305 该模型当前访问量过大` | 免费档被挤爆，**当前不可用** |
+     * | glm-4v-flash | 4/4 成功，0.61，5.3s | 稳定，但小模型读密表一般 |
+     * | glm-4.7-flash | 4/4 HTTP 400 `content.type 取值 ['text']` | **纯文本模型，不能读图** |
+     * | glm-5.3-flash | 429 `余额不足` | 付费档，不要用 |
+     *
+     * ⇒ 所以链序是 **4V 在前、4.6V 在后**：现在 4.6V 只会白等一次 429，
+     * 等它不拥堵了会自动顶上来（429 属于 RateLimited，会继续换下一个模型）。
+     *
+     * ⚠️ token 预算受 [ZHIPU_VISION_MAX_TOKENS]（1024）限制，别为「多写点」调到 2048 ——
+     * 4V 档会直接 HTTP 400 码 1210。
+     */
+    val ZHIPU_VISION_CHAIN = listOf(
+        "glm-4v-flash",
+        "glm-4.6v-flash",
     )
 
     /** 百炼端点判断（含 USB 桥本机 8787 转发）。 */

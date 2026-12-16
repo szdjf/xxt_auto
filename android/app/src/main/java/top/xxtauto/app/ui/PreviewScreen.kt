@@ -94,7 +94,17 @@ fun PreviewScreen(
                  *    用户想逐题复核时能一眼看出哪些需要重点看 —— 只是不再默认把它排除。
                  */
                 val hasAnswer = d.answer.isNotBlank()
-                put(d.qid, d.source == "ai" && hasAnswer)
+                /**
+                 * **唯一的例外：两模型打架**（2026-12-15 加）。
+                 *
+                 * 图片选择题会跑双模型交叉校验（`AnswerDraft.disputed` 非空 =
+                 * 另一个厂商的模型给出了不同答案）。这种情况**默认不勾**，
+                 * 让用户看一眼两边各答了什么再决定 —— 用户明确要求过这条。
+                 *
+                 * 其余情况仍按原规则：AI 给了答案就勾上（填错和空着都是 0 分，
+                 * 但填对能得分，所以「宁可填错也不留空」）。
+                 */
+                put(d.qid, d.source == "ai" && hasAnswer && d.disputed == null)
             }
         }
     }
@@ -1010,6 +1020,22 @@ private fun DraftCard(
             Spacer(Modifier.height(XxtDimens.spaceXs))
             Text(
                 it,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.xxt.urgentFg,
+            )
+        }
+        /**
+         * **两模型答案打架**（2026-12-15 加）。
+         *
+         * 这类题默认不勾选，所以必须把「另一个模型答了什么」写清楚，
+         * 否则用户只看到「这题没勾」，不知道是在哪两个答案之间选。
+         */
+        draft.disputed?.let {
+            Spacer(Modifier.height(XxtDimens.spaceXs))
+            Text(
+                "⚠ 两个模型答案不一致：本题填 ${
+                    draft.answer.ifBlank { "（空）" }
+                }，$it。这题默认没勾选，确认后再勾。",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.xxt.urgentFg,
             )

@@ -3386,6 +3386,8 @@ class SettingsStore(context: Context) {
                         model = d.optString("m").takeIf { it.isNotBlank() },
                         tokens = d.optInt("t", 0),
                         error = d.optString("e").takeIf { it.isNotBlank() },
+                        /** 分歧标记必须一起存：丢了它重进页面就会「默认勾上」。 */
+                        disputed = d.optString("dp").takeIf { it.isNotBlank() },
                     ),
                 )
             }
@@ -3416,7 +3418,8 @@ class SettingsStore(context: Context) {
                     .put("r", d.reason ?: "")
                     .put("m", d.model ?: "")
                     .put("t", d.tokens)
-                    .put("e", d.error ?: ""),
+                    .put("e", d.error ?: "")
+                    .put("dp", d.disputed ?: ""),
             )
         }
         o.put("ds", arr)

@@ -768,8 +768,13 @@ fun SettingsScreen(
                     "https://dashscope.aliyuncs.com/compatible-mode/v1",
                 ),
                 Triple(
-                    "智谱-GLM4V",
-                    "glm-4v-plus",
+                    /**
+                     * **2026-12-15 改**：原来这里是 `glm-4v-plus` —— 那是**付费档**，
+                     * 且老 4V 档 `max_tokens` 硬上限 1024，长表格题容易被截断。
+                     * 换成官方标「输入/输出/缓存全免费」的 `glm-4.6v-flash`（9B，128K 上下文）。
+                     */
+                    "智谱-4.6V免费",
+                    "glm-4.6v-flash",
                     "https://open.bigmodel.cn/api/paas/v4",
                 ),
                 Triple(
@@ -1519,7 +1524,8 @@ private fun configGuide(providerId: String): String? = when (providerId) {
         "④ 点「添加新 API Key」→ 复制生成的 Key\n" +
         "⑤ 回到 App，粘到上面的「API Key」框里\n" +
         "⑥ 点「测试连接」，显示成功就能用了\n" +
-        "免费只有 glm-4-flash（67% 准确率，不太够用）；glm-4.5/5.x 要充值"
+        "免费档（官方定价页写明输入/输出全免费）：文本 glm-4.7-flash、视觉 glm-4.6v-flash；\n" +
+        "图片题请把「视觉模型」填 glm-4.6v-flash（国内直连，不用梯子）"
 
     "siliconflow" ->
         "① 点上面的「去拿 Key ↗」打开硅基流动（或在电脑浏览器访问 cloud.siliconflow.cn）\n" +

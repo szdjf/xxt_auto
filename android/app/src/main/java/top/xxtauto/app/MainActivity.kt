@@ -262,6 +262,25 @@ eadChaptersFromDom 读活的 DOM。
         ) {
             return llmConfig().copy(model = Solver.DASHSCOPE_VISION_CHAIN.first())
         }
+        /**
+         * **商汤自己的视觉档优先**（2026-12-15 加）。
+         *
+         * 手机里存的正是商汤 key（`apiKey_sensenova`），那就不该把题图交给
+         * 海外匿名端点。实测 4 张题图：`sensenova-6.9-flash` 成功 3/4，
+         * 旧默认 `sensenova-6.8-flash` 只有 2/4（一半答案塞进 reasoning 取不到）。
+         */
+        if (settings.providerId == "sensenova" ||
+            settings.baseUrl.contains("sensenova.cn", ignoreCase = true)
+        ) {
+            return llmConfig().copy(model = Solver.SENSENOVA_VISION_CHAIN.first())
+        }
+        /**
+         * **智谱 GLM-4.6V-Flash 优先于 OVH 匿名端点**（2026-12-15 加）。
+         *
+         * OVH 在海外，手机国内直连经常超时；智谱免费档国内直连、且 4.6V 是新架构。
+         * 只有真的存了智谱 key 才会走到这里，不影响没配智谱的用户。
+         */
+        zhipuVisionBackup()?.let { return it }
         dashscopeVisionBackup()?.let { return it }
         return cap
     }
@@ -276,6 +295,49 @@ eadChaptersFromDom 读活的 DOM。
             apiKey = key,
             model = Solver.DASHSCOPE_VISION_CHAIN.first(),
             timeoutMs = 35_000,
+            maxRetries = 1,
+        )
+    }
+
+    /**
+     * **智谱视觉配置**（2026-12-15 加，用户要求「换个免费的视觉模型」）。
+     *
+     * ## 为什么选它
+     *
+     * 智谱 GLM-4.6V-Flash 官方定价页写明「输入免费、输出免费、缓存免费」，
+     * 端点在 `open.bigmodel.cn` —— **国内直连，手机不需要梯子**。
+     * 相比 OVH 匿名端点（海外、手机常连不上）和付费档，这是目前最省事的一档。
+     *
+     * ## 为什么不能直接复用 captchaConfig()
+     *
+     * `captchaConfig()` 没单独配视觉时回落到**作答模型**；
+     * 作答模型常是文本模型（如 `glm-4.7-flash`），把题图丢给它只能瞎猜 ——
+     * 这正是「图片题给垃圾选项」的老根因之一。这里显式钉死视觉模型名。
+     *
+     * @return 有 key 才有配置；没 key 返回 null（上层自然跳过）。
+     */
+    private fun zhipuVisionBackup(): LlmConfig? {
+        /**
+         * key 的取用顺序（2026-12-16 改）：
+         * ① `keys.json` 备份里的 zhipu —— 最理想，但**当前口令解不开**（`BAD_DECRYPT`）；
+         * ② **SP 里按厂商存的 `apiKey_zhipu`** —— 这一条是本轮加的，
+         *    让智谱在「主厂商不是智谱」时也能被当成**交叉校验的第二模型**用。
+         *    设置页切到「智谱」填一次 key 就会写进这个槽位，也可由备份回填。
+         * ③ 当前厂商就是智谱时的 `apiKey`（旧逻辑，保留兜底）。
+         */
+        val backup = KeyBackup.load(this, settings.backupPassphrase.ifBlank { null })
+        val key = backup["zhipu"]?.takeIf { it.isNotBlank() }
+            ?: settings.apiKeyFor("zhipu").takeIf { it.isNotBlank() }
+            ?: settings.apiKey.takeIf {
+                settings.providerId == "zhipu" && it.isNotBlank()
+            }
+            ?: return null
+        return LlmConfig(
+            providerId = "zhipu",
+            baseUrl = "https://open.bigmodel.cn/api/paas/v4",
+            apiKey = key,
+            model = Solver.ZHIPU_VISION_CHAIN.first(),
+            timeoutMs = 30_000,
             maxRetries = 1,
         )
     }
@@ -298,6 +360,19 @@ eadChaptersFromDom 读活的 DOM。
         }
         dashscopeVisionBackup()?.let {
             if (it.normalizedBase != primary.normalizedBase) out.add(it)
+        }
+        /**
+         * **智谱 GLM-4.6V-Flash 兜底**（2026-12-15 加）。
+         *
+         * 放在 OVH 前面：OVH 是海外匿名端点，手机国内直连经常连不上、
+         * 连上了也会 429；智谱免费档国内直连，更适合当「主链挂了」的第一顺位。
+         */
+        zhipuVisionBackup()?.let {
+            if (it.normalizedBase != primary.normalizedBase &&
+                out.none { c -> c.normalizedBase == it.normalizedBase }
+            ) {
+                out.add(it)
+            }
         }
         out.add(
             LlmConfig(
