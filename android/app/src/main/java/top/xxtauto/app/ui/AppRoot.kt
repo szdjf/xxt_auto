@@ -604,6 +604,25 @@ fun AppRoot(
     if (upd != null) {
         val ctx = androidx.compose.ui.platform.LocalContext.current
         val downloading = state.updateProgress >= 0f
+        /**
+         * **界面重建后接上进行中的更新下载**（2026-12-16）。
+         *
+         * App 切后台再回来（Activity 重建 / 进程被杀），原来进度和回调全丢，
+         * 对话框又变回「立即更新」，再点就重下。这里在对话框出现时重新接上。
+         */
+        val onProg: (Float) -> Unit = { state.updateProgress = it }
+        val onDone: (java.io.File?) -> Unit = { file ->
+            state.updateProgress = -1f
+            if (file != null) {
+                state.updateInfo = null
+                top.xxtauto.app.app.AppUpdater.installApk(ctx, file)
+            } else {
+                state.updateError = "下载失败，请检查网络后重试（或去设置页手动下载）"
+            }
+        }
+        androidx.compose.runtime.LaunchedEffect(upd.versionCode) {
+            top.xxtauto.app.app.AppUpdater.reattach(ctx, upd, onProgress = onProg, onDone = onDone)
+        }
         AlertDialog(
             onDismissRequest = {
                 if (!downloading) {
@@ -660,19 +679,7 @@ fun AppRoot(
                         }
                         state.updateError = null
                         state.updateProgress = 0f
-                        top.xxtauto.app.app.AppUpdater.downloadApk(
-                            ctx, upd,
-                            onProgress = { state.updateProgress = it },
-                            onDone = { file ->
-                                state.updateProgress = -1f
-                                if (file != null) {
-                                    state.updateInfo = null
-                                    top.xxtauto.app.app.AppUpdater.installApk(ctx, file)
-                                } else {
-                                    state.updateError = "下载失败，请检查网络后重试（或去设置页手动下载）"
-                                }
-                            },
-                        )
+                        top.xxtauto.app.app.AppUpdater.downloadApk(ctx, upd, onProgress = onProg, onDone = onDone)
                     },
                     shape = XxtDimens.pill,
                 ) { Text(if (downloading) "下载中…" else "立即更新") }

@@ -33,6 +33,9 @@ object AppUpdater {
     private const val REPO = "szdjf/xxt_auto"
     private const val LATEST_API = "https://api.github.com/repos/$REPO/releases/latest"
     private const val PREF_SKIPPED = "updateSkippedVersion"
+    /** 进行中/已完成的更新下载（DownloadManager id + 目标 versionCode），进程被杀后据此续传。 */
+    private const val PREF_DL_ID = "updateDownloadId"
+    private const val PREF_DL_VER = "updateDownloadVersion"
     private const val FILE_DIR = "update"
 
     /** 当前应用的 versionCode。 */
@@ -127,8 +130,189 @@ object AppUpdater {
     }
 
     /**
+     * **正在进行的下载**（2026-12-16 改：下载不再跟 Activity 绑定）。
+     *
+     * 用户反馈：「只要 APP 在更新时不在前台，他就断了重新更新」。
+     * 原因：完成广播用 Activity 的 context 注册、进度轮询线程的回调也指向当时的界面状态，
+     * App 切后台一旦 Activity 被重建，回调就全丢了 —— 回来看到又是「立即更新」，
+     * 再点一次就把已下好的文件删掉重下。
+     *
+     * 现在：下载 id / 进度 / 结果都放在这个单例里（广播用 application context 注册），
+     * 界面重建后调 [reattach] 重新接上；进程被杀也能凭 SharedPreferences 里的 id 续传。
+     */
+    @Volatile private var activeId: Long = -1L
+    @Volatile private var activeVersion: Int = -1
+    @Volatile private var activeOut: File? = null
+    /** 下载结束后的结果（null = 还没结束）。 */
+    @Volatile private var activeResult: File? = null
+    @Volatile private var activeFinished: Boolean = false
+    @Volatile private var lastProgress: Float = -1f
+    private var progressCb: ((Float) -> Unit)? = null
+    private var doneCb: ((File?) -> Unit)? = null
+    private var receiver: BroadcastReceiver? = null
+    private var pollThread: Thread? = null
+
+    private fun prefs(c: Context) = c.applicationContext.getSharedPreferences("xxt_auto", Context.MODE_PRIVATE)
+
+    /** 查某个下载的状态：null = 查不到（已被系统清掉）。 */
+    private fun statusOf(dm: DownloadManager, id: Long): Triple<Int, Long, Long>? {
+        val cursor = dm.query(DownloadManager.Query().setFilterById(id))
+        return try {
+            if (!cursor.moveToFirst()) return null
+            Triple(
+                cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
+                cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
+                cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)),
+            )
+        } finally {
+            cursor.close()
+        }
+    }
+
+    private fun deliverDone(file: File?) {
+        activeFinished = true
+        activeResult = file
+        resultDelivered = false
+        maybeDeliver()
+    }
+
+    /** App 是否在前台（MainActivity onPause/onResume 上报）。后台完成时不弹安装器，回前台再弹。 */
+    @Volatile private var foreground = true
+    @Volatile private var resultDelivered = false
+
+    fun setForeground(f: Boolean) {
+        foreground = f
+        if (f) maybeDeliver()
+    }
+
+    private fun maybeDeliver() {
+        if (!activeFinished || resultDelivered) return
+        // Android 10+ 后台启动 Activity 会被系统拦下：留到回前台 / 界面重新接上时再弹安装器
+        if (!foreground) return
+        val cb = doneCb ?: return
+        resultDelivered = true
+        val f = activeResult
+        android.os.Handler(android.os.Looper.getMainLooper()).post { cb(f) }
+    }
+
+    private fun registerReceiver(app: Context, dm: DownloadManager, id: Long, out: File) {
+        if (receiver != null) return
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                val doneId = i.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+                // 别的 App / 别的下载完成：与我们无关，不能当成失败（老代码会误报）
+                if (doneId != id) return
+                try { app.unregisterReceiver(this) } catch (_: Exception) {}
+                receiver = null
+                val st = statusOf(dm, id)
+                if (st != null && st.first == DownloadManager.STATUS_SUCCESSFUL && out.exists() && out.length() > 0) {
+                    deliverDone(out)
+                } else {
+                    deliverDone(null)
+                }
+            }
+        }
+        receiver = r
+        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            app.registerReceiver(r, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            app.registerReceiver(r, filter)
+        }
+    }
+
+    private fun startPolling(app: Context, dm: DownloadManager, id: Long, out: File) {
+        if (pollThread?.isAlive == true) return
+        val t = Thread {
+            while (true) {
+                val st = try { statusOf(dm, id) } catch (_: Exception) { null }
+                if (st == null) { if (!activeFinished) deliverDone(null); break }
+                val (status, done, total) = st
+                if (total > 0) {
+                    val p = (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                    if (kotlin.math.abs(p - lastProgress) > 0.02f) {
+                        lastProgress = p
+                        val cb = progressCb
+                        android.os.Handler(android.os.Looper.getMainLooper()).post { cb?.invoke(p) }
+                    }
+                }
+                if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    // 广播可能晚到/已丢失：这里直接兜底结算
+                    if (out.exists() && out.length() > 0 && !activeFinished) deliverDone(out)
+                    break
+                }
+                if (status == DownloadManager.STATUS_FAILED) {
+                    if (!activeFinished) deliverDone(null)
+                    break
+                }
+                try { Thread.sleep(800) } catch (_: Exception) { break }
+            }
+        }
+        t.isDaemon = true
+        pollThread = t
+        t.start()
+    }
+
+    /**
+     * 界面（重建后）重新接上进行中的下载：接上回调、回报当前进度或结果。
+     * 没有对应版本的下载在跑就什么都不做。
+     */
+    fun reattach(
+        context: Context,
+        info: UpdateInfo,
+        onProgress: (Float) -> Unit,
+        onDone: (File?) -> Unit,
+    ) {
+        progressCb = onProgress
+        doneCb = onDone
+        if (activeVersion != info.versionCode) {
+            // 进程被杀后单例是空的：从持久化的 id 恢复
+            resumeFromPrefs(context, info)
+            return
+        }
+        if (activeFinished) {
+            maybeDeliver()
+        } else if (activeId > 0 && lastProgress >= 0f) {
+            onProgress(lastProgress)
+        }
+    }
+
+    /** 进程被杀后：按 SharedPreferences 里的下载 id 续传 / 直接安装已下好的文件。 */
+    private fun resumeFromPrefs(context: Context, info: UpdateInfo) {
+        val app = context.applicationContext
+        val p = prefs(app)
+        val id = p.getLong(PREF_DL_ID, -1L)
+        val ver = p.getInt(PREF_DL_VER, -1)
+        if (id <= 0 || ver != info.versionCode) return
+        val dm = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val out = File(
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "xxt_auto/$FILE_DIR",
+            ),
+            "xxt_auto_${info.versionCode}.apk",
+        )
+        val st = statusOf(dm, id) ?: run { p.edit().remove(PREF_DL_ID).remove(PREF_DL_VER).apply(); return }
+        when (st.first) {
+            DownloadManager.STATUS_SUCCESSFUL ->
+                if (out.exists() && out.length() > 0) deliverDone(out)
+            DownloadManager.STATUS_RUNNING, DownloadManager.STATUS_PAUSED -> {
+                activeId = id; activeVersion = ver; activeOut = out
+                lastProgress = if (st.third > 0) (st.second.toFloat() / st.third).coerceIn(0f, 1f) else 0f
+                registerReceiver(app, dm, id, out)
+                startPolling(app, dm, id, out)
+                progressCb?.invoke(lastProgress)
+            }
+            else -> p.edit().remove(PREF_DL_ID).remove(PREF_DL_VER).apply()
+        }
+    }
+
+    /**
      * 用 DownloadManager 下载 APK 到公共 Download/xxt_auto/update/，完成后回调 [onDone]。
      * [onProgress] 回报 0~1。
+     *
+     * 同一版本已在下载 / 已下好时**不会重下**：进行中就接着报进度，已下好直接回调文件。
      */
     fun downloadApk(
         context: Context,
@@ -136,15 +320,37 @@ object AppUpdater {
         onProgress: (Float) -> Unit,
         onDone: (File?) -> Unit,
     ) {
+        val app = context.applicationContext
+        progressCb = onProgress
+        doneCb = onDone
+
         val dir = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             "xxt_auto/$FILE_DIR",
         )
         dir.mkdirs()
         val out = File(dir, "xxt_auto_${info.versionCode}.apk")
-        if (out.exists()) out.delete()
+        val dm = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
 
-        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        // ① 同版本已有下载（本进程内或进程被杀前）：续传 / 直接用
+        if (activeVersion == info.versionCode && activeId > 0) {
+            if (activeFinished) { deliverDone(activeResult); return }
+            registerReceiver(app, dm, activeId, out)
+            startPolling(app, dm, activeId, out)
+            onProgress(lastProgress.coerceAtLeast(0f))
+            return
+        }
+        resumeFromPrefs(context, info)
+        if (activeVersion == info.versionCode && activeId > 0) {
+            if (activeFinished) { deliverDone(activeResult); return }
+            registerReceiver(app, dm, activeId, out)
+            startPolling(app, dm, activeId, out)
+            onProgress(lastProgress.coerceAtLeast(0f))
+            return
+        }
+
+        // ② 全新下载
+        if (out.exists()) out.delete()
         val req = DownloadManager.Request(Uri.parse(info.apkUrl)).apply {
             setTitle("小嫂嫂助手 v${info.versionName}")
             setDescription("正在下载更新…")
@@ -153,60 +359,16 @@ object AppUpdater {
             setAllowedNetworkTypes(DownloadManager.Request.NETWORK_WIFI or DownloadManager.Request.NETWORK_MOBILE)
         }
         val id = dm.enqueue(req)
-
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(c: Context, i: Intent) {
-                try { c.unregisterReceiver(this) } catch (_: Exception) {}
-                val doneId = i.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
-                if (doneId != id) {
-                    onDone(null); return
-                }
-                val cursor = dm.query(DownloadManager.Query().setFilterById(id))
-                if (cursor.moveToFirst()) {
-                    val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                    cursor.close()
-                    if (status == DownloadManager.STATUS_SUCCESSFUL && out.exists() && out.length() > 0) {
-                        onDone(out); return
-                    }
-                }
-                onDone(null)
-            }
-        }
-        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            context.registerReceiver(receiver, filter)
-        }
-
-        // 轮询进度
-        Thread {
-            var last = -1f
-            while (true) {
-                try {
-                    val cursor = dm.query(DownloadManager.Query().setFilterById(id))
-                    if (!cursor.moveToFirst()) { cursor.close(); break }
-                    val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-                    val done = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-                    val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                    cursor.close()
-                    if (total > 0) {
-                        val p = (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                        if (kotlin.math.abs(p - last) > 0.02f) {
-                            last = p
-                            android.os.Handler(android.os.Looper.getMainLooper()).post { onProgress(p) }
-                        }
-                    }
-                    if (status == DownloadManager.STATUS_SUCCESSFUL ||
-                        status == DownloadManager.STATUS_FAILED
-                    ) break
-                } catch (_: Exception) {
-                    break
-                }
-                try { Thread.sleep(800) } catch (_: Exception) { break }
-            }
-        }.start()
+        activeId = id
+        activeVersion = info.versionCode
+        activeOut = out
+        activeResult = null
+        activeFinished = false
+        lastProgress = 0f
+        prefs(app).edit().putLong(PREF_DL_ID, id).putInt(PREF_DL_VER, info.versionCode).apply()
+        registerReceiver(app, dm, id, out)
+        startPolling(app, dm, id, out)
+        onProgress(0f)
     }
 
     /** 是否已获得「安装未知来源应用」授权。 */
