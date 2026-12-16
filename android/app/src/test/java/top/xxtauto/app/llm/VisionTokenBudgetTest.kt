@@ -141,4 +141,36 @@ class VisionTokenBudgetTest {
             ),
         )
     }
+
+    /**
+     * **视觉模型链顺序**（2026-12-15 按实测钉住）。
+     *
+     * 这些顺序不是拍脑袋，是同一批 4 张真实题图（1 验证码 + 3 表格/长文本）跑出来的：
+     *
+     * | 模型 | 成功 | 平均分 | 结论 |
+     * |---|---|---|---|
+     * | sensenova-6.9-flash | 3/4 | 0.69 | 商汤链首位 |
+     * | sensenova-6.8-flash | 2/4 | 0.79 | 分高但半数答案在 reasoning，退第二 |
+     * | glm-4v-flash | 4/4 | 0.61 | 智谱链首位（唯一的稳定免费视觉档） |
+     * | glm-4.6v-flash | 0/4（全 429） | — | 免费但当前被挤爆，只能排后面等着 |
+     *
+     * 谁要是把 4.6V 挪到前面，图片题每题都会白等一次 429；谁要把 6.8-flash
+     * 挪回商汤链首位，等于把成功率从 75% 降回 50%。
+     */
+    @Test
+    fun `视觉链首位必须是实测成功率最高的模型`() {
+        assertEquals("sensenova-6.9-flash", Solver.SENSENOVA_VISION_CHAIN.first())
+        assertEquals("glm-4v-flash", Solver.ZHIPU_VISION_CHAIN.first())
+        // 4.6V 仍然保留在链里 —— 限制是临时的，拥堵解除后应当自动顶上
+        assertTrue(Solver.ZHIPU_VISION_CHAIN.contains("glm-4.6v-flash"))
+    }
+
+    @Test
+    fun `智谱视觉预算必须卡在 1024 以内`() {
+        // 4V 档硬上限：传 2048 直接 HTTP 400 码 1210，整条链全灭
+        val b = Solver.visionTokenBudget(
+            cfg(providerId = "zhipu", baseUrl = "https://open.bigmodel.cn/api/paas/v4", model = "glm-4v-flash"),
+        )
+        assertTrue("智谱预算必须 <= 1024，实际 $b", b <= 1024)
+    }
 }

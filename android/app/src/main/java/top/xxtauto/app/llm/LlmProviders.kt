@@ -82,12 +82,21 @@ object LlmProviders {
     /** 智谱 GLM：flash 档免费，更强档要钱。 */
     val Zhipu = LlmProvider(
         id = "zhipu",
-        label = "智谱 GLM（免费·准确率一般）",
+        label = "智谱 GLM（免费档）",
         baseUrl = "https://open.bigmodel.cn/api/paas/v4",
-        defaultModel = "glm-4-flash",
+        /**
+         * **2026-12-15 改成 4.7-Flash**：智谱现在免费的是
+         * `GLM-4.7-Flash`（文本，200K 上下文）与 `GLM-4.6V-Flash`（视觉），
+         * 老的 `glm-4-flash` 已不是最优。视觉模型名见 `Solver.ZHIPU_VISION_CHAIN`。
+         */
+        defaultModel = "glm-4.7-flash",
         cost = LlmProvider.Cost.FREE,
         consoleUrl = "https://bigmodel.cn/usercenter/proj-mgmt/apikeys",
-        freeNote = "免费只有 glm-4-flash（**67%**，不太够）。glm-4.5 / 5.x 要充值。",
+        freeNote = "**官方定价页明确全免费的只有两档**：\n" +
+            "  • 文本 `glm-4.7-flash`（200K 上下文）\n" +
+            "  • **视觉 `glm-4.6v-flash`（128K，图片题用这个）**\n" +
+            "两档都是输入/输出/缓存全免费，且 `open.bigmodel.cn` 国内直连、不用梯子。\n" +
+            "⚠️ 旧的 `glm-4v-flash` 也免费，但 `max_tokens` 硬上限 1024，作兜底用。",
     )
 
     /** 硅基流动：注册送额度，模型多。 */

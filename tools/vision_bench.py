@@ -56,7 +56,9 @@ ROOT = Path(r"E:\xxt_auto")
 SAMPLE_DIR = ROOT / "recon" / "vision_baseline" / "samples"
 MANIFEST = ROOT / "recon" / "vision_baseline" / "samples.json"
 OUT_DIR = ROOT / "recon" / "vision_baseline"
-ENV_FILE = Path(r"E:\jobfeed\.env")
+# Key 来源：老路径 E:\jobfeed\.env 在 2026-12-11 随项目改名搬到了 E:\jobdeck\.env，
+# 这里按顺序找，找到第一个存在的就用。
+ENV_FILE = Path(r"E:\jobdeck\.env") if Path(r"E:\jobdeck\.env").exists() else Path(r"E:\jobfeed\.env")
 
 
 # ── 通道定义 ─────────────────────────────────────────────────────
@@ -91,11 +93,56 @@ CHANNELS: list[Channel] = [
         api_style="zhipu",
         max_tokens=1024,  # 硬上限，不能超
     ),
+    # 2026-12-15 新增：智谱官方标「输入/输出/缓存全免费」的视觉模型，
+    # 相比 glm-4v-flash 换了新一代架构（GLM-4.6V 系列 9B 版），
+    # 用来验证「免费能不能顶掉当前会 BadRequest 的旧链」。
+    Channel(
+        key="zhipu-46v-flash",
+        label="智谱 GLM-4.6V-Flash（完全免费）",
+        base_url="https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        model="glm-4.6v-flash",
+        env_var="GLM_API_KEY",
+        api_style="zhipu",
+        max_tokens=1024,
+    ),
+    Channel(
+        key="zhipu-47-flash",
+        label="智谱 GLM-4.7-Flash（免费文本档·试读图）",
+        base_url="https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        model="glm-4.7-flash",
+        env_var="GLM_API_KEY",
+        api_style="zhipu",
+        max_tokens=1024,
+    ),
+    Channel(
+        key="zhipu-53-flash",
+        label="智谱 GLM-5.3-Flash（试读图）",
+        base_url="https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        model="glm-5.3-flash",
+        env_var="GLM_API_KEY",
+        api_style="zhipu",
+        max_tokens=1024,
+    ),
     Channel(
         key="sensenova",
         label="商汤 sensenova-6.8-flash",
         base_url="https://token.sensenova.cn/v1/chat/completions",
         model="sensenova-6.8-flash",
+        env_var="SENSENOVA_API_KEY",
+    ),
+    # 2026-12-15 新增：商汤账号下新出现的两档，验证是否比 6.8-flash 更会读题图。
+    Channel(
+        key="sensenova-69",
+        label="商汤 sensenova-6.9-flash（新）",
+        base_url="https://token.sensenova.cn/v1/chat/completions",
+        model="sensenova-6.9-flash",
+        env_var="SENSENOVA_API_KEY",
+    ),
+    Channel(
+        key="sensenova-u16",
+        label="商汤 sensenova-u1.6-lite（新）",
+        base_url="https://token.sensenova.cn/v1/chat/completions",
+        model="sensenova-u1.6-lite",
         env_var="SENSENOVA_API_KEY",
     ),
     Channel(

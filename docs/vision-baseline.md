@@ -105,3 +105,20 @@ C:\Users\lenovo\AppData\Local\Programs\Python\Python312\python.exe tools\vision_
 
 Key 从 `E:\jobfeed\.env`（GLM_API_KEY / SENSENOVA_API_KEY）读，缺失通道自动跳过，
 输出不写任何凭据。明细落 `recon/vision_baseline/last_run.json`。
+
+
+## 2026-12-15 补充实测：换免费视觉模型的真实结论
+
+| 模型 | 成功 | 平均分 | 平均耗时 | 备注 |
+|---|---|---|---|---|
+| sensenova-6.9-flash | 3/4 | 0.69 | 8.5s | 商汤链首位 |
+| sensenova-6.8-flash | 2/4 | 0.79 | 10.3s | 一半答案在 reasoning，取不到 |
+| sensenova-6.8-flash-lite | 3/4 | 0.73 | 16.3s | 小图最好，慢 |
+| sensenova-u1.6-lite | 0/4 | — | — | 503 NO_AVAILABLE_POOL |
+| glm-4v-flash | 4/4 | 0.61 | 5.3s | 智谱链首位 |
+| glm-4.6v-flash | 0/4 | — | — | 全免费但 4/4 都是 429 code 1305 |
+| glm-4.7-flash | 0/4 | — | — | 400 content.type 只接受 text |
+| glm-5.3-flash | 0/4 | — | — | 429 余额不足（付费） |
+
+结论：「免费 + 国内直连 + 真能读图」目前只有 sensenova-6.9-flash 与 glm-4v-flash 两档；
+GLM-4.6V-Flash 的免费政策是真的，但被限流打满，接在智谱链尾部等恢复。
