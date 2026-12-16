@@ -10,7 +10,7 @@
  * （《木金网课助手》1.15M 安装量的做法也是这样：只设倍速，不伪造上报。）
  */
 
-import { SPEED_OPTIONS, DEFAULT_SPEED } from "./shuake";
+import { SPEED_OPTIONS, DEFAULT_SPEED } from "./shuake.ts";
 
 export interface SpeedState {
   /** 当前倍速。 */
@@ -87,14 +87,31 @@ function sampleEffectiveRate(v: HTMLVideoElement | undefined, playing: boolean):
 }
 
 /**
- * **递归收集 document + 所有同源 iframe 里的文档**（2026-11-07 加）。
+ * 一个 document 条目 + 它是不是「已完成任务点模块」里的文档。
  *
- * 学习通的视频/倍速控件**都在 iframe 里**（`ananas/modules/video/index.html`），
- * 只扫顶层 document 会全部落空 —— 真机几十次日志都是 `video 0 个`。
+ * ⚠️ **2026-12-16 加**：一章可以有**多个任务点**（例：《大学体育5》第二章
+ * 第四节 = 1 个已完成的视频 + 1 个未完成的 PDF 文档，共 2 个任务点）。
+ * 已完成的模块（容器带 `.ans-job-finished`）**仍然留在 DOM 里**：
+ * 它的 `<video>`（currentTime 停在片尾）、它里面的滚动容器、
+ * 它的 `.ans-job-finished` 都会被旧代码当成"当前正在做的任务" ——
+ * 真机现象就是「自动刷课中」却一直卡在 `已暂停 6:00 / 0:00（0%）`，进度 0%。
+ *
+ * 所以这里给每个文档打上 `finished` 标记：出自已完成模块 iframe 的文档，
+ * 读视频 / 找滚动容器 / 查完成标记 / 找"下一页"按钮时**一律跳过**。
  */
-function allDocs(doc: Document, depth = 0): Document[] {
-  if (depth > 4) return [doc];
-  const out: Document[] = [doc];
+interface DocEntry {
+  d: Document;
+  /** true = 这份文档来自一个 `.ans-job-finished` 容器里的 iframe。 */
+  finished: boolean;
+}
+
+/**
+ * **递归收集 document + 所有同源 iframe 里的文档（带完成标记）**（2026-12-16 加，
+ * 由原来的 `allDocs` 升级而来）。
+ */
+function collectDocs(doc: Document, depth = 0, parentFinished = false): DocEntry[] {
+  const out: DocEntry[] = [{ d: doc, finished: parentFinished }];
+  if (depth > 4) return out;
   let frames: HTMLIFrameElement[] = [];
   try {
     frames = Array.from(doc.querySelectorAll("iframe")) as HTMLIFrameElement[];
@@ -102,11 +119,45 @@ function allDocs(doc: Document, depth = 0): Document[] {
     return out;
   }
   for (const f of frames) {
+    let inner: Document | null = null;
     try {
-      const inner = f.contentDocument;
-      if (inner) out.push(...allDocs(inner, depth + 1));
+      inner = f.contentDocument;
     } catch {
-      /* 跨域 iframe 读不到，跳过 */
+      inner = null;
+    }
+    if (!inner) continue;
+    let fin = parentFinished;
+    if (!fin) {
+      try {
+        fin = !!(f as unknown as Element).closest?.(".ans-job-finished");
+      } catch {
+        /* ignore */
+      }
+    }
+    out.push(...collectDocs(inner, depth + 1, fin));
+  }
+  return out;
+}
+
+/**
+ * **递归收集 document + 所有同源 iframe 里的文档**（2026-11-07 加）。
+ *
+ * 学习通的视频/倍速控件**都在 iframe 里**（`ananas/modules/video/index.html`），
+ * 只扫顶层 document 会全部落空 —— 真机几十次日志都是 `video 0 个`。
+ */
+function allDocs(doc: Document, depth = 0): Document[] {
+  return collectDocs(doc, depth).map((e) => e.d);
+}
+
+/** 只在**未完成模块**的文档里查选择器（已完成模块里的同名按钮/容器不算）。 */
+function queryActive(doc: Document, selector: string): Element[] {
+  const out: Element[] = [];
+  for (const e of collectDocs(doc)) {
+    if (e.finished) continue;
+    try {
+      out.push(...Array.from(e.d.querySelectorAll(selector)));
+    } catch {
+      /* 单层坏掉不影响其它层 */
     }
   }
   return out;
@@ -134,6 +185,12 @@ function findCrossOriginFrame(doc: Document, depth = 0): HTMLIFrameElement | nul
     return null;
   }
   for (const f of frames) {
+    /** 已完成任务点模块里的跨域帧不算（2026-12-16 修：混合章节误判）。 */
+    try {
+      if ((f as unknown as Element).closest?.(".ans-job-finished")) continue;
+    } catch {
+      /* ignore */
+    }
     let accessible = false;
     try {
       accessible = !!f.contentDocument;
@@ -151,13 +208,59 @@ function findCrossOriginFrame(doc: Document, depth = 0): HTMLIFrameElement | nul
 }
 
 /**
- * **阅读器自身已上报完成**（2026-11-28 加）。
+ * 容器里有没有「可自动完成」的模块 iframe（视频 / 音频 / 文档）。
  *
- * 模块 `finishJob()` 成功后 `greenligth()` 会给模块 iframe 的父容器加
- * `.ans-job-finished` 类（documentJob.js）。这是阅读器自己走完阅读流程
- * 后的合法完成标记，不是我们伪造进度。扫所有同源文档 + 顶层容器。
+ * 学习通任务点模块 iframe 的 class（实测 + 公开脚本一致）：
+ *  - 视频：`ans-attach-online ans-insertvideo-online`
+ *  - 音频：`ans-attach-online ans-insertaudio`
+ *  - 文档/PPT/PDF：`ans-attach-online insertdoc-online-ppt` / `insertdoc-online-pdf`
+ * 其它附件（章节测验等 Work 类）不是「看/读」就能完成的，不参与这个判定 ——
+ * 否则「视频 + 章节测验」的章节会永远停在"未完成"。
+ */
+function hasAutoJobModule(container: Element): boolean {
+  let frames: Element[] = [];
+  try {
+    frames = Array.from(container.querySelectorAll("iframe"));
+  } catch {
+    return false;
+  }
+  for (const f of frames) {
+    const sig = `${f.getAttribute("class") ?? ""} ${f.getAttribute("src") ?? ""}`;
+    if (
+      /ans-insertvideo|ans-insertaudio|insertdoc-online|ananas\/modules\/(video|audio|pdf|ppt|doc)/i.test(
+        sig,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * **任务点是否全部完成**（2026-11-28 加，2026-12-16 改判据）。
+ *
+ * 模块 `finishJob()` 成功后 `greenligth()` 会给模块 iframe 的父容器
+ * （`.ans-attach-ct`）加 `.ans-job-finished` 类（documentJob.js）。
+ *
+ * ⚠️ **2026-12-16 修（混合章节永远 0%）**：旧判据是「页面上**任何一处**有
+ * `.ans-job-finished` 就算完成」。一章 2 个任务点时（1 个已完成视频 +
+ * 1 个未完成文档），已完成的那个把整章判成"已完成" → autoTick 直接走
+ * 「任务已完成，跳过」→ 真正没做的文档永远没人滚 → 进度 0%。
+ *
+ * 现在：有 `.ans-attach-ct` 容器时，要求**所有可自动完成的任务点**都带
+ * `.ans-job-finished`；没有容器类名的老页面才退回旧判据。
  */
 export function docFinished(doc: Document): boolean {
+  const containers = queryAllDeep(doc, ".ans-attach-ct");
+  if (containers.length > 0) {
+    const jobs = containers.filter(
+      (c) => c.classList.contains("ans-job-finished") || hasAutoJobModule(c),
+    );
+    if (jobs.length > 0) {
+      return jobs.every((c) => c.classList.contains("ans-job-finished"));
+    }
+  }
   for (const d of allDocs(doc)) {
     try {
       if (d.querySelector(".ans-job-finished")) return true;
@@ -203,7 +306,22 @@ function queryAllDeep(doc: Document, selector: string): Element[] {
  * 于是倍速设置、播放控制、进度读取**全部无效**。
  */
 function videos(doc: Document): HTMLVideoElement[] {
-  return queryAllDeep(doc, "video") as HTMLVideoElement[];
+  /**
+   * ⚠️ **2026-12-16 修**：只收**未完成任务点**里的 `<video>`。
+   * 已完成的视频模块 iframe 还在 DOM 里（currentTime 停在片尾 6:00、duration 读成 0），
+   * 旧代码把它当 `vs[0]` → `videoCount=1` → 同章下面那个未完成文档被判成
+   * 「视频类已暂停 6:00/0:00（0%）」→ 永远不滚文档。
+   */
+  const out: HTMLVideoElement[] = [];
+  for (const e of collectDocs(doc)) {
+    if (e.finished) continue;
+    try {
+      out.push(...(Array.from(e.d.querySelectorAll("video")) as HTMLVideoElement[]));
+    } catch {
+      /* 单层坏掉不影响其它层 */
+    }
+  }
+  return out;
 }
 
 /**
@@ -268,11 +386,11 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
   /**
    * ⚠️ 倍速控件也在 iframe 里 —— 用 `queryAllDeep` 而不是 `doc.querySelectorAll`。
    */
-  const controlExists = queryAllDeep(doc, ".speedList [rate]").length > 0;
+  const controlExists = queryActive(doc, ".speedList [rate]").length > 0;
 
   if (!alreadyOk || !controlExists) {
     // 1) 点页面控件（让页面内部状态也一致）
-    const ctrls = queryAllDeep(
+    const ctrls = queryActive(
       doc,
       `.speedList [rate="${target}"], .speedList [data-rate="${target}"], [speed="${target}"]`,
     );
@@ -357,7 +475,7 @@ export function readSpeed(doc: Document): SpeedState {
   const dp = vs.length === 0 ? documentProgress(doc) : 0;
   return {
     rate: first ? first.playbackRate : 1,
-    hasControl: queryAllDeep(doc, ".speedList [rate]").length > 0,
+    hasControl: queryActive(doc, ".speedList [rate]").length > 0,
     videoCount: vs.length,
     playing,
     currentTime: first ? Math.round(first.currentTime) : 0,
@@ -484,7 +602,8 @@ export function clickNext(doc: Document): boolean {
   // 退一步：按文本找
   const texts = ["下一节", "下一章", "继续学习", "下一知识点"];
   for (const t of texts) {
-    const all = queryAllDeep(doc, "a, button, span, div");
+    /** 已完成模块里的残留按钮不点（2026-12-16）。 */
+    const all = queryActive(doc, "a, button, span, div");
     for (const el of all) {
       const own = Array.from(el.childNodes)
         .filter((n) => n.nodeType === 3)
@@ -508,18 +627,30 @@ export function clickNext(doc: Document): boolean {
 }
 
 /**
- * **找文档真正的滚动容器**（2026-11-27 重写）。
+ * **找文档真正的滚动容器**（2026-11-27 重写，2026-12-16 修混合章节）。
  *
  * 旧版只滚顶层 document 的 `#content/.content/...`，但学习通的文档阅读器
  * 在 **iframe**（ananas/modules/doc、pdf 模块）里 —— 顶层根本滚不动，
- * 任务点永远不完成。现在递归扫所有同源文档，挑「可滚动且内容最长」的容器。
+ * 任务点永远不完成。
+ *
+ * 2026-12-16：
+ *  - 跳过**已完成任务点模块**（`.ans-job-finished`）里的文档；
+ *  - **先找模块 iframe 里的容器，再退到顶层页面** —— 同章有已完成的视频
+ *    任务时顶层页面自己也能滚（`[class*=doc-]` 之类会误中），但滚它不算读文档。
  */
 function docScroller(doc: Document): Element | null {
-  let best: Element | null = null;
-  let bestH = 0;
-  // 先找真正的内层内容容器；HTML/BODY 只在找不到内层时兜底，
-  // 避免把模块外层那点微小溢出误当成滚动容器（PDF 阅读器的真内容在嵌套帧里）。
-  for (const d of allDocs(doc)) {
+  const entries = collectDocs(doc).filter((e) => !e.finished);
+  /** 模块 iframe（非顶层文档）优先；顶层页面只在模块里找不到时兜底。 */
+  const ordered = [
+    ...entries.filter((e) => e.d !== doc),
+    ...entries.filter((e) => e.d === doc),
+  ];
+  for (const e of ordered) {
+    const d = e.d;
+    let best: Element | null = null;
+    let bestH = 0;
+    // 先找真正的内层内容容器；HTML/BODY 只在找不到内层时兜底，
+    // 避免把模块外层那点微小溢出误当成滚动容器。
     try {
       const inner = Array.from(
         d.querySelectorAll(
@@ -534,20 +665,22 @@ function docScroller(doc: Document): Element | null {
           bestH = el.scrollHeight;
         }
       }
-      if (best) continue;
-      const fallbacks: (Element | null)[] = [d.scrollingElement, d.body];
-      for (const el of fallbacks) {
-        if (!el) continue;
-        if (el.scrollHeight > el.clientHeight + 30 && el.scrollHeight > bestH) {
-          best = el;
-          bestH = el.scrollHeight;
+      if (!best) {
+        const fallbacks: (Element | null)[] = [d.scrollingElement, d.body];
+        for (const el of fallbacks) {
+          if (!el) continue;
+          if (el.scrollHeight > el.clientHeight + 30 && el.scrollHeight > bestH) {
+            best = el;
+            bestH = el.scrollHeight;
+          }
         }
       }
     } catch {
       /* 单层坏掉不影响其它层 */
     }
+    if (best) return best;
   }
-  return best;
+  return null;
 }
 
 /**
@@ -619,7 +752,7 @@ export function clickDocNextPage(doc: Document): boolean {
     '[aria-label*="下一页"]', '[class*=downPage]', '[class*=pageDown]',
   ];
   for (const sel of sels) {
-    for (const el of queryAllDeep(doc, sel)) {
+    for (const el of queryActive(doc, sel)) {
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
       try {
@@ -631,7 +764,7 @@ export function clickDocNextPage(doc: Document): boolean {
     }
   }
   // 按直接文本找「下一页」
-  for (const el of queryAllDeep(doc, "a, button, span, div")) {
+  for (const el of queryActive(doc, "a, button, span, div")) {
     const own = Array.from(el.childNodes)
       .filter((n) => n.nodeType === 3)
       .map((n) => n.textContent ?? "")
