@@ -168,6 +168,9 @@ eadChaptersFromDom 读活的 DOM。
      *
      * ⇒ 重试必须**复用首张图重新识别**（加大投票数），而不是重新取图。
      */
+    /** 自动提交验证码的次数与时间窗（无人值守重试用）。 */
+    private var autoCaptchaTries = 0
+    private var autoCaptchaLastAt = 0L
     private var lastVerifyCaptchaB64: String = ""
     private var lastVerifyCaptchaMime: String = "image/png"
 
@@ -3284,6 +3287,25 @@ eadChaptersFromDom 读活的 DOM。
                 }
 
                 if (votes.isEmpty()) {
+                    /** 主模型全失败 → 换视觉模型再试一轮（2026-12-17 加：真机 22:14 全部失败，而 6.8-flash 认字形图 96/96）。 */
+                    val alt = visionConfig()
+                    if (alt.apiKey.isNotBlank() && alt.model != cfg.model) {
+                        runOnUiThread { state.addLog("shuake", "info", "验证码主模型没结果，换 ${alt.model} 再试") }
+                        for (v in bmps.take(2)) {
+                            val msg2 = top.xxtauto.app.llm.ChatMessage.userWithImage(
+                                "这是学习通图形验证码，正好 4 个字符（字母或数字，区分大小写，有斜穿干扰线）。只输出这 4 个字符，不要解释。",
+                                android.util.Base64.encodeToString(v, android.util.Base64.NO_WRAP),
+                                "image/jpeg",
+                            )
+                            val r2 = llmClient.chat(cfg = alt, messages = listOf(msg2), jsonMode = false)
+                            if (r2 is LlmResult.Ok) {
+                                val code2 = Regex("[0-9A-Za-z]{4}").find(r2.content)?.value ?: ""
+                                if (code2.isNotEmpty()) votes.add(code2 to true)
+                            }
+                        }
+                    }
+                }
+                if (votes.isEmpty()) {
                     runOnUiThread { state.addLog("shuake", "warn", "验证码识别全部失败，请手输") }
                     return@Thread
                 }
@@ -3320,7 +3342,32 @@ eadChaptersFromDom 读活的 DOM。
                     if (winner.isEmpty()) {
                         state.addLog("shuake", "warn", "验证码没识别出字符，请手输")
                         retryCaptchaLater(attempt + 1)
-                    } else if (confident) {
+                    } else if (confident &&
+                        (state.shuake.autoRunning || state.shuake.phase == "过验证码")
+                    ) {
+                        /**
+                         * **无人值守：识别到就自动交**（2026-12-17 加）。
+                         *
+                         * 用户原话：后台刷课弹了验证码根本没人知道，挂一天白挂。
+                         * 所以自动刷课开着时不再"填进弹窗等人点"，直接提交；
+                         * 交错了服务端会再发一张新图，就再走一遍，最多 6 轮。
+                         */
+                        val nowAuto = System.currentTimeMillis()
+                        if (nowAuto - autoCaptchaLastAt > 180_000L) autoCaptchaTries = 0
+                        autoCaptchaLastAt = nowAuto
+                        autoCaptchaTries += 1
+                        if (autoCaptchaTries <= 6) {
+                            state.shuake.captchaInput = winner
+                            state.addLog(
+                                "shuake", "info",
+                                "验证码自动识别：$winner（$agreeCount/${votes.size} 一致）→ 自动提交（第 $autoCaptchaTries 次）",
+                            )
+                            autoSubmitVerifyCode(winner)
+                            return@runOnUiThread
+                        }
+                        state.addLog("shuake", "warn", "验证码连续 6 次没通过 → 停止自动，转人工")
+                        state.showShuakeWeb = true
+                        state.shuake.statusText = "验证码连续 6 次没通过，请手动输一次"
                         /**
                          * ⚠️⚠️ **只填值，不自动提交**（2026-11-10 改，修「提交后循环弹窗」）。
                          *
@@ -3380,6 +3427,35 @@ eadChaptersFromDom 读活的 DOM。
         }.start()
     }
 
+    /**
+     * **自动提交反爬验证码**（2026-12-17 加，修「后台刷课弹验证码没人知道」）。
+     *
+     * 无人值守时用户看不到弹窗：识别到就直接交，交错了服务端会发新图再来一轮，
+     * 连续多轮不通过才把网页显示出来交给人。参数与弹窗「提交」按钮完全一致。
+     */
+    private fun autoSubmitVerifyCode(code: String) {
+        val c = state.shuake.selectedCourse
+        val ch = state.shuake.selectedChapter
+        if (c == null || ch == null) {
+            state.addLog("shuake", "warn", "自动提交验证码：课程/章节信息缺失，转人工")
+            state.showShuakeWeb = true
+            return
+        }
+        state.shuake.captchaPromptVisible = false
+        state.shuake.captchaDialogShowing = false
+        state.shuake.phase = "过验证码"
+        state.shuake.statusText = "正在自动提交验证码…"
+        shell.sendCommand(
+            "shuakeSubmitAny",
+            org.json.JSONObject()
+                .put("code", code.trim())
+                .put("courseId", c.courseId)
+                .put("clazzId", c.clazzId)
+                .put("chapterId", ch.chapterId)
+                .put("cpi", c.cpi)
+                .toString(),
+        )
+    }
     /** 过 2 秒换个新图重试（同一张图重试没意义，服务端会换）。 */
     private fun retryCaptchaLater(next: Int) {
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
