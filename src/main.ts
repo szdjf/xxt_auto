@@ -103,7 +103,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.8";
+export const VERSION = "4.3.9";
 /** 是否自动从详情页跳到答题页（宿主可关）。 */
 let autoAdvance = true;
 /** 启动时从 sessionStorage 恢复（页面导航后不丢）。 */
@@ -1753,7 +1753,34 @@ sectionDone = true;        action = "文档已完成";
         startAuto(restoreRate);
       } else {        saveAuto(null);      }    }  }
   /** 真正的采集逻辑。 */
+  /** 采集去重：上一次采集的 workId 与时间戳（防同一份卷子被并发采两遍）。 */
+  let lastCollectKey = "";
+  let lastCollectAt = 0;
+
   async function runCollect(answerUrl: string, expectedCount: number | null): Promise<void> {    try {
+      /**
+       * **同一份卷子 15 秒内只采一次**（2026-12-18 加，收掉最后那「采两遍」）。
+       *
+       * 宿主侧 `ShuakeWorkRunner.collectIssuedFor` 已经挡住重复的 `onWorkPageReady`，
+       * 但还有别的路径会再发一次 `collectPaper`（答题页 `onPageFinished` +
+       * 注入脚本失联后的补注入会同时进来）。真机日志：
+       * ```
+       * 23:36:11.185 开始采集整卷
+       * 23:36:11.969 开始采集整卷   ← 相差 784ms，同一份卷子
+       * ```
+       * 每次采集都要跑两轮混淆字视觉 OCR（约 4 秒、两次模型调用），
+       * 重复跑纯浪费。这里用 `workId`（URL 里稳定）做去重键，短窗口内直接跳过。
+       */
+      {
+        const wk = /[?&]workId=([^&]+)/.exec(answerUrl)?.[1] ?? answerUrl;
+        const now = Date.now();
+        if (wk === lastCollectKey && now - lastCollectAt < 15_000) {
+          reportLog("info", `采集去重：同一份卷子（workId=${wk}）刚采过，跳过本次`);
+          return;
+        }
+        lastCollectKey = wk;
+        lastCollectAt = now;
+      }
       /**
        * **先清掉挂起的采集请求**（2026-12-17 加，修「同一份卷子被采两遍」）。
        *
