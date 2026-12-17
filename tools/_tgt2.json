@@ -1,0 +1,11 @@
+[ {
+   "description": "{\"attached\":true,\"empty\":false,\"height\":1897,\"never_attached\":false,\"screenX\":0,\"screenY\":221,\"visible\":false,\"width\":1080}",
+   "devtoolsFrontendUrl": "https://chrome-devtools-frontend.appspot.com/serve_rev/@74dd8d5ea19a92d0e6092e59a0c8bd3a40877b71/inspector.html?ws=127.0.0.1:9223/devtools/page/1972ED47314461433743A0A682A176F9",
+   "faviconUrl": "https://mooc1.chaoxing.com/favicon.ico",
+   "id": "1972ED47314461433743A0A682A176F9",
+   "title": "做作业",
+   "type": "page",
+   "url": "https://mooc1.chaoxing.com/mooc-ans/work/doHomeWorkNew?courseId=265974101&workAnswerId=56627237&workId=55048508&api=1&knowledgeid=1216251240&classId=151632589&oldWorkId=cac3ebbe65954f8db5fd1b5f4a9f949c&jobid=work-cac3ebbe65954f8db5fd1b5f4a9f949c&type=&isphone=false&submit=false&enc=2aff5b9390a463ecfcdac8e38e63a49a&cpi=484499915&mooc2=1&skipHeader=true&originJobId=work-cac3ebbe65954f8db5fd1b5f4a9f949c&fromType=&wMicroNodeId=0",
+   "webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/page/1972ED47314461433743A0A682A176F9"
+} ]
+

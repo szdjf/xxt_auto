@@ -103,7 +103,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.7";
+export const VERSION = "4.3.8";
 /** 是否自动从详情页跳到答题页（宿主可关）。 */
 let autoAdvance = true;
 /** 启动时从 sessionStorage 恢复（页面导航后不丢）。 */
@@ -1777,6 +1777,22 @@ sectionDone = true;        action = "文档已完成";
               ` stem=「${stem.slice(0, 24)}」 剩余假字=${fakeLeft} 映射条数=${cxMapSize()}`,
           );
         }
+        /**
+         * **逐题分流明细**（2026-12-17 加）。
+         *
+         * 之前只有一句汇总「可自动 2 / 需人工 1」，看不出**哪一题、为什么**被踢成人工
+         * （真机：马原 1.1 章测 3 题有 1 题判人工，只能交 2 题、任务点分数拿不满）。
+         * 每题一行，带上选项数 / 题干长度 / 图片数与判定原因，一次看清。
+         */
+        for (const q of paper.questions) {
+          const t = paper.triage.find((r) => r.qid === q.qid);
+          reportLog(
+            "debug",
+            `分流明细 qid=${q.qid} type=${t?.type ?? "?"} 选项=${q.options?.length ?? 0}` +
+              ` 题干=${(q.stem ?? "").length}字 图=${q.stemImages?.length ?? 0} hasImage=${q.hasImage ?? false}` +
+              ` → ${t?.verdict ?? "?"}${t?.reason ? `（${t.reason}）` : ""}`,
+          );
+        }
       }      // 记下 qid → index，提交时直接定位（避免 O(n²) 扫描）
 paper.questions.forEach((q) => indexByQid.set(q.qid, q.index));      saveIndexMap(indexByQid);      report({        kind: "paper",        version: VERSION,        count: paper.count,        expected: paper.expected,        questions: paper.questions.map(toPlainQuestion),        triage: paper.triage,        workRelationAnswerId: paper.workRelationAnswerId,        enc: paper.enc,        encWork: paper.encWork,        limitSubmitTimes: paper.limitSubmitTimes,        randomOptions: paper.randomOptions,        warnings: paper.warnings,      });
       const auto = paper.triage.filter((t) => t.verdict === "auto").length;      reportLog(        "info",        `整卷采集完成：${paper.count} 题（可自动 ${auto} / 需人工 ${paper.count - auto}）` +          (paper.warnings.length > 0 ? ` 警告：${paper.warnings.join("；")}` : ""),      );    } catch (e) {      report({        kind: "error",        msg: `采集整卷失败：${e instanceof Error ? e.message : String(e)}`,      });    }  }  registerCommand("collectPaper", async (arg) => {    const a = (arg ?? {}) as { answerUrl?: string; expectedCount?: number | null };
@@ -2078,7 +2094,44 @@ sharedFields = null;        }      }
 *    （报「取不到该题页面」）。      
 *      
 *    整卷的关键字段是 **`answerwqbid`** = 所有题目 id 的逗号分隔列表（末尾也带逗号）。       */
-      const firstQ = encodedTargets[0];      const firstHtml = firstQ ? await fetchOneQuestion(answerBase, firstQ.qid) : null;      const firstDoc = firstHtml ? new DOMParser().parseFromString(firstHtml, "text/html") : null;      const pageFields = firstDoc ? extractFields(firstDoc) : {};
+      const firstQ = encodedTargets[0];
+      /**
+       * **当前页就是答题页 → 直接用页面自身的字段，不再 fetch**（2026-12-17 修「提交挂死」）。
+       *
+       * 真机日志：`准备提交 2 题（正式，整卷一次）` 之后就再没有下文，
+       * 没有 `[redo]`、也没有 `正式提交：`，直到注入脚本失联、页面被重载 →
+       * 同一章测验反复「采集→卡住→重载」。卡的位置就是这里的
+       * `fetchOneQuestion()`：它自己去 GET 一次答题页拿 `enc/workAnswerId`，
+       * 学习通限流时这个请求会挂住不返回。
+       *
+       * 而这些字段当前页面里**全都有**（`extractFields(document)`），
+       * 没必要再请求一次。所以：当前页是答题页且字段够用 → 直接取。
+       */
+      const curDoc: Document | null = document.querySelector("div.singleQuesId[data]") ? document : null;
+      const curFields = curDoc ? extractFields(curDoc) : {};
+      /**
+       * ⚠️ **门槛必须够高**（2026-12-17 真机修正）。
+       *
+       * 第一次只要求「key 数 > 3 且有 workRelationAnswerId」→ 活页面通过了，
+       * 但它的隐藏域只有答案框和 workAnswerId，`workRelationId / enc / questionDataType`
+       * 全不在 DOM 里 → body 只有 **96 字节** → 服务端回 `无效的参数：code-2`。
+       * （完整字段来自服务端渲染的 HTML，活页面点选后会被 JS 改写。）
+       *
+       * 所以：只有在当前页真的拿到了完整 form（≥20 个字段 + workRelationId）时才复用它，
+       * 否则回到 fetch（fetch 已带 8 秒超时，不会再挂死）。
+       */
+      const curOk =
+        Object.keys(curFields).length >= 20 &&
+        !!curFields["workRelationId"] &&
+        !!curFields["workRelationAnswerId"];
+      let pageFields: Record<string, string> = {};
+      let firstHtml: string | null = null;
+      if (curOk) {
+        pageFields = curFields;
+        reportLog("info", "正式提交：直接用当前页字段（不重新请求答题页）");
+      } else {
+        firstHtml = firstQ ? await fetchOneQuestion(answerBase, firstQ.qid) : null;      const firstDoc = firstHtml ? new DOMParser().parseFromString(firstHtml, "text/html") : null;      pageFields = firstDoc ? extractFields(firstDoc) : {};
+      }
       /**      
 * ⚠️⚠️ **提交前先调「重做」接口重置状态**（2026-11-15 加，修「作业已完成，无法提交」）。      
 *      
@@ -2104,7 +2157,28 @@ sharedFields = null;        }      }
 * 未交作业本来就不需要重做，直接提交即可。       */
       try {        const redo = await callRedo(answerBase, pageFields);        if (redo.ok) {          reportLog("info", `[redo] 已重置作业状态（可以重新提交）`);        } else {          reportLog(            "debug",            `[redo] 跳过（${redo.msg || "无需重做"}）—— 可能是未交作业或重做次数用完`,          );        }      } catch (e) {        reportLog("warn", `[redo] 调用异常（继续提交）：${String(e).slice(0, 80)}`);      }      const r = await submitPaper(answerBase, pageFields, encodedTargets, false, a.captchaCode);      results.push({        qid: "整卷",        ok: r.ok,        msg: r.msg,        needCaptcha: r.needCaptcha,        stuStatus: r.stuStatus,        题数: encodedTargets.length,      });      okCount = r.ok ? encodedTargets.length : 0;      reportLog(r.ok ? "info" : "error", `正式提交：${r.msg}`);    }    report({      kind: "submitted",      tempSave,      total: list.length,      ok: okCount,      skipped: results.filter((r) => r.skipped === true).length,      results,    });    reportLog(      "info",      `${tempSave ? "暂存" : "提交"}完成：${okCount}/${list.length} 题成功` +        (results.some((r) => r.skipped) ? `（${results.filter((r) => r.skipped).length} 题留给你自己做）` : ""),    );  });
   /** 取指定题号的页面 HTML（带上 index）。 */
-  async function fetchOneQuestion(answerBaseUrl: string, qid: string): Promise<string | null> {    try {      const first = await (await fetch(answerBaseUrl, { credentials: "include" })).text();      const enc = hiddenFromHtml(first, "enc");      const waid = hiddenFromHtml(first, "workRelationAnswerId");
+  /**
+   * 带超时的 fetch 取文本。
+   *
+   * 学习通对同一 URL 的连续请求会限流 —— 表现为**请求挂住永不返回**，
+   * `await` 卡死整条提交流程（真机：卡在 fetchOneQuestion，页面被重载后循环）。
+   * 所有提交链路上的取页面都走这里，超时就当失败，由上层兜底。
+   */
+  async function fetchTextTimeout(url: string, ms = 8000): Promise<string | null> {
+    try {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), ms);
+      const res = await fetch(url, { credentials: "include", signal: ac.signal });
+      const text = await res.text();
+      clearTimeout(timer);
+      return text;
+    } catch (e) {
+      reportLog("warn", `取页面超时/失败（${ms}ms）：${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+  }
+
+  async function fetchOneQuestion(answerBaseUrl: string, qid: string): Promise<string | null> {    try {      const first = (await fetchTextTimeout(answerBaseUrl)) ?? "";      const enc = hiddenFromHtml(first, "enc");      const waid = hiddenFromHtml(first, "workRelationAnswerId");
       /**      
 * 优先用采集时记下的 index（O(1)）；      
 * 没有记录才从头扫（兼容"没采集直接提交"的情况）。       */
@@ -2119,7 +2193,7 @@ sharedFields = null;        }      }
           const keep = new URL(answerBaseUrl, location.origin);
           keep.searchParams.set("index", String(i));
           if (!keep.searchParams.get("mooc")) keep.searchParams.set("mooc", "1");
-          html = await (await fetch(keep.toString(), { credentials: "include" })).text();
+          html = (await fetchTextTimeout(keep.toString())) ?? "";
         } catch {
           html = "";
         }
@@ -2127,7 +2201,7 @@ sharedFields = null;        }      }
         let c = doc.querySelector("div.singleQuesId[data]");
         /** ② 还是没题 → 退回旧的重建口径兜底（老作业页只有 courseId/workId 时用它）。 */
         if (!c) {
-          html = await (await fetch(src.origin + src.pathname + "?" + p.toString(), { credentials: "include" })).text();
+          html = (await fetchTextTimeout(src.origin + src.pathname + "?" + p.toString())) ?? "";
           doc = new DOMParser().parseFromString(html, "text/html");
           c = doc.querySelector("div.singleQuesId[data]");
         }        if (c && c.getAttribute("data") === qid) {          indexByQid.set(qid, i);          saveIndexMap(indexByQid);          return html;        }        if (!c) break;      }      return null;    } catch {      return null;    }  }

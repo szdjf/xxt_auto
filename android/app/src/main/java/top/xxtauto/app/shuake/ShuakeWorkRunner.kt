@@ -90,6 +90,24 @@ class ShuakeWorkRunner(
     private val attemptedOnce = mutableSetOf<String>()
 
     /**
+     * 取「同一份测验」的稳定 key（2026-12-17 加，修「交完又重做一遍」）。
+     *
+     * ## 真机症状
+     *
+     * 马原 1.1 章测交分成功（`正式提交：success!`、章节页「测验 1/1 已交」）后，
+     * 宿主回章节页重启刷课，**又把同一份测验打开一遍**：
+     * `分流明细 … 3 题 → auto` → 再答一遍 → 再提交。反复空转。
+     *
+     * ## 根因
+     *
+     * `attemptedOnce` 原来拿**整条 URL** 当 key，而测验入口 URL 带
+     * `ktoken` / `enc` / `t` 这类每次刷新都变的参数 —— 同一份测验每次都是新 key，
+     * 防重复完全失效。`workId` 才是这份测验的稳定身份。
+     */
+    private fun workKey(url: String): String =
+        Regex("[?&]workId=([^&]+)").find(url)?.groupValues?.getOrNull(1) ?: url
+
+    /**
      * 收到注入脚本的 `shuakeNeedWork`。
      *
      * @return 是否真正接管了本次测验（true = 已打开 / 已切章；false = 忙或已试过，忽略）。
@@ -107,9 +125,9 @@ class ShuakeWorkRunner(
                 actions.log("shuake", "warn", "测验 URL 为空，跳过")
                 return false
             }
-            /** 同一节已经试过一次 → 不再重试，直接放行继续刷（防封）。 */
-            if (first.url in attemptedOnce) {
-                actions.log("shuake", "warn", "本节测验已尝试过一次，跳过以防风控")
+            /** 同一份测验已经处理过一次 → 不再重做，直接切下一章（防重复交分 / 防封）。 */
+            if (workKey(first.url) in attemptedOnce) {
+                actions.log("shuake", "warn", "本节测验已处理过（workId=${workKey(first.url)}），切下一章")
                 actions.advanceChapter()
                 return false
             }
@@ -119,7 +137,7 @@ class ShuakeWorkRunner(
                 return false
             }
             currentKey = first.url
-            attemptedOnce.add(first.url)
+            attemptedOnce.add(workKey(first.url))
             actions.log("shuake", "info", "随课做题：打开测验「${first.title}」")
             actions.openWork(first.url, first.title)
             taken = true
