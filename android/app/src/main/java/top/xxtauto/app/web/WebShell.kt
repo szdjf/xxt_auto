@@ -74,6 +74,17 @@ class JsBridge(
      * 所以只做一件事：把命令**转发**给注入脚本里注册的白名单处理器
      * （见 `src/platform/bridge.ts` 的 `dispatchCommand`）。
      */
+    /**
+     * **注入脚本失联回调**（2026-12-17 加，修「自动刷课卡在查看本章有没有测验」）。
+     *
+     * 页面整页重载后注入脚本可能没重新跑起来，此时所有命令的 `evaluateJavascript`
+     * 都返回 `null`（真机 21:45–21:52 连续 6 分钟全是 `派发结果：null`，
+     * UI 卡在「查看本章有没有测验」、已推进节数不再变）。
+     * 连续 5 次拿不到返回就判定失联，交给外壳补注入。
+     */
+    var onInjectionLost: (() -> Unit)? = null
+    private var nullStreak = 0
+
     @JavascriptInterface
     fun call(cmd: String, arg: String) {
         activity.runOnUiThread {
@@ -88,6 +99,16 @@ class JsBridge(
             }
             wv.evaluateJavascript(js) { result ->
                 state.addLog("bridge", "debug", "派发结果：${result ?: "null"}")
+                if (result == null || result == "null") {
+                    nullStreak++
+                    if (nullStreak >= 5) {
+                        nullStreak = 0
+                        state.addLog("bridge", "warn", "注入脚本失联（连续 5 次没返回）→ 补注入一次")
+                        onInjectionLost?.invoke()
+                    }
+                } else {
+                    nullStreak = 0
+                }
             }
         }
     }
@@ -187,6 +208,8 @@ class WebShell(
 
         webView.addJavascriptInterface(bridge, "XXT")
         bridge.webViewRef = webView
+        /** 失联就补注入（见 JsBridge.onInjectionLost 注释）。 */
+        bridge.onInjectionLost = { inject(webView) }
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {

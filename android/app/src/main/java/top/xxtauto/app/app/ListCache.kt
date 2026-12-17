@@ -45,6 +45,22 @@ class ListCache(context: Context) {
 
     fun cacheUid(): String = runCatching { sp.getString("cacheUid", "") ?: "" }.getOrDefault("")
 
+    /**
+     * **这份缓存能不能给当前账号看**（2026-12-16 加，修「换号后旧号课程还在」）。
+     *
+     * 光在登录回调里比对 uid 不够 —— 只要有一条路径（冷启动直接读盘、进程被杀后
+     * 恢复、网页登录没走 App 的回调）没经过比对，界面就会把 A 账号的课摆给 B 看。
+     *
+     * 所以把判据下沉到读缓存这一步：**归属不明或不是本人的，一律当作没有缓存**。
+     * 宁可多转一次圈，也不能把别人的课列表/作业列表显示出来。
+     */
+    fun belongsTo(uidNow: String): Boolean {
+        val owner = cacheUid()
+        if (uidNow.isBlank()) return false      // 读不到当前账号 → 不信缓存
+        if (owner.isBlank()) return false       // 缓存没记归属 → 无法确认，按不可信处理
+        return owner == uidNow
+    }
+
     /** 换号：清掉课程/作业/归档缓存（题目缓存 PaperCache 是按作业 key 的，不受影响）。 */
     fun clearAccountData() {
         runCatching {

@@ -92,6 +92,8 @@ fun ShuakeScreen(
     onPause: () -> Unit = {},
     onNext: () -> Unit,
     onToggleAuto: (Boolean) -> Unit,
+    /** 随课做题开关（FR-09c）。 */
+    onToggleDoWork: (Boolean) -> Unit,
     /** 打开网页让用户自己点课程（抓 enc 用）。 */
     onOpenWebToLearn: () -> Unit,
     /** **返回章节列表**（2026-11-07 加，问题④）。 */
@@ -209,6 +211,10 @@ fun ShuakeScreen(
                     done = scopeDone,
                     total = scopeTotal,
                     hint = extraHint.orEmpty(),
+                    // FR-09c 双进度：有章节测验时第二行显示「测验 a/b 已交」。
+                    secondLine = if (state.workTotal > 0) {
+                        "测验 ${state.workDone} / ${state.workTotal} 已交"
+                    } else null,
                 )
             } else {
                 Column(Modifier.padding(XxtDimens.spaceMd)) {
@@ -807,7 +813,7 @@ fun ShuakeScreen(
 
             else -> {
                 // 刷课中
-                SpeedPanel(state, onSetSpeed, onPlay, onPause, onNext, onToggleAuto)
+                SpeedPanel(state, onSetSpeed, onPlay, onPause, onNext, onToggleAuto, onToggleDoWork)
                 Spacer(Modifier.height(XxtDimens.spaceSm))
                 LazyColumn(
                     modifier = Modifier.weight(1f),
@@ -825,6 +831,28 @@ fun ShuakeScreen(
                      */
                     val activeTasks = state.tasks.filter { !it.finished }
                     val doneTasks = state.tasks.filter { it.finished }
+
+                    /**
+                     * FR-09c：本节任务构成（视频 N · 文档 N · 测验 N）—— 让用户一眼看出「这节有题」。
+                     * 用文字徽标而非 emoji（沿用 Kimi 的「emoji 是可爱感杀手」口径），
+                     * 已完成项置灰。只在有任一测验时显示，避免每节都多一行噪音。
+                     */
+                    val workCnt = state.tasks.count { it.type == "Work" }
+                    if (workCnt > 0) {
+                        item {
+                            val videoCnt = state.tasks.count { it.type == "VIDEO" || it.type == "Audio" }
+                            val docCnt = state.tasks.count { it.type == "Document" }
+                            Text(
+                                buildString {
+                                    append("本节构成：")
+                                    append("视频 $videoCnt · 文档 $docCnt · 测验 $workCnt")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.xxt.textSecondary,
+                                modifier = Modifier.padding(vertical = XxtDimens.spaceXs),
+                            )
+                        }
+                    }
 
                     if (activeTasks.isEmpty() && doneTasks.isNotEmpty()) {
                         item {
@@ -954,6 +982,7 @@ fun ShuakeScreen(
                         onPause = onPause,
                         onNext = onNext,
                         onToggleAuto = onToggleAuto,
+                        onToggleDoWork = onToggleDoWork,
                     )
                     if (state.consoleLastAction != null) {
                         Spacer(Modifier.height(XxtDimens.spaceXs))
@@ -1164,6 +1193,8 @@ private fun ProgressAnchor(
     done: Int,
     total: Int,
     hint: String,
+    /** FR-09c：第二行进度（测验已交数）；null = 不显示。 */
+    secondLine: String? = null,
 ) {
     val rest = (total - done).coerceAtLeast(0)
     val ratio = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
@@ -1211,6 +1242,15 @@ private fun ProgressAnchor(
                     .background(
                         if (rest > 0) MaterialTheme.colorScheme.primary else MaterialTheme.xxt.doneFg
                     ),
+            )
+        }
+        // FR-09c：第二行进度（章节测验已交数），与任务点进度分开计数。
+        if (secondLine != null) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                secondLine,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.xxt.textSecondary,
             )
         }
         if (hint.isNotBlank()) {
@@ -1684,6 +1724,7 @@ private fun SpeedPanel(
     onPause: () -> Unit,
     onNext: () -> Unit,
     onToggleAuto: (Boolean) -> Unit,
+    onToggleDoWork: (Boolean) -> Unit,
 ) {
     Column(Modifier.padding(horizontal = XxtDimens.spaceMd)) {
         /**
@@ -1767,6 +1808,67 @@ private fun SpeedPanel(
                     Switch(
                         checked = state.autoRunning,
                         onCheckedChange = { onToggleAuto(it) },
+                    )
+                }
+
+                /**
+                 * 随课做题开关（FR-09c / R27，2026-12-16）。
+                 * 与自动刷课并列的第二个开关：只开自动刷课 = 老行为；两个都开 = 刷课顺手做测验。
+                 * 配色沿用本卡的粉嫩 token（不改视觉基调，只加一行布局）。
+                 */
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (state.doWorkEnabled) {
+                                    MaterialTheme.xxt.doneFg
+                                } else {
+                                    MaterialTheme.xxt.containerMuted
+                                },
+                            ),
+                    )
+                    Spacer(Modifier.width(XxtDimens.spaceSm))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "随课做题",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                        Text(
+                            "有章节测验就顺手做完，没有就只刷课",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.xxt.containerMuted,
+                        )
+                        // 做题实时状态（本节标题 / 进度 / 跳过提示），只在有动静时显示。
+                        state.workNow?.takeIf { it.isNotBlank() }?.let { title ->
+                            Text(
+                                "正在做：$title",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                        state.workProgress?.takeIf { it.isNotBlank() }?.let { prog ->
+                            Text(
+                                prog,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                        // R27 §4.3.4：跳过的测验提示（限时/限次留给人工）。用品牌"需注意"色，不改粉嫩基调。
+                        if (state.workSkipped.isNotEmpty()) {
+                            Text(
+                                "有 ${state.workSkipped.size} 节测验跳过（限时/限次，留给你自己做）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.xxt.pendingFg,
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = state.doWorkEnabled,
+                        onCheckedChange = { onToggleDoWork(it) },
                     )
                 }
 

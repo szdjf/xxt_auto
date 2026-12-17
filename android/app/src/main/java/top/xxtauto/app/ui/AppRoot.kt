@@ -92,6 +92,8 @@ fun AppRoot(
     onShuakePause: () -> Unit = {},
     onShuakeNext: () -> Unit,
     onShuakeToggleAuto: (Boolean) -> Unit,
+    /** 随课做题开关（FR-09c）：有章节测验就顺手做完。 */
+    onShuakeToggleDoWork: (Boolean) -> Unit,
     /** 打开网页让用户自己点课程（抓 enc）。 */
     onShuakeOpenWeb: () -> Unit,
     /**
@@ -405,6 +407,8 @@ fun AppRoot(
                             onLogout = {
                                 // 退出登录：清 cookie → 回到未登录态（下次启动重新判定）
                                 shell.clearSession()
+                                // 同时清掉这个账号的课程/作业缓存与内存列表（2026-12-16）
+                                state.onAccountReset?.invoke()
                                 state.loggedIn = false
                                 state.sessionChecked = true
                             },
@@ -465,6 +469,7 @@ fun AppRoot(
                             onPause = onShuakePause,
                             onNext = onShuakeNext,
                             onToggleAuto = onShuakeToggleAuto,
+                            onToggleDoWork = onShuakeToggleDoWork,
                             onOpenWebToLearn = onShuakeOpenWeb,
                             onArchiveCourse = onShuakeArchiveCourse,
                             onDismissLongPressHint = onShuakeHintDismissed,

@@ -24,6 +24,17 @@ data class ShuakeCourse(
     val term: String = "",
 )
 
+/**
+ * 本节一个未完成的章节测验任务点（FR-09c）。
+ * 由注入脚本 `workTasksPending()` 从章节页 iframe 的 src 原文读出 —— **不自己拼 URL**，
+ * 因为 enc 是一次性令牌，自拼必被服务端拒（R27 §5）。
+ */
+data class PendingWorkTask(
+    val url: String,
+    val title: String,
+    val jobId: String,
+)
+
 /** 一个章节。 */
 data class ShuakeChapter(
     val chapterId: String,
@@ -387,6 +398,28 @@ class ShuakeState {
     /** 长按提示条是否已用掉（首次长按触发 / 点「知道了」，持久化）。 */
     var longPressHintSeen by mutableStateOf(false)
 
+    // ── FR-09c 随课做题（章节测验自动完成，2026-12-16）──────────────
+    /**
+     * 「随课做题」开关。默认关 —— 只开自动刷课时行为与 4.2.19 完全一致。
+     * 两个都开 = 刷课 + 顺手做章节测验；只开本题 = 只做题不刷视频（边界场景）。
+     */
+    var doWorkEnabled by mutableStateOf(false)
+
+    /** 本课章节测验任务点总数（顶部双进度第二行）。 */
+    var workTotal by mutableStateOf(0)
+
+    /** 已交（服务端/页面确认）的测验数。 */
+    var workDone by mutableStateOf(0)
+
+    /** 正在做的测验标题。 */
+    var workNow by mutableStateOf<String?>(null)
+
+    /** 做题进度文案，如「3/10 · AI 作答中」。 */
+    var workProgress by mutableStateOf<String?>(null)
+
+    /** 跳过的测验 → 原因（限时 / 限次 / 抓题失败 / 题型不支持）。 */
+    var workSkipped by mutableStateOf<Set<String>>(emptySet())
+
     val hasChapterTasks: Boolean get() = tasks.isNotEmpty()
     val autoableCount: Int get() = tasks.count { it.autoable && !it.finished }
 
@@ -418,6 +451,12 @@ class ShuakeState {
         autoRunning = false
         autoAction = null
         autoNextCount = 0
+        // FR-09c 随课做题（开关不随 reset 清 —— 那是用户设置，跨章节保留；其余进度归零）
+        workTotal = 0
+        workDone = 0
+        workNow = null
+        workProgress = null
+        workSkipped = emptySet()
     }
 }
 

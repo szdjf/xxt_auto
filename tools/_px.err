@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "E:\xxt_auto\tools\_phttp_proxy.py", line 69, in <module>
+    main()
+  File "E:\xxt_auto\tools\_phttp_proxy.py", line 61, in main
+    s.bind(LISTEN)
+PermissionError: [WinError 10013] 以一种访问权限不允许的方式做了一个访问套接字的尝试。

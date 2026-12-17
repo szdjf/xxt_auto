@@ -139,6 +139,26 @@ function parseChoiceOptions(container: Element): Array<{ value: string; label: s
     const label = textOf(sibling) || ariaText || value;
     out.push({ value, label: label.replace(/已选择$/, "") });
   });
+  /**
+   * **章节测验新版结构**（2026-12-17 加，修「4 题可自动 0」）。
+   *
+   * ```html
+   * <ul class="Zy_ulTop w-top fl">
+   *   <li qid="405981497" qtype="0" onclick="addChoice(this)">
+   *     <label class="fl before"><span class="num_option" data="A">A</span></label>
+   *     <a class="fl after">19世纪40年代</a>
+   *   </li>
+   * ```
+   *
+   * 这种页面**没有 `orichoice`**，老解析拿到 0 个选项 → triage 判「没有选项 → 人工」。
+   */
+  if (out.length === 0) {
+    container.querySelectorAll<HTMLElement>("ul.Zy_ulTop > li").forEach((li) => {
+      const key = (li.querySelector(".num_option")?.getAttribute("data") ?? "").trim();
+      const txt = textOf(li.querySelector("a.after") ?? li.querySelector(".after"));
+      if (key && txt) out.push({ value: key, label: txt.replace(/已选择$/, "").trim() });
+    });
+  }
   return out;
 }
 
@@ -208,14 +228,40 @@ export function parseAnswerPage(
   const qid = (container.getAttribute("data") ?? "").trim();
   if (!qid) return null;
 
-  // 题型标题：「1. 单选题」
-  const typeText = textOf(container.querySelector("h2.titType")) || undefined;
+  /**
+   * 题型标题：「1. 单选题」。
+   *
+   * ⚠️ **2026-12-17 补第三套页面结构**（章节测验 `doHomeWorkNew` 新版）：
+   *
+   * ```html
+   * <div class="Zy_TItle clearfix">
+   *   <i class="fl">1</i>                                  <!-- 这里是题号，不是题型！ -->
+   *   <div class="clearfix font-cxsecret fontLabel">
+   *     <span class="newZy_TItle">【单选题】</span>马克思主义产生于（）。
+   *   </div>
+   * </div>
+   * ```
+   *
+   * 原来只认 `h2.titType`，而这里 `.fl` 放的是题号 → `typeFromText("1")`
+   * 认不出题型 → triage 全判 unknown → 「4 题可自动 0」。
+   */
+  const flText = textOf(container.querySelector(".Zy_TItle .fl"));
+  const typeText =
+    textOf(container.querySelector("h2.titType")) ||
+    textOf(container.querySelector(".newZy_TItle")) ||
+    /** 老页面确实把「【单选题】」放在 `.fl` 里 —— 只有带【】才采信。 */
+    (/【[^】]{0,10}】/.test(flText) ? flText : "") ||
+    undefined;
 
   // 题干：优先带 aria-label 的那个（更贴近可视题干）
   const stemNode =
     container.querySelector<HTMLElement>(".ans-cc.timuStyle") ??
-    container.querySelector<HTMLElement>(".fontLabel.workWrap");
-  const stem = textOf(stemNode);
+    container.querySelector<HTMLElement>(".fontLabel.workWrap") ??
+    /** 2026-12-17：章节测验新版把题干放在 `.Zy_TItle` 里的 `.fontLabel`。 */
+    container.querySelector<HTMLElement>(".Zy_TItle .fontLabel") ??
+    container.querySelector<HTMLElement>(".Zy_TItle .font-cxsecret");
+  /** 题干里常带「【单选题】」前缀，去掉再交给模型，免得它把题型当题意。 */
+  const stem = textOf(stemNode).replace(/^【[^】]{0,10}】\s*/, "").trim();
 
   /**
    * 题干里有图片 → 需人工。
@@ -255,7 +301,11 @@ export function parseAnswerPage(
     });
 
   // 题型码
-  const typeCode = fieldValue(doc, `type${qid}`) ?? "";
+  const typeCode =
+    fieldValue(doc, `type${qid}`) ??
+    /** 2026-12-17：章节测验新版没有 `type{qid}` 隐藏域，题型码挂在选项 `li[qtype]` 上。 */
+    (container.querySelector("[qtype]")?.getAttribute("qtype") ?? null) ??
+    "";
 
   // 选项：先按选择题找，再按判断题找
   let options = parseChoiceOptions(container);

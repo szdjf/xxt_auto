@@ -49,6 +49,20 @@ export interface BridgeMessage {
      * （2026-11-13 补类型：宿主 AppState 早就在处理，只是 TS 联合类型漏了）。
      */
     | "shuakeNeedNext"
+    /** FR-09c：本节还有未完成的章节测验，交给宿主随课做题（2026-12-16）。 */
+    | "shuakeNeedWork"
+    /** FR-09c：宿主复查本节 Work 任务点的返回结果。 */
+    | "shuakeWorkTasks"
+    /** FR-09c：checkWorkState 的结构化限次/限时结果。 */
+    | "workState"
+    /**
+     * **混淆字体认字请求**（2026-12-17 加）。
+     *
+     * `image` 是把 `.font-cxsecret` 假字用页面字体画出来的编号字形图（PNG base64），
+     * `chars` 是这些假字的顺序串。宿主用视觉模型认字后回命令
+     * `shuakeOcrMap`（`{"map":{"假字":"真字"}}`）。
+     */
+    | "shuakeOcr"
     | "shuakeScroll"
     /** 「交完还能不能改」的探测结果（2026-11-04）。 */
     | "modifiable"

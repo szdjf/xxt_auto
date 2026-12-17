@@ -93,6 +93,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var loginClient: LoginClient
     private val llmClient = LlmClient()
     private lateinit var queueRunner: QueueRunner
+    /** 随课做题协调器（FR-09c / R27）。 */
+    private lateinit var workRunner: top.xxtauto.app.shuake.ShuakeWorkRunner
+
+    /** 随课做题：本轮提交最终是否正式交分（onSubmitDone 收尾审计用）。 */
+    @Volatile
+    private var workSubmitWasReal = false
 
     /**
      * 是否正在等待章节页面加载（2026-11-06）。
@@ -1160,6 +1166,9 @@ eadChaptersFromDom 读活的 DOM。
             } else if (scanner?.isRunning() == true) {
                 // 扫描模式：收结果 → 进下一份（2026-11-05）
                 scanner?.step()
+            } else if (::workRunner.isInitialized && workRunner.isBusy) {
+                // 随课做题：测验整卷采集完成 → 先查限次/限时，再决定作答/跳过（FR-09c）
+                onWorkPaperReady()
             } else if (state.solveRequested) {
                 // 用户点了「让 AI 做」→ 接着调模型
                 markSolveStage("整卷已采集，开始调模型")
@@ -1182,6 +1191,104 @@ eadChaptersFromDom 读活的 DOM。
         /** 队列正常结束/失败 → 取消作答看门狗，避免 3 分钟后误报。 */
         queueRunner.onFinished = { cancelSolveWatchdog() }
         state.onQueueNext = { queueRunner.step() }
+
+        // ── 随课做题（FR-09c / R27）────────────────────────────────
+        workRunner = top.xxtauto.app.shuake.ShuakeWorkRunner(
+            actions = object : top.xxtauto.app.shuake.ShuakeWorkRunner.Actions {
+                override fun doWorkEnabled(): Boolean = state.shuake.doWorkEnabled
+                override fun advanceChapter() {
+                    // 开关关 / 跳过 → 直接切下一章（复用现有自动推进）。
+                    val chapters = state.shuake.chapters
+                    val cur = state.shuake.selectedChapter?.chapterId
+                    val idx = chapters.indexOfFirst { it.chapterId == cur }
+                    /**
+                     * **随课做题开着时，不跳过「已完成」章节**（2026-12-17 修）。
+                     *
+                     * 用户反馈：「之前刷过的课里面的题也给做了嗷，然后跟随刷课继续往后做」。
+                     *
+                     * 根因：章节推进只挑 `!finished`，视频刷完的章节直接被跳过 ——
+                     * 挂在那些章节里的章节测验**永远没人去碰**，视频 100%、测验 0/15。
+                     *
+                     * 现在：开关打开 → 向后一律逐章走（含已完成），
+                     * 注入脚本在已完成章节里会立刻 `docFinished()` 判完成 →
+                     * 有未完成测验就上报随课做题，没有就直接切下一章。
+                     * 开关关闭 → 保持旧行为（只推进未完成章节）。
+                     */
+                    val includeFinished = state.shuake.doWorkEnabled
+                    val next = if (idx >= 0) {
+                        val rest = chapters.drop(idx + 1)
+                        if (includeFinished) rest.firstOrNull() else rest.firstOrNull { !it.finished }
+                    } else null
+                    if (next == null) {
+                        state.addLog("shuake", "info", "随课做题：已是最后一章")
+                        state.shuake.autoRunning = false
+                    } else {
+                        state.onShuakeAutoAdvance?.invoke(next)
+                    }
+                }
+                override fun openWork(url: String, title: String) {
+                    state.shuake.workNow = title.ifBlank { "章节测验" }
+                    state.shuake.workProgress = "打开测验中…"
+                    state.shuake.phase = "随课做题"
+                    state.shuake.statusText = "正在做：${state.shuake.workNow}"
+                    shell.openUrl(url)
+                }
+                override fun checkWorkState(): top.xxtauto.app.shuake.ShuakeWorkRunner.WorkState {
+                    // 限时/限次由注入脚本 checkWorkState 结构上报；
+                    // 还没拿到时按「不限」处理，避免误跳过正常测验。
+                    return state.lastWorkState ?: top.xxtauto.app.shuake.ShuakeWorkRunner.WorkState()
+                }
+                override fun collectAndSolve() {
+                    shell.collectPaper(state.paperTotal.takeIf { it > 0 })
+                    state.shuake.workProgress = "采集中…"
+                }
+                override fun submit(isReal: Boolean) {
+                    state.oneShotRealSubmit = isReal
+                    submitCurrentDrafts()
+                }
+                /**
+                 * **随课做题一律正式交分**（2026-12-17 定）。
+                 *
+                 * 用户要求「课程和题一起完成、学习通里要显示任务点已完成」——
+                 * 章节测验只有真提交才会点亮任务点，暂存不交等于没做。
+                 * 安全阀在 `decideSubmit()` 里：限时测验 / 只剩 1 次机会仍然不真交；
+                 * 另外一道题都没答出来时（题干读不了）走 `onWorkSolveFinished` 的跳过分支，不交白卷。
+                 */
+                override fun submitForReal(): Boolean = true
+                override fun backToShuake(sectionKey: String, skipped: Boolean) {
+                    state.shuake.workNow = null
+                    state.shuake.workProgress = null
+                    if (skipped) {
+                        // R27 §4.3.4：跳过时记进 workSkipped，UI 标黄「限时测验，留给你自己做」
+                        state.shuake.workSkipped = state.shuake.workSkipped + sectionKey
+                    } else {
+                        state.shuake.workDone += 1
+                    }
+                    state.addLog("shuake", "info", "随课做题收尾：回到章节页，按 2x 继续刷课")
+                    // 回章节页 + 恢复 2x 自动刷课（R27 §5：不要用 saved.rate 的极速档）。
+                    reopenCurrentChapterAndResume()
+                }
+                override fun audit(title: String, count: Int, stuStatus: Int, real: Boolean) {
+                    // 真提交审计沿用 FR-11：只记会交分的，暂存不记。
+                    if (real) state.recordSubmitAudit(title, count, stuStatus, "随课做题")
+                }
+                override fun log(tag: String, level: String, msg: String) {
+                    state.addLog(tag, level, msg)
+                }
+            },
+        )
+        state.onShuakeNeedWork = { tasks -> workRunner.onNeedWork(tasks) }
+        /** 混淆字体认字：阻塞的是模型调用（几秒），必须离开主线程。 */
+        state.onShuakeOcr = { image, chars -> Thread { ocrCxSecret(image, chars) }.start() }
+        state.onDoWorkToggle = { on ->
+            shell.sendCommand("shuakeSetDoWork", "{\"on\":$on}")
+            if (!on) {
+                // 关掉开关时若正在做题，复位 Runner，避免孤儿状态。
+                workRunnerReset()
+            }
+        }
+        // 作答完成 → 随课做题接管（决定提交/暂存/回刷课）；正常流程此钩子不做事。
+        state.onSolveFinished = { onWorkSolveFinished() }
 
         // ── 扫描器（2026-11-05 新增）───────────────────────────
         /**
@@ -1230,7 +1337,16 @@ eadChaptersFromDom 读活的 DOM。
         val onAccountMaybeSwitched: () -> Unit = {
             val uidNow = currentUid()
             val knownUid = listCache.cacheUid()
-            val switched = uidNow.isNotBlank() && knownUid.isNotBlank() && uidNow != knownUid
+            /**
+             * **放宽判定**（2026-12-16 改，修「换号后旧号课程还在」）。
+             *
+             * 旧条件要求 `knownUid` 非空 —— 但缓存写入时若读不到 `_uid`
+             * （`currentUid()` 返回空，登录早期常见），缓存归属就是空串，
+             * 之后换到任何账号都判定不了「换了」，旧列表一直留着。
+             * 现在：当前账号读得到、且与记录不一致（含「记录为空但有数据」）就清。
+             */
+            val switched = uidNow.isNotBlank() && uidNow != knownUid &&
+                (knownUid.isNotBlank() || state.shuake.courses.isNotEmpty() || state.homeworks.isNotEmpty())
             if (switched) {
                 listCache.clearAccountData()
                 state.homeworks = emptyList()
@@ -1264,20 +1380,84 @@ eadChaptersFromDom 读活的 DOM。
         state.onWorkExpired = { hw ->
             expiredStore.add(AppState.expiredKeyOf(hw.title, hw.course), hw.title, hw.course)
         }
-        listCache.loadHomeworks()?.takeIf { it.isNotEmpty() }?.let { cached ->
-            val visible = cached.filterNot { h ->
-                expiredStore.isExpired(AppState.expiredKeyOf(h.title, h.course))
+        /**
+         * **读盘恢复前先验账号归属**（2026-12-16 加）。
+         *
+         * 原来这里是直接 `listCache.loadHomeworks()` / `loadCourses()`：
+         * 只要换号检测漏了一次（读不到 `_uid`、网页登录没走 App 回调、
+         * 进程被杀后恢复……），A 账号的课程就会原样摆到 B 账号的刷课页上。
+         * 现在多一道判据：缓存归属 != 当前账号 → 当作没有缓存（并顺手清掉）。
+         *
+         * ⚠️ 冷启动那一刻 `currentUid()` 常常读不到（WebView 还没起）——
+         * 实测日志出现过「当前 uid=（未读到）」。所以这里**先等它可读**（最多 3 秒），
+         * 读不到就这一轮不显示缓存也不删（免得每次启动都把好缓存清掉），
+         * 只有「读得到且不是本人」才动手清。
+         */
+        val cacheHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        fun restoreCacheFromDisk(attempt: Int = 0) {
+            val uidNow = currentUid()
+            val owner = listCache.cacheUid()
+            if (uidNow.isBlank() && attempt < 10) {
+                cacheHandler.postDelayed({ restoreCacheFromDisk(attempt + 1) }, 300L)
+                return
             }
-            state.homeworks = visible
-            state.addLog("worklist", "info", "缓存优先：先显示上次 ${visible.size} 项作业，后台刷新中")
+            if (uidNow.isBlank()) {
+                state.addLog("shuake", "info", "读不到当前账号 uid，这一轮不恢复缓存（避免显示别人的课程）")
+                return
+            }
+            if (owner.isNotBlank() && owner != uidNow) {
+                listCache.clearAccountData()
+                state.addLog(
+                    "shuake", "info",
+                    "缓存归属与当前账号不一致（当前=$uidNow，缓存=$owner），已丢弃旧缓存",
+                )
+                return
+            }
+            if (owner.isBlank()) {
+                // 旧版本留下的缓存没有归属记录：无法确认是谁的，同样不信
+                listCache.clearAccountData()
+                return
+            }
+            listCache.loadHomeworks()?.takeIf { it.isNotEmpty() }?.let { cached ->
+                val visible = cached.filterNot { h ->
+                    expiredStore.isExpired(AppState.expiredKeyOf(h.title, h.course))
+                }
+                state.homeworks = visible
+                state.addLog("worklist", "info", "缓存优先：先显示上次 ${visible.size} 项作业，后台刷新中")
+            }
+            listCache.loadCourses()?.takeIf { it.isNotEmpty() }?.let {
+                state.shuake.courses = it
+                state.shuake.phase = "选课程"
+                state.shuake.statusText = "缓存 ${it.size} 门课 · 点「拉取我的课程」可刷新"
+            }
         }
-        listCache.loadCourses()?.takeIf { it.isNotEmpty() }?.let {
-            state.shuake.courses = it
-            state.shuake.phase = "选课程"
-            state.shuake.statusText = "缓存 ${it.size} 门课 · 点「拉取我的课程」可刷新"
-        }
+        restoreCacheFromDisk()
         state.onHomeworksPersist = { listCache.saveHomeworks(it); listCache.saveCacheUid(currentUid()) }
         state.onCoursesPersist = { listCache.saveCourses(it); listCache.saveCacheUid(currentUid()) }
+        /**
+         * **退出登录 = 账号结束**（2026-12-16 加）。
+         *
+         * 只清 cookie 不够：内存里的课程/作业、磁盘缓存、归档偏好全都还是上一个号的，
+         * 新号登录后界面就直接把这些数据当成"自己的"显示出来（用户实测到的现象）。
+         * 这里一次性清干净，下次进刷课页只能重新拉。
+         */
+        state.onAccountReset = {
+            runCatching {
+                listCache.clearAccountData()
+                listCache.saveCacheUid("")
+            }
+            state.homeworks = emptyList()
+            state.shuake.courses = emptyList()
+            state.shuake.noBrushCourseIds = emptySet()
+            state.shuake.doneCourseIds = emptySet()
+            state.shuake.doneReturnCourseIds = emptySet()
+            // 空课名单也是按课程（=按账号）记的，换号必须一起清，否则新号的同名课会被误隐藏
+            runCatching { settings.emptyCourseIds = emptySet() }
+            state.emptyCourseIds = emptySet()
+            state.shuake.phase = "空闲"
+            state.shuake.statusText = ""
+            state.addLog("shuake", "info", "已退出登录：课程/作业缓存与内存列表已清空，换号后需重新拉取")
+        }
 
         /**
          * **课程级归档偏好回填**（2026-12-01 加，需求二 / 需求三）。
@@ -1348,6 +1528,17 @@ eadChaptersFromDom 读活的 DOM。
                 scanner?.step()
             } else if (state.queueRunning) {
                 queueRunner.step()
+            } else if (::workRunner.isInitialized && workRunner.isBusy) {
+                // 随课做题：打开测验后，详情页先跳答题页，答题页再采集（FR-09c）
+                when (state.pageKind) {
+                    "homework-detail" -> shell.jumpToAnswerPage()
+                    "homework-answer", "quiz-answer" -> {
+                        if (state.paperQuestions.isEmpty()) {
+                            shell.collectPaper(state.paperTotal.takeIf { it > 0 })
+                        }
+                    }
+                    else -> Unit
+                }
             } else if (state.pageKind == "homework-answer" && state.paperQuestions.isEmpty()) {
                 // 到了答题页 → 自动采集整卷（这样总览页立刻显示"几题能自动做"）
                 // ⚠️ 只采集、**不调模型** —— 调模型必须用户明确点「让 AI 做」（省 token）
@@ -1361,6 +1552,17 @@ eadChaptersFromDom 读活的 DOM。
             // 收到回调 → 撤掉看门狗（否则 60 秒后它会误报超时）
             submitWatchdog?.cancel()
             submitWatchdog = null
+            // 随课做题：本轮测验提交完成 → 记审计、回章节页继续刷（FR-09c）
+            val workBusy = ::workRunner.isInitialized && workRunner.isBusy
+            if (workBusy) {
+                workRunner.settle(
+                    skipped = false,
+                    title = state.shuake.workNow ?: "章节测验",
+                    count = state.paperQuestions.size,
+                    stuStatus = state.lastStuStatus,
+                    real = workSubmitWasReal,
+                )
+            }
             if (state.queueRunning) {
                 queueRunner.step()
             }
@@ -1376,7 +1578,7 @@ eadChaptersFromDom 读活的 DOM。
              * 现在：延迟 1.5 秒重拉（给学习通一点时间落库，立刻拉可能还是旧状态）。
              * ⚠️ 队列模式不自动刷：每份都要过闸门，中途刷列表会打断采集的页面状态。
              */
-            if (!state.queueRunning) {
+            if (!state.queueRunning && !workBusy) {
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                     if (state.scanner.running) {
                         state.addLog("worklist", "info", "扫描中，暂不自动刷新列表")
@@ -2606,6 +2808,7 @@ eadChaptersFromDom 读活的 DOM。
                      * 开了之后注入脚本每 3 秒跑一轮：保持播放 → 播完自动点下一节 → 文档自动下滚。
                      * ⚠️ 状态同时存进 sessionStorage，跨页面导航也能继续。
                      */
+                    onShuakeToggleDoWork = { on -> state.setDoWork(on) },
                     onShuakeToggleAuto = { on ->
                         state.shuake.autoRunning = on
                         /** 打开过就记下来 —— 关掉之后标题写「自动刷课已暂停」而不是「开始自动刷课」。 */
@@ -3494,6 +3697,8 @@ eadChaptersFromDom 读活的 DOM。
             if (state.queueRunning) {
                 queueRunner.step()
             }
+            // 随课做题：没有可自动的题 → 跳过本节测验、继续刷课（FR-09c）
+            state.onSolveFinished?.invoke()
             return
         }
         val solveQs = autoQs.map {
@@ -3837,11 +4042,14 @@ eadChaptersFromDom 读活的 DOM。
                         "答题完成",
                         state.solveStatus ?: "AI 已生成答案",
                     )
-                    state.tab = AppTab.Preview
+                    // 随课做题：不抢屏到「确认」，留在刷课页无感做题（2026-12-17 用户要求）
+                    if (!inShuakeWork()) state.tab = AppTab.Preview
                     // 队列模式下：模型已返回 → 推进到「待确认」
                     if (state.queueRunning) {
                         queueRunner.step()
                     }
+                    // 随课做题：模型已返回 → Runner 决定提交/暂存/回刷课（FR-09c）
+                    state.onSolveFinished?.invoke()
                 }
             }
         }.start()
@@ -4012,11 +4220,14 @@ eadChaptersFromDom 读活的 DOM。
                         "答题完成",
                         state.solveStatus ?: "AI 已生成答案",
                     )
-                    state.tab = AppTab.Preview
+                    // 随课做题：不抢屏到「确认」，留在刷课页无感做题（2026-12-17 用户要求）
+                    if (!inShuakeWork()) state.tab = AppTab.Preview
                     // 队列模式下：模型已返回 → 推进到「待确认」
                     if (state.queueRunning) {
                         queueRunner.step()
                     }
+                    // 随课做题：模型已返回 → Runner 决定提交/暂存/回刷课（FR-09c）
+                    state.onSolveFinished?.invoke()
                 }
     }
 
@@ -4123,6 +4334,192 @@ eadChaptersFromDom 读活的 DOM。
         onSubmitImpl(selected)
     }
 
+    // ── 随课做题流程驱动（FR-09c / R27）───────────────────────────────
+
+    /**
+     * 测验整卷采集完成：读限次/限时 → 决定继续作答还是跳过。
+     * 由 [onPaperReady] 在 workRunner 忙时调用。
+     */
+    private fun onWorkPaperReady() {
+        if (!::workRunner.isInitialized || !workRunner.isBusy) return
+        // 下发 checkWorkState，让注入脚本结构上报限次/限时（异步；本轮读取用上一份默认值，
+        // 下一轮可用；真机联调时确认该命令已在答题页生效）。
+        shell.sendCommand("checkWorkState", "{}")
+        // paper 上报已带 limitSubmitTimes，优先用它补一份状态（省一次异步往返）。
+        val cur = state.lastWorkState ?: top.xxtauto.app.shuake.ShuakeWorkRunner.WorkState()
+        val merged = if (state.limitSubmitTimes > 0 && cur.limitWorkSubmitTimes < 0) {
+            cur.copy(limitWorkSubmitTimes = state.limitSubmitTimes)
+        } else cur
+        state.lastWorkState = merged
+
+        when (workRunner.onWorkPageReady()) {
+            top.xxtauto.app.shuake.ShuakeWorkRunner.Decision.SKIP -> {
+                // Runner 已 settle + 回刷课；这里只需停掉可能的作答标记。
+                state.solveRequested = false
+            }
+            top.xxtauto.app.shuake.ShuakeWorkRunner.Decision.PROCEED -> {
+                state.shuake.workProgress = "AI 作答中…"
+                state.solveRequested = true
+                markSolveStage("随课做题：整卷已采集，开始作答")
+                runSolve()
+            }
+        }
+    }
+
+    /**
+     * AI 作答完成（草稿已进 state.drafts）：随课做题据此提交/暂存/回刷课。
+     * 由 [onSolveFinished] 在 workRunner 忙时调用。
+     */
+    /**
+     * **当前是不是「随课做题」场景**（2026-12-17 加）。
+     *
+     * 刷课顺带做的章节测验要「无感」：AI 答完不该把界面抢到「确认答案」页，
+     * 而是留在刷课页继续刷、答案直接交掉。判据是 Runner 有活、或刷课阶段在随课做题。
+     */
+    private fun inShuakeWork(): Boolean {
+        val busy = ::workRunner.isInitialized && workRunner.isBusy
+        return busy || !state.shuake.workNow.isNullOrBlank() || state.shuake.phase == "随课做题"
+    }
+    private fun onWorkSolveFinished() {
+        if (!::workRunner.isInitialized || !workRunner.isBusy) return
+        /**
+         * **一道题都没答出来 → 不交白卷**（2026-12-17 加）。
+         *
+         * 实测：题干被 `font-cxsecret` 混淆时 `triage` 全判「需人工」，
+         * 模型压根没被调用、`drafts` 是空的。这时候真提交就是白交一份 0 分卷，
+         * 既没意义又浪费一次机会 —— 直接跳过，回去继续刷课。
+         */
+        val answerable = state.drafts.count { it.answer.isNotBlank() && it.source == "ai" }
+        if (answerable == 0) {
+            state.addLog("shuake", "warn", "随课做题：这卷一道题都没答出来（题干读不了），跳过不交分")
+            state.solveRequested = false
+            workRunner.settle(skipped = true)
+            return
+        }
+        /**
+         * **答案把握度统计**（2026-12-17 加）。
+         *
+         * 章节测验通常是「只能整卷交一次」的，没有暂存可挑 —— 所以判断只看把握度：
+         * 高把握占比够高就直接交，全部交完在日志里留一条，用户事后在「确认」里也能回看。
+         */
+        val sure = state.drafts.count { it.confidence == "high" }
+        val mid = state.drafts.count { it.confidence == "medium" }
+        val unsure = state.drafts.count { it.confidence == "low" || it.confidence == "unknown" }
+        state.addLog(
+            "shuake", if (unsure > 0) "warn" else "info",
+            "随课做题：${state.drafts.size} 题（高把握 $sure / 一般 $mid / 不确定 $unsure）→ " +
+                if (unsure == 0) "直接交分，不弹确认" else "仍直接交分（这卷没有暂存可挑），交完可在确认页回看",
+        )
+
+        val ws = state.lastWorkState ?: top.xxtauto.app.shuake.ShuakeWorkRunner.WorkState()
+        val real = workRunner.decideSubmit(ws)
+        workSubmitWasReal = real
+        state.shuake.workProgress = if (real) "正式提交中…" else "暂存答案中…"
+        // 走既有提交入口：设置 oneShot 覆盖全局开关，提交后由 onSubmitted 收尾。
+        state.oneShotRealSubmit = real
+        submitCurrentDrafts()
+    }
+
+    /** 做题回来后回章节页、按 2x 恢复自动刷课（R27 §5）。 */
+    private fun reopenCurrentChapterAndResume() {
+        state.onOpenTaskCards?.invoke()
+        // 恢复自动刷课，档位封顶 2x（与 main.ts 的 restoreRate 口径一致）。
+        state.shuake.autoRunning = true
+        state.shuake.autoStartedOnce = true
+        shell.sendCommand("shuakeAuto", "{\"on\":true,\"rate\":2}")
+        shell.sendCommand("shuakeResumeAfterWork", "{}")
+        startShuakePolling()
+    }
+
+    /**
+     * **混淆字体认字**（2026-12-17 新增）。
+     *
+     * 学习通把章节测验的题干汉字替换成假字，靠 `font-cxsecret` 定制字体才显示成真字。
+     * 注入脚本把假字用页面字体画成「带编号的字形图」，这里交给视觉模型逐格念出来，
+     * 拼成 `{"假字":"真字"}` 回给页面 —— 页面再用它把采集到的 HTML 还原成正常题目。
+     *
+     * 每一行对应一个格子：模型偶尔会带编号或标点，这里只取每行第一个汉字（或 `?`）。
+     */
+    private fun ocrCxSecret(imageBase64: String, chars: String) {
+        val n = chars.length
+        val cfg = visionConfig()
+        if (cfg.apiKey.isBlank()) {
+            state.addLog("shuake", "warn", "混淆字体识别：没配可用模型，跳过")
+            sendCxMap(emptyMap())
+            return
+        }
+        val prompt = buildString {
+            append("这张图是一张「字形表」：一共 $n 个格子，每格顶部有红色数字编号 1~$n，")
+            append("编号下面是用某种字体显示的汉字。\n")
+            append("请按编号顺序，把每一格里的汉字读出来。\n")
+            append("要求：每行只输出一个汉字，只输出汉字本身（不要编号、不要标点、不要解释），共 $n 行；")
+            append("实在看不清的格子输出一个英文问号 ?。")
+        }
+        val res = try {
+            llmClient.chat(
+                cfg,
+                listOf(top.xxtauto.app.llm.ChatMessage.userWithImage(prompt, imageBase64, "image/png")),
+                jsonMode = false,
+                maxTokens = 1500,
+            )
+        } catch (e: Throwable) {
+            LlmResult.Err(LlmErrorKind.Network, e.message ?: "调用失败")
+        }
+        if (res is LlmResult.Err) {
+            state.addLog("shuake", "warn", "混淆字体识别失败（${cfg.model}）：${res.message}")
+            sendCxMap(emptyMap())
+            return
+        }
+        val text = (res as LlmResult.Ok).content
+        /** 逐行取第一个「汉字或 ?」。 */
+        var tokens = text.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { line ->
+                val cleaned = line.replace(Regex("^\\s*\\d+\\s*[.、:：)）]?\\s*"), "")
+                val c = cleaned.firstOrNull { it in '\u4e00'..'\u9fff' || it == '?' }
+                c?.toString() ?: ""
+            }
+            .filter { it.isNotEmpty() }
+        /** 行数不对就退一步：整段文字里按顺序取汉字（模型经常一口气写完）。 */
+        if (tokens.size != n) {
+            val flat = text.filter { it in '\u4e00'..'\u9fff' || it == '?' }.map { it.toString() }
+            if (flat.size == n) tokens = flat
+        }
+        if (tokens.size != n) {
+            state.addLog(
+                "shuake",
+                "warn",
+                "混淆字体识别：认出 ${tokens.size} 个字，和 $n 个对不上，本次放弃",
+            )
+            sendCxMap(emptyMap())
+            return
+        }
+        val map = LinkedHashMap<String, String>()
+        for (i in 0 until n) {
+            val t = tokens[i]
+            if (t != "?" && t.isNotEmpty()) map[chars[i].toString()] = t
+        }
+        val sample = map.entries.take(6).joinToString(" ") { "${it.key}→${it.value}" }
+        state.addLog("shuake", "info", "混淆字体识别成功：${map.size}/$n 个字（$sample…）")
+        sendCxMap(map)
+    }
+
+    /** 把「假字→真字」映射回给注入脚本。 */
+    private fun sendCxMap(map: Map<String, String>) {
+        val obj = org.json.JSONObject()
+        val m = org.json.JSONObject()
+        for ((k, v) in map) m.put(k, v)
+        obj.put("map", m)
+        shell.sendCommand("shuakeOcrMap", obj.toString())
+    }
+
+    /** 强制复位随课做题（关开关 / 换课 / 退出登录）。 */
+    private fun workRunnerReset() {
+        if (::workRunner.isInitialized) workRunner.reset()
+        state.lastWorkState = null
+    }
+
     /**
      * 刷课时的状态轮询（读倍速/播放进度，更新 UI）。
      *
@@ -4158,6 +4555,20 @@ eadChaptersFromDom 读活的 DOM。
         shuakePolling = true
         val t = Thread {
             var lastPhase = ""
+            /**
+             * **随课做题卡死看门狗**（2026-12-17 加）。
+             *
+             * 真机实测：测验入口打开的页面如果**一道题都没有**（入口地址只有壳、
+             * 或者被拦成"信息提示"页），采集永远等不到题目 →
+             * `ShuakeWorkRunner.busy` 一直为 true → 之后所有 `shuakeNeedWork`
+             * 都被"随课做题忙，忽略"，刷课也停在那一步不动。
+             *
+             * 所以这里兜一手：进「随课做题」超过 3 分钟、且**一道题都没采到**
+             * （paperTotal 仍是 0）→ 判定这个测验做不了，跳过、回去继续刷课。
+             */
+            var workSince = 0L
+            var lastAdvanceCount = -1
+            var stallSince = System.currentTimeMillis()
             while (shuakePolling) {
                 try {
                     Thread.sleep(2000)
@@ -4167,6 +4578,50 @@ eadChaptersFromDom 读活的 DOM。
                         lastPhase = phase
                         pollLog("刷课轮询心跳：phase=$phase")
                     }
+                    if (phase == "随课做题") {
+                        if (workSince == 0L) workSince = System.currentTimeMillis()
+                        val waited = System.currentTimeMillis() - workSince
+                        if (waited > 180_000L && state.paperTotal == 0) {
+                            workSince = 0L
+                            state.addLog(
+                                "shuake",
+                                "warn",
+                                "随课做题超时：3 分钟一道题都没采到（入口没出题），跳过本次测验继续刷课",
+                            )
+                            workRunner?.settle(skipped = true)
+                        }
+                    } else {
+                        workSince = 0L
+                    }
+                    /**
+                     * **推进停滞看门狗**（2026-12-17 加，修「卡在查看本章有没有测验不动」）。
+                     *
+                     * 真机 21:45–21:58：UI 停在「查看本章有没有测验」「已推进 1 节」，
+                     * 倍速选 2x 但实际 1.0x，日志连续 6 分钟全是 `派发结果：null`
+                     * —— 注入脚本没在这个页面上跑起来，所有命令都石沉大海，
+                     * 而页面上的场景判定又一直认为「任务已完成，跳过」，于是空转。
+                     *
+                     * 兜底：自动刷课开着、阶段是刷课中，但 `autoNextCount` 120 秒没变
+                     * → 主动点一次「下一节」（等同用户手点，不碰任何上报接口）。
+                     */
+                    val autoOn = sk.autoRunning
+                    if (autoOn && phase == "刷课中") {
+                        val cnt = sk.autoNextCount
+                        if (cnt != lastAdvanceCount) {
+                            lastAdvanceCount = cnt
+                            stallSince = System.currentTimeMillis()
+                        } else if (stallSince > 0 && System.currentTimeMillis() - stallSince > 120_000L) {
+                            stallSince = System.currentTimeMillis()
+                            state.addLog(
+                                "shuake", "warn",
+                                "自动刷课 120 秒没推进（疑似注入脚本失联/任务判定卡住）→ 主动点「下一节」",
+                            )
+                            shell.sendCommand("shuakeNext", "{}")
+                        }
+                    } else {
+                        stallSince = System.currentTimeMillis()
+                    }
+
                     if (sk.phase != "刷课中" && sk.phase != "等验证码" &&
                         sk.phase != "拉章节" && sk.phase != "拉课程"
                     ) continue
