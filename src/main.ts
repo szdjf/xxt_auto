@@ -1692,6 +1692,25 @@ sectionDone = true;        action = "文档已完成";
   });
   /** FR-09c：做题回来后的收尾 —— 清掉本节测验去重标记，让宿主按 2x 恢复自动刷课。 */
   registerCommand("shuakeResumeAfterWork", () => {
+    /**
+     * ⚠️ **停在答题页时不能重置标记**（2026-12-17 加，修「做完又重做一遍」）。
+     *
+     * 真机链路：交分成功 → 宿主 `backToShuake` → 因为 `taskCardsInjected=true`
+     * 跳过导航（实际还停在 `doHomeWorkNew`）→ 这里把 `xxt_needWork_sent` 清掉 →
+     * 补注入后页面仍是答题页 → 又判「本节有测验」→ 同一份卷子再采一遍、再答一遍。
+     *
+     * 现在：只有在**已经离开答题页**时才重置；还在答题页就交给宿主导航。
+     */
+    let kind = "";
+    try {
+      kind = probeDocument().pageKind;
+    } catch {
+      /* ignore */
+    }
+    if (kind === "homework-answer") {
+      reportLog("warn", "收尾：还停在答题页，先不重置测验标记（等宿主导航回章节页）");
+      return;
+    }
     (window as unknown as Record<string, unknown>)["xxt_needWork_sent"] = false;
     reportLog("info", "随课做题收尾：已重置本节测验标记，继续刷课");
   });  // ⚠️ 页面导航后自动恢复（注入脚本重新执行时）
@@ -1734,7 +1753,18 @@ sectionDone = true;        action = "文档已完成";
         startAuto(restoreRate);
       } else {        saveAuto(null);      }    }  }
   /** 真正的采集逻辑。 */
-  async function runCollect(answerUrl: string, expectedCount: number | null): Promise<void> {    try {      reportLog("info", `开始采集整卷：${answerUrl.slice(0, 120)}`);      saveAnswerUrl(answerUrl);      indexByQid.clear();
+  async function runCollect(answerUrl: string, expectedCount: number | null): Promise<void> {    try {
+      /**
+       * **先清掉挂起的采集请求**（2026-12-17 加，修「同一份卷子被采两遍」）。
+       *
+       * `pendingCollect` 只在「收到 collectPaper 但当前还不是答题页」时被赋值，
+       * 从来没人清过 —— 一旦留下脏值，之后每次页面重载 / 补注入触发 probe，
+       * 只要 `pageKind === "homework-answer"` 就会再跑一次 `runCollect`。
+       * 真机表现：1.2 交分成功（22:57:35）后 22:59:05 又把同一卷采了一遍。
+       */
+      pendingCollect.value = null;
+      savePending(null);
+      reportLog("info", `开始采集整卷：${answerUrl.slice(0, 120)}`);      saveAnswerUrl(answerUrl);      indexByQid.clear();
       /**
        * **先还原混淆字体**（2026-12-17 加）：章节测验题干被 `font-cxsecret`
        * 换成假字，不还原 AI 只能读乱码、一题都答不出来。
