@@ -153,10 +153,38 @@ function parseChoiceOptions(container: Element): Array<{ value: string; label: s
    * 这种页面**没有 `orichoice`**，老解析拿到 0 个选项 → triage 判「没有选项 → 人工」。
    */
   if (out.length === 0) {
-    container.querySelectorAll<HTMLElement>("ul.Zy_ulTop > li").forEach((li) => {
-      const key = (li.querySelector(".num_option")?.getAttribute("data") ?? "").trim();
-      const txt = textOf(li.querySelector("a.after") ?? li.querySelector(".after"));
-      if (key && txt) out.push({ value: key, label: txt.replace(/已选择$/, "").trim() });
+    /**
+     * **兜底也要认 `li[qid]`**（2026-12-17 加）。
+     *
+     * 真机马原 1.1 章测：3 题里偏偏有 1 题解析到 0 个选项 → 整题被判「需人工」，
+     * 整卷只交 2 题（`可自动 2 / 需人工 1（single×1）`）。
+     * 这类页面的选项文本有两个来源，缺一个就会掉：
+     *  - `a.fl.after` 的正文（首选）
+     *  - `li[aria-label="A 否认人的意识存在的自然唯物主义选择"]`（`a` 为空时唯一来源）
+     * 所以：先按 `ul.Zy_ulTop > li`，没命中再按 `li[qid]`，文本取不到就从 aria-label 剥。
+     */
+    let lis = Array.from(container.querySelectorAll<HTMLElement>("ul.Zy_ulTop > li"));
+    if (lis.length === 0) lis = Array.from(container.querySelectorAll<HTMLElement>("li[qid]"));
+    lis.forEach((li) => {
+      /**
+       * **多选题的序号 span 叫 `.num_option_dx`**（2026-12-17 真机实测）。
+       *
+       * 单选：`<span class="num_option choice405981313" data="A">`
+       * 多选：`<span class="num_option_dx choice405981314" data="A">`
+       *
+       * 只认 `.num_option` 时多选题**整题 0 选项** → triage 判「没解析到选项 → 需人工」，
+       * 整卷 3 题只能交 2 题（日志：`分流明细 qid=405981314 type=multiple 选项=0 → manual`）。
+       */
+      const key = (
+        li.querySelector(".num_option, .num_option_dx")?.getAttribute("data") ?? ""
+      ).trim();
+      let txt = textOf(li.querySelector("a.after") ?? li.querySelector(".after"));
+      /** aria-label 形如「A 是各种物质形态的共性选择」→ 去掉字母和尾字。 */
+      const aria = (li.getAttribute("aria-label") ?? "").trim();
+      if (!txt && aria) txt = aria.replace(/^[A-Za-z][\s.、:：]*/, "").replace(/选择$/, "").trim();
+      /** 序号拿不到时，从 aria-label 的首字母兜底（A/B/C/D）。 */
+      const letter = key || (aria.match(/^([A-Za-z])/) ?? [])[1] || "";
+      if (letter && txt) out.push({ value: letter.toUpperCase(), label: txt.replace(/已选择$/, "").trim() });
     });
   }
   return out;
@@ -334,6 +362,14 @@ export function parseAnswerPage(
     if (exists.length > 0) answerFields = exists;
   } else if (fieldExists(doc, `answers${qid}`)) {
     answerFields = [`answers${qid}`];
+  } else if (container.querySelector('li[qtype="1"]') && fieldExists(doc, `answercheck${qid}`)) {
+    /**
+     * **多选题的答案域叫 `answercheck{qid}`**（2026-12-17 真机实测）。
+     *
+     * 选项 span 上挂着 `name="answercheck405981314"`，而 `answer{qid}` 是另一份空域。
+     * 之前只认 `answer{qid}` → 多选题答案写错地方，服务端自然不给分。
+     */
+    answerFields = [`answercheck${qid}`];
   } else {
     answerFields = [`answer${qid}`];
   }

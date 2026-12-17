@@ -145,8 +145,20 @@ export function triage(q: RawQuestion): TriageResult {
   if (q.hasImage) {
     /**
      * 走到这里说明：有图但**没拿到图片 URL**（`stemImages` 空）。
-     * 视觉模型看不到图 → 只能人工。这是唯一该判 manual 的图片情况。
+     *
+     * **2026-12-17 放宽**（用户：「不要让我人工做，你直接做了」）：
+     * 原来这里一律判人工。但实测「题干有文字（≥8 字）+ 选项齐全」的选择题，
+     * 那张图九成是配图/装饰/教材截图，**文本本身已经够模型作答**；
+     * 一律踢成人工会让整卷只交一部分、任务点分数拿不满。
+     *
+     * 现在：文本够 + 选项够 → 照样 auto（模型按文本答）；
+     * 文本稀薄（<8 字）才判人工 —— 那种情况图就是全部信息，猜没有意义。
      */
+    const stemEnough = (q.stem ?? "").trim().length >= 8;
+    const optsEnough = (q.options?.length ?? 0) >= 2;
+    if (choiceLike && stemEnough && optsEnough) {
+      return { qid: q.qid, type, verdict: "auto" };
+    }
     return {
       qid: q.qid, type, verdict: "manual",
       reason: "题干有图但没取到图片地址",
