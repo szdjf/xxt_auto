@@ -89,6 +89,9 @@ class ShuakeWorkRunner(
     /** 本次已跳过/失败过的 key → 避免同一节重试超过 1 次（R27 §5）。 */
     private val attemptedOnce = mutableSetOf<String>()
 
+    /** 已经下发过采集的测验 key（防同一份卷子被重复采集）。 */
+    private var collectIssuedFor: String? = null
+
     /**
      * 取「同一份测验」的稳定 key（2026-12-17 加，修「交完又重做一遍」）。
      *
@@ -158,6 +161,26 @@ class ShuakeWorkRunner(
 
     fun onWorkPageReady(): Decision {
         val key = currentKey ?: return Decision.SKIP
+        /**
+         * **同一份测验只下发一次采集**（2026-12-17 加，修「一份卷子采四遍」）。
+         *
+         * 真机日志（1.3 联系和发展的普遍性）：
+         * ```
+         * 23:26:12 开始采集整卷
+         * 23:26:16 开始采集整卷
+         * 23:26:20 开始采集整卷
+         * 23:26:23 开始采集整卷
+         * 23:26:47 正式提交：success!
+         * ```
+         * 答题页每次 `onPageFinished` / 补注入都会回到这里，宿主又发一次 `collectPaper`。
+         * 采集本身要跑混淆字 OCR（两次视觉模型调用），重复跑纯属浪费额度、拖慢做题。
+         * 一份卷子采一次就够，后面的就绪回调直接忽略。
+         */
+        if (collectIssuedFor == key) {
+            actions.log("shuake", "debug", "本节测验已下发过采集，忽略重复就绪回调")
+            return Decision.SKIP
+        }
+        collectIssuedFor = key
         val st = actions.checkWorkState()
         return when {
             st.isTimed -> {
@@ -211,6 +234,7 @@ class ShuakeWorkRunner(
     /** 强制复位（退出登录 / 换课 / 停止自动刷课时调用）。 */
     fun reset() {
         currentKey = null
+        collectIssuedFor = null
         attemptedOnce.clear()
         busy.set(false)
     }

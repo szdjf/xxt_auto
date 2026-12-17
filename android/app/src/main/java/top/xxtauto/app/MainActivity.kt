@@ -4498,6 +4498,20 @@ eadChaptersFromDom 读活的 DOM。
 
     /** 做题回来后回章节页、按 2x 恢复自动刷课（R27 §5）。 */
     private fun reopenCurrentChapterAndResume() {
+        /**
+         * ⚠️ **必须真的离开答题页**（2026-12-17 加，修「做完又重做一遍」）。
+         *
+         * 原来这里直接 `onOpenTaskCards` —— 而它看到 `shell.taskCardsInjected` 为真
+         * 就跳过导航（那条标记是给「切新章节」用的，那时页面确实是注入好的章节页）。
+         * 但做题收尾时页面还停在 `doHomeWorkNew` 答题页，跳过导航等于**把人留在卷子上**：
+         * 注入脚本随后又在答题页跑 autoTick，把同一份测验再判成"待做"，反复做题。
+         *
+         * 真机证据（22:57:35 交分成功后）：
+         * `任务卡已通过原生注入渲染，跳过二次导航` → 22:59:05 同一卷又被采集。
+         *
+         * 现在收尾先把标记清掉，让 `onOpenTaskCards` 走真正的导航回到章节任务页。
+         */
+        shell.resetTaskCardsInjected()
         state.onOpenTaskCards?.invoke()
         // 恢复自动刷课，档位封顶 2x（与 main.ts 的 restoreRate 口径一致）。
         state.shuake.autoRunning = true
