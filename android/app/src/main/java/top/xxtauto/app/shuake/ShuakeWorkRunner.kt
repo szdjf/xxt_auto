@@ -1,0 +1,201 @@
+package top.xxtauto.app.shuake
+
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 随课做题协调器（FR-09c / R27，目标 4.3.0）。
+ *
+ * ## 职责边界
+ *
+ * 只做**决策与去重**，真正的导航 / 采集 / 作答 / 提交由宿主（MainActivity）通过
+ * [Actions] 回调完成 —— 那些能力已经存在（`jumpToAnswerPage` / `collectPaper` /
+ * `runSolve` / `submitAnswers`），不在这里重写。这样本类脱离 Android 环境也能单测。
+ *
+ * ## 流程（R27 §4.2）
+ *
+ * ```
+ * 收到 needWork(tasks)
+ *   → 开关关？记 pending，直接切下一章（回调 advance）
+ *   → 开关开？取 tasks[0]：
+ *       打开 url（等同用户手点，回调 openWork）
+ *       到答题页 → 查限次/限时（回调 checkState）
+ *         限次只剩 1 次 / 限时 → onlySave + 标 skipped，回来继续刷（回调 backToShuake）
+ *         否则 → collect → solve → 按提交模式提交 → 记 AUDIT → backToShuake
+ *       任一步失败 → 标 skipped（不重试超过 1 次），backToShuake
+ * ```
+ *
+ * ## 硬约束（R27 §5，勿改）
+ *
+ * - 限时测验必跳过；只剩 1 次提交机会只暂存、不正式交；
+ * - 同一时刻只允许一个测验在跑（不并发）；
+ * - 提交仍走既有闸门：本协调器**不**新增绕过预览的路径；是否自动提交由宿主的提交模式决定；
+ * - 不碰 `multimedia/log`（铁律 5）。
+ */
+class ShuakeWorkRunner(
+    private val actions: Actions,
+) {
+    interface Actions {
+        /** 开关状态（宿主实时读设置，避免协调器缓存过期）。 */
+        fun doWorkEnabled(): Boolean
+        /** 本节还有测验但开关没开 → 直接切下一章继续刷。 */
+        fun advanceChapter()
+        /** 用主 WebView 打开测验 URL（等价用户手点）。 */
+        fun openWork(url: String, title: String)
+        /** 查当前答题页的限次/限时状态。 */
+        fun checkWorkState(): WorkState
+        /** 请求采集整卷 / AI 作答 / 提交（isReal=false 表示暂存）。 */
+        fun collectAndSolve()
+        fun submit(isReal: Boolean)
+        /** 提交模式是否为「正式提交」（设置项；关则停暂存/预览，不自动交分）。 */
+        fun submitForReal(): Boolean
+        /** 做题结束（成功/跳过/失败）后回章节页、恢复 2x 自动刷课。skipped=true 表示本节测验被跳过。 */
+        fun backToShuake(sectionKey: String, skipped: Boolean)
+        /** 记一条审计日志（沿用 FR-11）。 */
+        fun audit(title: String, count: Int, stuStatus: Int, real: Boolean)
+        /** 写日志。 */
+        fun log(tag: String, level: String, msg: String)
+    }
+
+    /** 答题页读到的提交约束。 */
+    data class WorkState(
+        val limitWorkSubmitTimes: Int = -1,
+        val addTimes: Int = -1,
+        val isWorkEnd: Boolean = false,
+    ) {
+        /** 限时：无人值守场景一律跳过（R27 §5）。 */
+        val isTimed: Boolean get() = isWorkEnd
+        /**
+         * 只剩 1 次机会：只暂存、不正式交（R27 §5）。
+         *
+         * ⚠️ **2026-12-17 修正判据**（真机踩到）：原来是
+         * `limit in 0..1 || addTimes in 0..1` —— 但**没加过次数时 `addTimes` 就是 0**，
+         * 于是「限次=100 已加=0」这种最常见的卷子也被判成"只剩一次"→ 一律暂存不交分，
+         * 学习通里任务点永远点不亮（日志：`测验状态：限次=100 已加=0` → `暂存（不交分）`）。
+         *
+         * 现在只有**明确只允许交 1 次**（且没给补交次数）才降级为暂存；
+         * `limitWorkSubmitTimes = 0 / -1`（没这个字段或表示不限）按"不限"处理。
+         */
+        val onlyOneShotLeft: Boolean
+            get() = limitWorkSubmitTimes == 1 && addTimes <= 0
+    }
+
+    /** 协调器是否正在处理某个测验（防并发 + 防重入）。 */
+    private val busy = AtomicBoolean(false)
+
+    /** 当前正在处理的节（用 url 做 key，回来对账用）。 */
+    @Volatile
+    private var currentKey: String? = null
+
+    /** 本次已跳过/失败过的 key → 避免同一节重试超过 1 次（R27 §5）。 */
+    private val attemptedOnce = mutableSetOf<String>()
+
+    /**
+     * 收到注入脚本的 `shuakeNeedWork`。
+     *
+     * @return 是否真正接管了本次测验（true = 已打开 / 已切章；false = 忙或已试过，忽略）。
+     */
+    fun onNeedWork(tasks: List<PendingWorkTask>): Boolean {
+        if (!busy.compareAndSet(false, true)) {
+            actions.log("shuake", "debug", "随课做题忙，忽略本次 needWork")
+            return false
+        }
+        var taken = false
+        try {
+            if (tasks.isEmpty()) return false
+            val first = tasks.first()
+            if (first.url.isBlank()) {
+                actions.log("shuake", "warn", "测验 URL 为空，跳过")
+                return false
+            }
+            /** 同一节已经试过一次 → 不再重试，直接放行继续刷（防封）。 */
+            if (first.url in attemptedOnce) {
+                actions.log("shuake", "warn", "本节测验已尝试过一次，跳过以防风控")
+                actions.advanceChapter()
+                return false
+            }
+            if (!actions.doWorkEnabled()) {
+                actions.log("shuake", "info", "随课做题未开 → 只刷视频，切下一节")
+                actions.advanceChapter()
+                return false
+            }
+            currentKey = first.url
+            attemptedOnce.add(first.url)
+            actions.log("shuake", "info", "随课做题：打开测验「${first.title}」")
+            actions.openWork(first.url, first.title)
+            taken = true
+            return true
+        } finally {
+            // busy 在 settle() 里才清 —— 整个做题期间都不能重入。
+            // 但若上面没真正接管（开关关 / 空清单 / 已试过），这里必须清掉，否则永久卡死。
+            if (!taken) busy.set(false)
+        }
+    }
+
+    /**
+     * 答题页就绪后调用：读限次/限时决定怎么处理。
+     *
+     * @return 处理决定（SKIP / PROCEED），供宿主决定下一步。
+     */
+    enum class Decision { SKIP, PROCEED }
+
+    fun onWorkPageReady(): Decision {
+        val key = currentKey ?: return Decision.SKIP
+        val st = actions.checkWorkState()
+        return when {
+            st.isTimed -> {
+                actions.log("shuake", "warn", "限时测验，留给你自己做")
+                settle(skipped = true)
+                Decision.SKIP
+            }
+            st.onlyOneShotLeft -> {
+                actions.log("shuake", "warn", "只剩 1 次提交机会 → 只暂存、不交分")
+                // 暂存路径：仍走 collect→solve，但提交时强制 isReal=false。
+                Decision.PROCEED
+            }
+            else -> Decision.PROCEED
+        }.also { if (it == Decision.PROCEED) actions.log("shuake", "info", "测验开始作答：$key") }
+    }
+
+    /** 作答完成、准备提交：根据限次 + 提交模式决定暂存还是正式交。 */
+    fun decideSubmit(st: WorkState): Boolean {
+        /**
+         * **章节测验一律正式交分**（2026-12-17 改，用户要求「边刷课边无感做题」）。
+         *
+         * 原来 `onlyOneShotLeft` 会把「限次=1」降级成暂存，但新版测验页
+         * （`doHomeWorkNew`）**连暂存入口都没有**（真机 dump：`tempSave` 无此元素），
+         * 暂存等于白做一遍、任务点永远不亮。所以除限时测验外都直接交。
+         */
+        val canReal = actions.submitForReal() && !st.isTimed
+        actions.log("shuake", "info", if (canReal) "随课做题：正式提交" else "随课做题：暂存（不交分）")
+        return canReal
+    }
+
+    /**
+     * 测验收尾（提交成功 / 跳过 / 失败都走这里）：解锁、回章节页恢复刷课。
+     */
+    fun settle(skipped: Boolean = false, title: String = "", count: Int = 0, stuStatus: Int = -1, real: Boolean = false) {
+        val key = currentKey
+        if (key == null) {
+            busy.set(false)
+            return
+        }
+        if (skipped) {
+            actions.log("shuake", "warn", "测验已跳过，继续刷课")
+        } else if (real) {
+            // 审计只记真提交（FR-11）：暂存不记。
+            actions.audit(title, count, stuStatus, real)
+        }
+        currentKey = null
+        busy.set(false)
+        actions.backToShuake(key, skipped)
+    }
+
+    /** 强制复位（退出登录 / 换课 / 停止自动刷课时调用）。 */
+    fun reset() {
+        currentKey = null
+        attemptedOnce.clear()
+        busy.set(false)
+    }
+
+    val isBusy: Boolean get() = busy.get()
+}

@@ -1,0 +1,1800 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+	<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+	<title></title>
+	<link rel="stylesheet" type="text/css" href="/mooc2-ans/css/coursedata/common.css?v=2023-0908-1500"/>
+	<link rel="stylesheet" type="text/css" href="/mooc2-ans/css/coursedata/pop.css?v=2025-0527-1459"/>
+	<link rel="stylesheet" type="text/css" href="/mooc2-ans/css/courselist/q_chapter_icon.css"/>
+	<link rel="stylesheet" type="text/css" href="/mooc2-ans/css/courselist/q_chapter.css?v=2026-0828-1200"/>
+	<style>
+        .fanya4-embedded-chapter body { background: transparent; }
+        *{outline: none}
+	    .chapter_item{cursor: pointer}
+	    .dataSearch{ width:200px; height:36px; border-radius:40px;position:relative;}
+        .dataSearch_input{ width:122px; height:34px;font-size:14px; color:#131B26;  border:1px solid #D5D7D9;background:none;position:absolute;left:0;top:0;z-index:2;padding:0 62px 0 14px; border-radius:40px;font-family:microsoft Yahei;}
+        .dataSearch_input:hover,.dataSearch:hover .dataSearch_input{border:1px solid #3a8bff;}
+        .dataSearch_input:focus{outline:none;border:1px solid #3a8bff;}
+        .dataSearch_bnt{ width:16px; height:16px;background:url(/mooc2-ans/images/knowledgepoints/ico-search.png) no-repeat 0 0; background-size:16px auto; border:0 none; cursor:pointer;position:absolute;right:14px;top:50%;margin-top:-8px;z-index:3;outline:none; overflow:hidden;}
+        .dataSearch_input:hover+.dataSearch_bnt,.dataSearch_input:focus+.dataSearch_bnt,.dataSearch:hover .dataSearch_bnt{background-position:0 -20px; background-size:16px auto;}
+        .dataSearch_dele{ width:14px; height:14px; background:url(/mooc2-ans/images/search_dele.png) no-repeat center/14px; display:block; position:absolute; right:40px; top:50%; margin-top:-7px; display:none; z-index:3;}
+        @supports (caret-color:#3a8bff) {
+            .dataSearch_input{
+                color:#131B26;
+                caret-color:#3a8bff;
+            }
+        }
+        .breadcrumb_a {
+             color: #3A8BFF;
+             display: block;
+             max-width: 100px;
+             overflow: hidden;
+             white-space: nowrap;
+             text-overflow: ellipsis;
+         }
+         .NoResult{
+             padding: 325px 0;
+             line-height: 20px;
+             font-size: 14px;
+             color: #8A8B99;
+             text-align: center;
+          }
+        .nodata {
+            text-align: center;
+            min-height: calc(100vh - 220px);
+            line-height: calc(100vh - 220px);
+            font-size: 14px;
+            color: #A8A8B3;
+            user-select: none;
+        }
+        .dataSearch_chapter_searchName{color: #3A8BFF;}
+
+        .catalog_tishi240>.bntHoverTips{ margin-left:-30px;}
+        .catalog_tishi240>.bntHoverTips i{ left:30px;}
+        .catalog_tishi320>.bntHoverTips{ margin-left:-30px;}
+        .catalog_tishi320>.bntHoverTips i{ left:30px;}
+        /*无障碍元素隐藏*/
+        .element-invisible-hidden {
+            position: absolute !important;
+            clip: rect(1px 1px 1px 1px); /* IE6, IE7 */
+            clip: rect(1px, 1px, 1px, 1px);
+        }
+        .popDiv{top:50%;transform:translate(-50%,-50%)}
+        .catalog_tishi273>.bntHoverTips{width:241px;padding:0 16px;left:50%;margin-left:-120px;opacity:0;visibility:hidden;-webkit-transition:opacity .1s .1s,visibility .1s .1s;-moz-transition:opacity .1s .1s,visibility .1s .1s;-ms-transition:opacity .1s .1s,visibility .1s .1s;-o-transition:opacity .1s .1s,visibility .1s .1s;transition:opacity .1s .1s,visibility .1s .1s}
+        .catalog_tishi273:hover>.bntHoverTips{display:block;opacity:1;visibility:visible;-webkit-transition:opacity .3s 1s,visibility .3s .3s;-moz-transition:opacity .3s 1s,visibility .3s .3s;-ms-transition:opacity .3s 1s,visibility .3s .3s;-o-transition:opacity .3s 1s,visibility .3s .3s;transition:opacity .3s 1s,visibility .3s .3s}
+        .xs_table .catalog_task .icon-chuangguan.catalog_tishi273>.bntHoverTips,.xs_table .catalog_task .icon-dingshi>.bntHoverTips{height:54px;line-height:17px;top:-65px;text-align:left}
+        .xs_table .catalog_task .icon-chuangguan.catalog_tishi273 .bntHoverTips i,.xs_table .catalog_task .icon-dingshi .bntHoverTips i{top:54px;left:60px}
+        .xs_table .catalog_task .icon-chuangguan.catalog_tishi273 .bntHoverTips em,.xs_table .catalog_task .icon-dingshi .bntHoverTips em{display: inline-block;margin-top:10px;letter-spacing: 0.3px;}
+		.stuStudyProgress{margin-left:30px;}
+		.stuStudyProgress_btn{height:32px;padding:0 14px;border:0;border-radius:16px;background:#3A8BFF;color:#fff;font-size:14px;line-height:32px;cursor:pointer;}
+		.stuStudyProgress_btn img{width:16px;height:16px;margin-right:5px;vertical-align:-3px;}
+		.stuStudyProgress_btn_complete{background:#F0F1F2;color:#A8A8B3;cursor:default;}
+		.stuLastStudy{display:inline-flex;height:22px;margin-left:8px;padding:2px 8px;box-sizing:border-box;align-items:center;gap:3px;border-radius:4px;background:#E6F4FF;color:#3A8BFF;font-size:12px;line-height:18px;vertical-align:middle;}
+		.stuLastStudy img{width:12px;height:12px;}
+		.chapter_toggle_all{position:absolute;right:0;top:0;color:#7B9CC9;font-size:14px;cursor:pointer;}
+		.chapter_toggle_all img{width:11px;height:10px;margin-right:4px;vertical-align:0;transition:transform .2s;}
+		.chapter_toggle_all.is-collapsed img{transform:rotate(180deg);}
+	</style>
+    <script>
+        if (window.self !== window.top && new URLSearchParams(window.location.search).get('fanya4Chapter') === '1') {
+            document.documentElement.classList.add('fanya4-embedded-chapter');
+        }
+    </script>
+</head>
+<body >
+    <div class="fanyaChapter" id="fanyaChapter">
+<input type="hidden" value="484499915" class="cpi" id="cpi"/>
+<input type="hidden" id="bulletFormat" value=""/>
+<input type="hidden" id="courseId" value="265974101"/>
+<input type="hidden" id="clazzId" value="151632589"/>
+<input type="hidden" id="enc" value="e1f328376076dc17a713aaf0f825ff37"/>
+<input type="hidden" id="catalog" value="目录"/>
+<div class="fanyaChapterWhite">
+    <div class="chapter_head clearfix">
+
+            <h2 class="xs_head_name fl" tabindex="0"><i class="catalog_points_yi fl"></i>
+
+已完成任务点: <span style="color:#00B368">1</span>/109
+                <div class="catalog_jindu">
+                    <div class="catalog_ressbar"><div class="catalog_ressbar_width" style="width:0%"></div></div>
+                </div>
+            </h2>
+        <div class="dataSearch fr" style="margin-left: 30px;">
+            <div class="fl DySeleft">
+                    <a class="dataSearch_dele" href="javascript:" style="display: none;"></a>
+                                <input type="text" id="searchChapterListByName" name="searchChapterListByName" value="" class="dataSearch_input fl" placeholder="搜索" style="width:122px;padding:0 62px 0 14px;"/>
+                <input type="button" onclick="searchChapterListByName()" value="" class="dataSearch_bnt fl" style="top:18px" aria-label="搜索"/>
+            </div>
+        </div>
+
+    </div>
+    <div class="chapter_body xs_table">
+        <div class="chapter_th">
+            <span class="chapter_th_mulu"><div class="inputCheck fl"><input type="checkbox" name="checkbox" value="" /></div><div id="chapterMsg" style="display: inline;">目录</div></span>
+            <span class="chapter_th_renwu">状态</span>
+                <a class="chapter_toggle_all" href="javascript:void(0);" data-collapse-text="收起全部章节" data-expand-text="展开全部章节"><img src="/mooc2-ans/images/courselist/Union.png" alt=""/><span>收起全部章节</span></a>
+        </div>
+        <input type="hidden" value="-1" id="countListSearchChapter"/>
+        <div class="chapter_td">
+            <div class="chapter_verticalLine"></div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">1</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="导论">
+                                                                                        导论 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251234"
+                                                         onclick="toOld('265974101', '1216251234', '151632589',0)"
+                                                         href="javascript:;" title="导论1 什么是马克思主义"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251234"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251234"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">1.1</span> 导论1 什么是马克思主义 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251236"
+                                                         onclick="toOld('265974101', '1216251236', '151632589',0)"
+                                                         href="javascript:;" title="导论2 马克思主义的创立与发展"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251236"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251236"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">1.2</span> 导论2 马克思主义的创立与发展 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251238"
+                                                         onclick="toOld('265974101', '1216251238', '151632589',0)"
+                                                         href="javascript:;" title="导论3 马克思主义的鲜明特征和当代价值"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251238"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251238"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">1.3</span> 导论3 马克思主义的鲜明特征和当代价值 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">2</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="第一章 世界的物质性及发展规律">
+                                                                                        第一章 世界的物质性及发展规律 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251240"
+                                                         onclick="toOld('265974101', '1216251240', '151632589',0)"
+                                                         href="javascript:;" title="1.1 物质及其存在方式"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251240"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251240"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.1</span> 1.1 物质及其存在方式 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251243"
+                                                         onclick="toOld('265974101', '1216251243', '151632589',0)"
+                                                         href="javascript:;" title="1.2 世界的多样性统一于物质"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251243"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251243"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.2</span> 1.2 世界的多样性统一于物质 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251245"
+                                                         onclick="toOld('265974101', '1216251245', '151632589',0)"
+                                                         href="javascript:;" title="1.3 联系和发展的普遍性"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251245"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251245"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.3</span> 1.3 联系和发展的普遍性 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251247"
+                                                         onclick="toOld('265974101', '1216251247', '151632589',0)"
+                                                         href="javascript:;" title="1.4 对立统一规律是事物发展的根本规律"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251247"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251247"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.4</span> 1.4 对立统一规律是事物发展的根本规律 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251249"
+                                                         onclick="toOld('265974101', '1216251249', '151632589',0)"
+                                                         href="javascript:;" title="1.5 量变质变规律和否定之否定规律"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251249"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251249"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.5</span> 1.5 量变质变规律和否定之否定规律 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251250"
+                                                         onclick="toOld('265974101', '1216251250', '151632589',0)"
+                                                         href="javascript:;" title="1.6 联系和发展的基本环节"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251250"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251250"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.6</span> 1.6 联系和发展的基本环节 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251252"
+                                                         onclick="toOld('265974101', '1216251252', '151632589',0)"
+                                                         href="javascript:;" title="1.7 唯物辩证法是认识世界和改造世界的根本方法"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251252"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251252"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.7</span> 1.7 唯物辩证法是认识世界和改造世界的根本方法 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">3</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="第二章 实践与认识及其发展规律">
+                                                                                        第二章 实践与认识及其发展规律 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251254"
+                                                         onclick="toOld('265974101', '1216251254', '151632589',0)"
+                                                         href="javascript:;" title="2.1 科学的实践观及其意义"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251254"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251254"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.1</span> 2.1 科学的实践观及其意义 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251255"
+                                                         onclick="toOld('265974101', '1216251255', '151632589',0)"
+                                                         href="javascript:;" title="2.2 实践的本质和认识的本质"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251255"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251255"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.2</span> 2.2 实践的本质和认识的本质 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251257"
+                                                         onclick="toOld('265974101', '1216251257', '151632589',0)"
+                                                         href="javascript:;" title="2.3 实践与认识的辩证运动及其规律"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251257"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251257"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.3</span> 2.3 实践与认识的辩证运动及其规律 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251259"
+                                                         onclick="toOld('265974101', '1216251259', '151632589',0)"
+                                                         href="javascript:;" title="2.4 真理的客观性、绝对性、相对性"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251259"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251259"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.4</span> 2.4 真理的客观性、绝对性、相对性 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251261"
+                                                         onclick="toOld('265974101', '1216251261', '151632589',0)"
+                                                         href="javascript:;" title="2.5 实践是检验真理的唯一标准"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251261"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251261"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.5</span> 2.5 实践是检验真理的唯一标准 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251264"
+                                                         onclick="toOld('265974101', '1216251264', '151632589',0)"
+                                                         href="javascript:;" title="2.6 真理与价值的辩证统一"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251264"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251264"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.6</span> 2.6 真理与价值的辩证统一 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251266"
+                                                         onclick="toOld('265974101', '1216251266', '151632589',0)"
+                                                         href="javascript:;" title="2.7 认识世界和改造世界"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251266"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251266"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.7</span> 2.7 认识世界和改造世界 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">4</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="第三章 人类社会及其发展规律">
+                                                                                        第三章 人类社会及其发展规律 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251267"
+                                                         onclick="toOld('265974101', '1216251267', '151632589',0)"
+                                                         href="javascript:;" title="3.1 社会存在与社会意识的辩证关系"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251267"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251267"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.1</span> 3.1 社会存在与社会意识的辩证关系 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251269"
+                                                         onclick="toOld('265974101', '1216251269', '151632589',0)"
+                                                         href="javascript:;" title="3.2 社会基本矛盾及其运动规律"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251269"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251269"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.2</span> 3.2 社会基本矛盾及其运动规律 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251271"
+                                                         onclick="toOld('265974101', '1216251271', '151632589',0)"
+                                                         href="javascript:;" title="3.3 世界历史的形成发展过程"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251271"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251271"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.3</span> 3.3 世界历史的形成发展过程 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251273"
+                                                         onclick="toOld('265974101', '1216251273', '151632589',0)"
+                                                         href="javascript:;" title="3.4 社会基本矛盾是历史发展的根本动力"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251273"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251273"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.4</span> 3.4 社会基本矛盾是历史发展的根本动力 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251275"
+                                                         onclick="toOld('265974101', '1216251275', '151632589',0)"
+                                                         href="javascript:;" title="3.5 社会历史发展的其他动力"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251275"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251275"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.5</span> 3.5 社会历史发展的其他动力 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251277"
+                                                         onclick="toOld('265974101', '1216251277', '151632589',0)"
+                                                         href="javascript:;" title="3.6 人民群众是历史的创造者"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251277"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251277"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.6</span> 3.6 人民群众是历史的创造者 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251279"
+                                                         onclick="toOld('265974101', '1216251279', '151632589',0)"
+                                                         href="javascript:;" title="3.7 文明及其多样性"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251279"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251279"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.7</span> 3.7 文明及其多样性 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251281"
+                                                         onclick="toOld('265974101', '1216251281', '151632589',0)"
+                                                         href="javascript:;" title="3.8 群众、阶级、政党、领袖的关系"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251281"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251281"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.8</span> 3.8 群众、阶级、政党、领袖的关系 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">5</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="第四章 资本主义的本质及规律 ">
+                                                                                        第四章 资本主义的本质及规律  </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251283"
+                                                         onclick="toOld('265974101', '1216251283', '151632589',0)"
+                                                         href="javascript:;" title="4.1 商品经济的形成和发展"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251283"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251283"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.1</span> 4.1 商品经济的形成和发展 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251287"
+                                                         onclick="toOld('265974101', '1216251287', '151632589',0)"
+                                                         href="javascript:;" title="4.2 价值规律及其作用"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251287"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251287"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.2</span> 4.2 价值规律及其作用 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251290"
+                                                         onclick="toOld('265974101', '1216251290', '151632589',0)"
+                                                         href="javascript:;" title="4.3 以私有制为基础的商品经济的基本矛盾"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251290"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251290"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.3</span> 4.3 以私有制为基础的商品经济的基本矛盾 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251291"
+                                                         onclick="toOld('265974101', '1216251291', '151632589',0)"
+                                                         href="javascript:;" title="4.4 深刻认识马克思劳动价值论的当代价值"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251291"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251291"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.4</span> 4.4 深刻认识马克思劳动价值论的当代价值 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251294"
+                                                         onclick="toOld('265974101', '1216251294', '151632589',0)"
+                                                         href="javascript:;" title="4.5 资本主义经济制度的产生"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251294"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251294"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.5</span> 4.5 资本主义经济制度的产生 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251295"
+                                                         onclick="toOld('265974101', '1216251295', '151632589',0)"
+                                                         href="javascript:;" title="4.6 劳动力成为商品与货币转化为资本"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251295"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251295"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.6</span> 4.6 劳动力成为商品与货币转化为资本 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251297"
+                                                         onclick="toOld('265974101', '1216251297', '151632589',0)"
+                                                         href="javascript:;" title="4.7 剩余价值生产及其两种基本方法"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251297"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251297"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.7</span> 4.7 剩余价值生产及其两种基本方法 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251298"
+                                                         onclick="toOld('265974101', '1216251298', '151632589',0)"
+                                                         href="javascript:;" title="4.8 资本积累"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251298"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251298"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.8</span> 4.8 资本积累 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251300"
+                                                         onclick="toOld('265974101', '1216251300', '151632589',0)"
+                                                         href="javascript:;" title="4.9 资本的循环周转与再生产"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251300"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251300"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.9</span> 4.9 资本的循环周转与再生产 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251301"
+                                                         onclick="toOld('265974101', '1216251301', '151632589',0)"
+                                                         href="javascript:;" title="4.10 工资与剩余价值的分配"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251301"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251301"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.10</span> 4.10 工资与剩余价值的分配 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251303"
+                                                         onclick="toOld('265974101', '1216251303', '151632589',0)"
+                                                         href="javascript:;" title="4.11 资本主义的基本矛盾与经济危机"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251303"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251303"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.11</span> 4.11 资本主义的基本矛盾与经济危机 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251304"
+                                                         onclick="toOld('265974101', '1216251304', '151632589',0)"
+                                                         href="javascript:;" title="4.12 资本主义政治制度和意识形态"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251304"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251304"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.12</span> 4.12 资本主义政治制度和意识形态 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">6</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="第五章 资本主义的发展及其趋势">
+                                                                                        第五章 资本主义的发展及其趋势 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251307"
+                                                         onclick="toOld('265974101', '1216251307', '151632589',0)"
+                                                         href="javascript:;" title="5.1 资本主义从自由竞争到垄断"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251307"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251307"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.1</span> 5.1 资本主义从自由竞争到垄断 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251308"
+                                                         onclick="toOld('265974101', '1216251308', '151632589',0)"
+                                                         href="javascript:;" title="5.2 垄断资本主义的发展"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251308"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251308"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.2</span> 5.2 垄断资本主义的发展 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251310"
+                                                         onclick="toOld('265974101', '1216251310', '151632589',0)"
+                                                         href="javascript:;" title="5.3 经济全球化及其影响"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251310"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251310"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.3</span> 5.3 经济全球化及其影响 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251312"
+                                                         onclick="toOld('265974101', '1216251312', '151632589',0)"
+                                                         href="javascript:;" title="5.4 正确认识当代资本主义的新变化"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251312"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251312"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.4</span> 5.4 正确认识当代资本主义的新变化 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251313"
+                                                         onclick="toOld('265974101', '1216251313', '151632589',0)"
+                                                         href="javascript:;" title="5.5 世界大变局下资本主义的矛盾与冲突"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251313"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251313"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.5</span> 5.5 世界大变局下资本主义的矛盾与冲突 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251314"
+                                                         onclick="toOld('265974101', '1216251314', '151632589',0)"
+                                                         href="javascript:;" title="5.6 资本主义的历史地位和发展趋势"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251314"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251314"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.6</span> 5.6 资本主义的历史地位和发展趋势 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">7</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="第六章 社会主义的发展及其规律">
+                                                                                        第六章 社会主义的发展及其规律 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251316"
+                                                         onclick="toOld('265974101', '1216251316', '151632589',0)"
+                                                         href="javascript:;" title="6.1 空想社会主义与科学社会主义"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251316"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251316"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.1</span> 6.1 空想社会主义与科学社会主义 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251318"
+                                                         onclick="toOld('265974101', '1216251318', '151632589',0)"
+                                                         href="javascript:;" title="6.2 社会主义从一国到多国的发展历程"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251318"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251318"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.2</span> 6.2 社会主义从一国到多国的发展历程 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251320"
+                                                         onclick="toOld('265974101', '1216251320', '151632589',0)"
+                                                         href="javascript:;" title="6.3 社会主义在中国焕发出蓬勃生机"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251320"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251320"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.3</span> 6.3 社会主义在中国焕发出蓬勃生机 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251322"
+                                                         onclick="toOld('265974101', '1216251322', '151632589',0)"
+                                                         href="javascript:;" title="6.4 科学社会主义的基本原则"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251322"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251322"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.4</span> 6.4 科学社会主义的基本原则 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251324"
+                                                         onclick="toOld('265974101', '1216251324', '151632589',0)"
+                                                         href="javascript:;" title="6.5 正确把握科学社会主义基本原则"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251324"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251324"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.5</span> 6.5 正确把握科学社会主义基本原则 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251325"
+                                                         onclick="toOld('265974101', '1216251325', '151632589',0)"
+                                                         href="javascript:;" title="6.6 社会主义建设历程的长期性"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251325"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251325"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.6</span> 6.6 社会主义建设历程的长期性 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251326"
+                                                         onclick="toOld('265974101', '1216251326', '151632589',0)"
+                                                         href="javascript:;" title="6.7 社会主义发展道路的多样性"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251326"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251326"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.7</span> 6.7 社会主义发展道路的多样性 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">8</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="第七章 共产主义崇高理想及其最终实现">
+                                                                                        第七章 共产主义崇高理想及其最终实现 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251327"
+                                                         onclick="toOld('265974101', '1216251327', '151632589',0)"
+                                                         href="javascript:;" title="7.1 预见未来社会的方法论原则"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251327"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251327"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.1</span> 7.1 预见未来社会的方法论原则 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251328"
+                                                         onclick="toOld('265974101', '1216251328', '151632589',0)"
+                                                         href="javascript:;" title="7.2 共产主义社会的基本特征"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251328"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251328"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.2</span> 7.2 共产主义社会的基本特征 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251330"
+                                                         onclick="toOld('265974101', '1216251330', '151632589',0)"
+                                                         href="javascript:;" title="7.3 实现共产主义是历史发展的必然趋势"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251330"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251330"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.3</span> 7.3 实现共产主义是历史发展的必然趋势 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251334"
+                                                         onclick="toOld('265974101', '1216251334', '151632589',0)"
+                                                         href="javascript:;" title="7.4 坚持远大理想与共同理想的辩证统一"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251334"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251334"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.4</span> 7.4 坚持远大理想与共同理想的辩证统一 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="2" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">2</span><span class="bntHoverTips">2个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">9</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="阅读">
+                                                                                        阅读 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur1216251336"
+                                                         onclick="toOld('265974101', '1216251336', '151632589',0)"
+                                                         href="javascript:;" title="阅读"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur1216251336"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="1216251336"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">9.1</span> 阅读 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+        </div>
+    </div>
+</div>
+    </div>
+<!-- 教材详情 start -->
+<!-- 教材详情 end-->
+<script type="text/javascript" async
+		src="https://fystat-ans.chaoxing.com/log/setlog?personid=484499915&courseId=265974101&classId=151632589&encode=a39f018aaf0f07fa5a3103889f838a26"></script>
+<script src="../js/backtop.min.js" language="javascript" type="text/javascript"></script>
+
+<script type="text/javascript" src="//mooc-res2-gray.chaoxing.com/mooc2-ans/js/common/jquery.min.js"></script>
+<script type="text/javascript" src="//mooc-res2-gray.chaoxing.com/mooc2-ans/js/common/jquery.nicescroll.min.js"></script><script type="text/javascript" src="/mooc2-ans/js/ServerHost.js"></script>
+<script type="text/javascript" src="//mooc-res2-gray.chaoxing.com/mooc2-ans/js/common/poptoast.js?v=2023-1208-1109"></script>
+<script type="text/javascript" src="//mooc-res2-gray.chaoxing.com/mooc2-ans/js/common/poplayout.js?v=2023-1208-1109"></script>
+<script type="text/javascript">
+	var bulletFormat = "";
+	if (bulletFormat != "null" && bulletFormat == "Dot") {
+		$(".catalog_sbar").hide();
+		$(".catalog_num span i em").hide();
+	}
+
+    var curProgress = "";
+    try {
+        curProgress = window.localStorage.getItem("403963934_265974101");
+    } catch (e) {
+    }
+    $('#fanyaChapter').on('click','.chapter_Thats_bnt',function(ev){
+	// $('.chapter_Thats_bnt').click(function(ev){
+		if($(ev.target).hasClass('inputCheck')) return
+		if($(ev.target).hasClass('popSetupBnt')) return
+		var thatsThis = $(this).parent().next()
+		if(thatsThis.is(':visible')){
+			thatsThis.slideUp(300)
+			$(this).find('.catalog_upDown').removeClass('catalog_upDown_active')
+		}else{
+			thatsThis.slideDown(300)
+			$(this).find('.catalog_upDown').addClass('catalog_upDown_active')
+		}
+	})
+	$('#fanyaChapter').on('click', '.chapter_toggle_all', function () {
+		var button = $(this);
+		var levels = $('#fanyaChapter .chapter_td > .chapter_unit > .catalog_level');
+		var collapse = !button.hasClass('is-collapsed');
+		levels.stop(true, true)[collapse ? 'slideUp' : 'slideDown'](300);
+		$('#fanyaChapter .chapter_td > .chapter_unit > .chapter_item .catalog_upDown')
+			.toggleClass('catalog_upDown_active', !collapse);
+		button.toggleClass('is-collapsed', collapse)
+			.find('span').text(button.attr(collapse ? 'data-expand-text' : 'data-collapse-text'));
+	})
+	$(document).on('click','.back_to_top',function(){
+		$('html,body').animate({scrollTop: '0px'}, 300);
+	})
+
+    var isToOldLink = false;
+
+    function initStuStudyProgress() {
+    }
+
+    function toOld(courseid, knowledgeId, clazzid, hidetype) {
+        if(isToOldLink) {
+            return;
+        }
+        if (typeof hidetype == "undefined") {
+            hidetype = 0;
+        }
+		var mooc1Domain = ServerHost.mooc1Domain;
+		var enc = "e1f328376076dc17a713aaf0f825ff37";
+		var cpi = 484499915;
+		var fanyaVersion = 0;
+        var referUrl = mooc1Domain + "/mycourse/studentstudy?chapterId=" + knowledgeId + "&courseId=" + courseid + "&clazzid=" + clazzid + "&cpi=" + cpi + "&enc=" + enc + "&mooc2=1" + "&hidetype=" + hidetype + "&fanyaVersion=" + fanyaVersion;
+		var transferUrl = mooc1Domain + "/mycourse/transfer?moocId=" + courseid + "&clazzid=" + clazzid + "&linkTime=" + new Date().getTime() + "&ut=s&refer=" + encodeURIComponent(referUrl);
+		top.location.href = transferUrl;
+        isToOldLink = true;
+	}
+    // 学生章节搜索
+    function searchChapterListByName() {
+        var courseId = $("#courseId").val();
+        var clazzId = $("#clazzId").val();
+        var cpi = $("#cpi").val();
+        var searchChapterListByName = document.getElementById('searchChapterListByName').value.trim();
+        var t = Date.now();
+        var jumpUrl = "/mooc2-ans/mycourse/studentcourse?courseid=" + courseId + "&clazzid="
+            + clazzId + "&cpi=" + cpi + "&searchChapterListByName=" + searchChapterListByName + "&searchKeyFlag=1" + "&t=" + t + "&ut=s";
+        reloadPage(jumpUrl);
+    }
+    // 返回上一级全部目录
+    function backToAllChapter() {
+        var courseId = $("#courseId").val();
+        var clazzId = $("#clazzId").val();
+        var cpi = $("#cpi").val();
+        $('#searchChapterListByName').val("")
+        var t = Date.now();
+        var jumpUrl = "/mooc2-ans/mycourse/studentcourse?courseid=" + courseId + "&clazzid="
+                + clazzId + "&cpi=" + cpi  + "&searchKeyFlag=1" + "&t=" + t + "&ut=s";
+        reloadPage(jumpUrl);
+    }
+    //局部刷新页面
+    function reloadPage(jumpUrl) {
+        var courseDataContent = $("#fanyaChapter");
+        var searchChapterListByName = document.getElementById('searchChapterListByName').value.trim();
+        jQuery.ajax({
+            type: "get",
+            url: jumpUrl,
+            dataType: 'html',
+            async: false,
+            success: function (data) {
+                data = data.replace(/(^\s*)|(\s*$)/g, "");
+                courseDataContent.empty();
+                courseDataContent.append(data);
+                var bulletFormat = "";
+                if (bulletFormat != "null" && bulletFormat == "Dot") {
+                    $(".catalog_sbar").hide();
+                    $(".catalog_num span i em").hide();
+                }
+                if (searchChapterListByName == "undefined" || searchChapterListByName === "") {
+                    $("#chapterMsg").html($("#catalog").val())
+                } else {
+                    var countListSearchChapter = document.getElementById('countListSearchChapter').value;
+                    // $("#catalogSelect").attr("href","javascript:;");
+                    $("#chapterMsg").html('<div style="display: inline-block;"><li style="float: left;"><a class="breadcrumb_a" href="javascript:" onClick="backToAllChapter()">全部目录</a></li>' +
+                        '<li style="float: left;">' + ' > 搜索”' + searchChapterListByName + '“的相关结果 共' + countListSearchChapter + '个' + '</li></div>')
+                }
+                initStuStudyProgress();
+            }});
+    }
+    // 搜索框添加 X
+    $('#fanyaChapter').on('input', '.dataSearch_input', function () {
+        var searchValue = $(this).val().trim();
+        if (searchValue == "undefined" || searchValue === "") {
+            $(this).parent().find(".dataSearch_dele").hide()
+        } else {
+            $(this).parent().find(".dataSearch_dele").show()
+        }
+    })
+
+    // $('.dataSearch_dele').click(function(){
+    $('#fanyaChapter').on('click','.dataSearch_dele',function(){
+        $('#searchChapterListByName').val("")
+        // $(this).hide()
+        searchChapterListByName();
+    })
+
+    //回车事件绑定
+    // $('#searchChapterListByName').bind('keyup', function(event) {
+    $('#fanyaChapter').bind('keyup', '#searchChapterListByName', function(event) {
+        if (event.keyCode == "13") {
+            //回车执行查询
+            searchChapterListByName();
+        }
+    });
+    // 教材详情
+    $('.fanyaChapterWhite').on('click','.chapter_textbook',function(ev){
+        if ($('.textbookShowHide').hasClass("detailSuccess")) {
+            $('.textbookShowHide').fullFadeIn();
+            $('.textbookShowHide').addClass('maskFadeOut');
+            $('body').addClass('popOverflow');
+        } else {
+            var cpi = $("#cpi").val();
+            var courseId = $("#courseId").val();
+            $.ajax({
+                type : "get",
+                url : "/mooc2-ans/mycourse/get-textbook-details",
+                dataType :'json',
+                data : {
+                    courseid: courseId,
+                    ut: "s",
+                    cpi: cpi
+                },
+                success: function(data){
+                    if(data.result == 1) {
+                        if ($('.textbookShowHide').length > 0) {
+                            var textbookDetail = data.data;
+                            if (textbookDetail && !$.isEmptyObject(textbookDetail)) {
+                                $(".pop_textbook_h2").text(textbookDetail.courseName);
+                                $(".pop_textbook_pic img").attr("src", textbookDetail.coursePic);
+                                $(".editorCharge").text(textbookDetail.chiefEditor);
+                                $(".publisher").text(textbookDetail.productionUnits);
+                                $(".producer").text(textbookDetail.affiliatedUnits);
+                                $(".isbn").text(textbookDetail.courseIsbn);
+                                $(".edition").text(textbookDetail.publishCount);
+                                $(".price").text(textbookDetail.price || '0');
+                                $('.textbookShowHide').fullFadeIn();
+                                $('.textbookShowHide').addClass('maskFadeOut');
+                                $('body').addClass('popOverflow');
+                                $('.textbookShowHide').addClass("detailSuccess");
+                            } else {
+                                alert('暂无数据');
+                            }
+                        }
+                    } else {
+                        alert('暂无数据');
+                    }
+                }
+            });
+        }
+    })
+    //关闭弹窗
+    $('.popMoveDele').click(function(){
+        $('.popSetupShowHide').fullFadeOut();
+        $('.maskDiv').removeClass('maskFadeOut')
+        $('body').removeClass('popOverflow')
+    })
+
+    // 设置上次观看位置
+    var lastChapter = $("#cur" + curProgress + " .catalog_title .clicktitle");
+    if (lastChapter.length > 0) {
+        var lastTips = '上次阅读';
+        var lastBtn = $("<p class='last-btn'>" + lastTips + "</p>");
+        lastChapter.append(lastBtn);
+    }
+    initStuStudyProgress();
+</script>
+<script>
+    $(function(){
+        $('#chapterFocus').focus();
+        $("#chapterFocus").keydown(function(event) {
+            // 监听侧边栏对应详情页第一个聚焦点
+            var keyCode = event.keyCode || event.which;
+            if (keyCode == 9 && event.shiftKey) {
+                // 侧边栏发消息,聚焦点击过的菜单选项
+                window.parent.postMessage(JSON.stringify({type: 'nav_stu_top_focus'}),"*");
+            }
+        });
+    })
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 整卷收集（adapter 层）。
  *
  * 背景（实测 2026-11-03）：**答题页是一题一页**，`doHomeWork` 一次只返回一道题。
@@ -11,6 +11,7 @@
  */
 
 import { parseAnswerPage, parseAllQuestionsOnPage, type AnswerPageQuestion } from "./answer.ts";
+import { decodeCxText } from "./cxsecret.ts";
 import { triage, type TriageResult } from "../../core/triage.ts";
 
 export interface PaperResult {
@@ -113,7 +114,7 @@ export async function collectPaper(
   const seen = new Set<string>();
 
   // 先取第一题，顺便拿到令牌
-  const firstHtml = await fetchWithRetry(answerBaseUrl);
+  const firstHtml = await fetchDecoded(answerBaseUrl);
   const enc = hiddenFromHtml(firstHtml, "enc");
   const encWork = hiddenFromHtml(firstHtml, "encWork");
   const workRelationAnswerId = hiddenFromHtml(firstHtml, "workRelationAnswerId");
@@ -143,6 +144,13 @@ export async function collectPaper(
     const multi = parseAllQuestionsOnPage(parsedDoc);
     if (multi.length >= 2) {
       warnings.push(`单页内解析到 ${multi.length} 题（跳过 index 翻页）`);
+      /** 临时诊断：首题容器结构（0.5KB），排「题型/题干解析为空」。 */
+      try {
+        const c0 = parsedDoc.querySelector("div.singleQuesId[data]");
+        if (c0) warnings.push(`首题结构=${c0.outerHTML.slice(0, 1600).replace(/\s+/g, " ")}`);
+      } catch {
+        /* 忽略 */
+      }
       return {
         questions: multi,
         triage: multi.map((q) =>
@@ -224,7 +232,7 @@ export async function collectPaper(
     const end = Math.min(start + BATCH, total);
     const htmls = await Promise.all(
       Array.from({ length: end - start }, (_, k) =>
-        fetchWithRetry(makeUrl(start + k)).catch(
+        fetchDecoded(makeUrl(start + k)).catch(
           (e): Error => (e instanceof Error ? e : new Error(String(e))),
         ),
       ),
@@ -417,7 +425,29 @@ export async function collectPaper(
 async function fetchHtml(url: string): Promise<string> {
   const res = await fetch(url, { credentials: "include" });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  /**
+   * **记住「真正的答题页 URL」**（2026-12-17 加，修「取不到该题页面」）。
+   *
+   * 章节测验是从 `…/mooc-ans/api/work?api=1&workId=…` 打开的，服务端 302 到
+   * `…/mooc-ans/work/doHomeWorkNew?courseId=…&workId=…&workAnswerId=…&classId=…`。
+   * 采集时跟着跳转拿到的是**后者**的 HTML（有 workAnswerId 等参数），
+   * 但提交时若拿**前者**（api/work）当基准去拼 `questionId/index`，
+   * 服务端一律回「取不到该题页面」→ 4 题全 0 成功（真机 20:51 实测）。
+   *
+   * 这里把 `res.url`（跟完跳转的最终地址）记下来，提交时优先用它。
+   */
+  if (/\/work\/(doHomeWorkNew|doHomeWork)/.test(res.url)) {
+    resolvedAnswerUrl = res.url;
+  }
   return await res.text();
+}
+
+/** 采集时跟跳转后拿到的真实答题页 URL（提交要用它拼 questionId/index）。 */
+let resolvedAnswerUrl = "";
+
+/** 读真实答题页 URL（空串 = 还没采过）。 */
+export function getResolvedAnswerUrl(): string {
+  return resolvedAnswerUrl;
 }
 
 /**
@@ -426,6 +456,11 @@ async function fetchHtml(url: string): Promise<string> {
  * 为什么要重试：实测偶发 `Failed to fetch`（移动网络抖动 / WebView 连接池瞬断）。
  * 一道题抓失败就整卷作废太浪费，所以每题重试 2 次、间隔递增。
  */
+/** 抓 HTML 并顺手把 `font-cxsecret` 假字还原（映射表由字形图识别得到）。 */
+export async function fetchDecoded(url: string, retries = 2): Promise<string> {
+  return decodeCxText(await fetchWithRetry(url, retries));
+}
+
 async function fetchWithRetry(url: string, retries = 2): Promise<string> {
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt++) {

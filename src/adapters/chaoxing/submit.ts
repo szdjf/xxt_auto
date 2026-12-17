@@ -245,6 +245,22 @@ export async function submitPaper(
     if (perQRe.test(k)) continue;
     body.set(k, v ?? "");
   }
+  /**
+   * **从答题页 URL 补齐隐藏域缺失的关键字段**（2026-12-17 加）。
+   *
+   * 新版测验页（`doHomeWorkNew`）把 `enc / cpi / ut / utenc` 放在 URL query 上，
+   * 页面隐藏域里没有 `enc` → 提交前的 `enc blank` 校验直接拒绝（真机 21:28 实测）。
+   */
+  {
+    const u0 = new URL(answerBaseUrl, location.origin);
+    const urlKeys = ["enc", "cpi", "ut", "utenc", "courseId", "classId", "workId", "workAnswerId", "knowledgeid"];
+    for (const k of urlKeys) {
+      if (body.get(k)) continue;
+      const v = u0.searchParams.get(k);
+      if (v) body.set(k, v);
+    }
+  }
+
   const qids: string[] = [];
   for (const t of targets) {
     applyAnswer(body, t);
@@ -257,18 +273,28 @@ export async function submitPaper(
   body.set("index", "0");
   body.set("tempSave", tempSave ? "true" : "false");
   if (captchaCode) body.set("inputCode", captchaCode);
-
   const url = new URL(answerBaseUrl, location.origin);
-  const path = url.pathname.replace(/\/work\/phone\/doHomeWork$/, SUBMIT_PATH);
-  const submitUrl = url.origin + path + "?tempSave=" + (tempSave ? "true" : "false");
+  /**
+   *
+   * 手机版答题页 `/work/phone/doHomeWork` → `/work/phone/doNormalHomeWorkSubmit`（早就跑通）。
+   * 新版网页答题页 `/work/doHomeWorkNew` 没有这个端点：原样 POST 回去只会拿到 HTML
+   * （真机 20:55 / 21:18 两次 `返回不是 JSON`），它的提交走 `addStudentWorkNew`。
+   */
+  const endpointCandidates: string[] = [];
+  if (url.pathname.includes("/work/doHomeWorkNew")) {
+    endpointCandidates.push(
+      "/mooc-ans/work/addStudentWorkNew",
+      "/mooc-ans/work/addStudentWork",
+      url.pathname,
+    );
+  } else {
+    endpointCandidates.push(url.pathname.replace(/\/work\/phone\/doHomeWork$/, SUBMIT_PATH));
+  }
 
   let raw = "";
+  let submitUrl = url.origin + endpointCandidates[0] + "?tempSave=" + (tempSave ? "true" : "false");
   /**
    * **正式提交诊断**（2026-11-15 加）：把实际发出的 URL 和关键字段打到日志。
-   *
-   * 排障「作业已完成，无法提交」需要确认：
-   * - URL 对不对（host / path / tempSave）
-   * - `questionDataType` / `answerwqbid` / `workRelationId` 这些关键字段在不在
    */
   try {
     const keys = Array.from(body.keys());
@@ -284,7 +310,6 @@ export async function submitPaper(
       "courseId",
       "classId",
     ].filter((k) => body.has(k));
-    // eslint-disable-next-line no-console
     console.warn(
       `[xxt_submit] 正式提交 url=${submitUrl} total=${body.toString().length}B keys=${keys.length} ` +
         important.map((k) => `${k}=${(body.get(k) ?? "").slice(0, 28)}`).join(" | "),
@@ -293,23 +318,23 @@ export async function submitPaper(
     /* ignore */
   }
 
-  try {
-    const res = await fetch(submitUrl, {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
-      body: body.toString(),
-    });
-    raw = await res.text();
-  } catch (e) {
-    return {
-      ok: false,
-      msg: `请求失败：${e instanceof Error ? e.message : String(e)}`,
-      answerId: null,
-      stuStatus: null,
-      needCaptcha: false,
-      raw: "",
-    };
+  /** 逐个端点试：拿到 JSON 就停（返回 HTML = 这个端点不对）。 */
+  for (const p of endpointCandidates) {
+    submitUrl = url.origin + p + "?tempSave=" + (tempSave ? "true" : "false");
+    try {
+      const res = await fetch(submitUrl, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+        body: body.toString(),
+      });
+      raw = await res.text();
+    } catch (e) {
+      console.warn(`[xxt_submit] ${p} 请求失败：${e instanceof Error ? e.message : String(e)}`);
+      continue;
+    }
+    if (raw.trim().startsWith("{")) break;
+    console.warn(`[xxt_submit] ${p} 返回不是 JSON（${raw.length}B），换下一个端点`);
   }
 
   return parseSubmitResponse(raw);

@@ -39,6 +39,20 @@ export interface SpeedState {
   docProgress: number;
   /** 本节是否已完成（视频播完 / 文档读完 / 阅读器标了 finished）。 */
   sectionDone: boolean;
+  /**
+   * **前方已缓冲秒数**（2026-12-16 加）。
+   *
+   * 极速档 seek +60s 之后必须重新缓冲；这轮到底"是网速喂不上"还是
+   * "seek 之后还在等首帧"，光看进度看不出来。把 `buffered.end - currentTime`
+   * 抛给宿主打进日志，一眼分辨。
+   */
+  bufferedAhead: number;
+  /**
+   * **极速档的 seek 被播放器拦了**（2026-12-16 加）：这个课的播放器有
+   * 防拖拽，写 `currentTime` 会被拉回。宿主据此把档位退回 2x，
+   * 否则"看起来在刷、进度一点不动"。
+   */
+  seekBlocked: boolean;
 }
 
 /**
@@ -59,11 +73,109 @@ export function documentProgress(doc: Document): number {
 // 用「进度增量 ÷ 墙钟时间」算瞬时有效倍速，EMA 平滑后给 UI 显示"多少倍速就是多少"。
 let effLast: { t: number; at: number } | null = null;
 let effSmoothed = 0;
+/**
+ * **实测倍速必须跟着"真正在播的那个 video"走**（2026-12-16 修）。
+ *
+ * 原来固定拿 `videos(doc)[0]` 采样。但一章里可能同时存在**已完成任务点的旧 video**
+ * （currentTime 停在片尾、paused=true）—— 用它采样就是"进度一直不动"，
+ * effRate 恒为 0 ⇒ 自适应探针判"实测偏慢"，把倍速一路降回 1x，
+ * 而且永远测不出速度，再也升不回去（真机实测：选 2x，实测恒 1.0x）。
+ *
+ * 现在记住采样对象，换了 video 就重置基线，避免两段进度互相污染。
+ */
+let effLastEl: HTMLVideoElement | null = null;
+
+/**
+ * **前方已缓冲秒数**（2026-12-16 加）：currentTime 之后连续可播的秒数。
+ * 极速档用来分辨「网速喂不上」和「seek 后还在等首帧」。
+ */
+export function bufferedAhead(v: HTMLVideoElement | null | undefined): number {
+  if (!v) return 0;
+  try {
+    const b = v.buffered;
+    for (let i = 0; i < b.length; i++) {
+      if (b.start(i) <= v.currentTime + 0.5 && b.end(i) > v.currentTime) {
+        return Math.max(0, Math.round(b.end(i) - v.currentTime));
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return 0;
+}
+
+/** 极速档累计成功 seek 次数（宿主日志用来判断"跳有没有真的发生"）。 */
+let seekJumpCount = 0;
+
+export function seekJumps(): number {
+  return seekJumpCount;
+}
+
+/**
+ * **防拖拽检测状态**（2026-12-16）：
+ * `0` = 正常 60s 跳；`1` = 被判过两次，改试 15s 小跳；`2` = 放弃 seek，纯播放。
+ */
+let seekMode: 0 | 1 | 2 = 0;
+/** 上一次 seek 的目标位置；下一轮核对有没有真到。 */
+let pendingSeekTarget: number | null = null;
+/** 连续被拉回的次数。 */
+let seekReverts = 0;
+/** 记住上一个 video 元素，换任务点时重置判定。 */
+let seekVidEl: HTMLVideoElement | null = null;
+
+/** 当前这一跳该跳多少秒（被防拖拽拦过就改小，再拦就归零）。 */
+function currentJump(): number {
+  return seekMode === 0 ? FAST_SEEK_JUMP : seekMode === 1 ? 15 : 0;
+}
+
+export function seekBlocked(): boolean {
+  return seekMode === 2;
+}
+
+/**
+ * **核对上一次 seek 是否被播放器拉回**。
+ * 目标位置到了（或已过目标-5s）算成功；明显回退算被拦，计入降级。
+ */
+function checkSeekRevert(v: HTMLVideoElement | null | undefined): void {
+  if (!v) return;
+  if (v !== seekVidEl) {
+    /** 换任务点/换视频 → 重新判定。 */
+    seekVidEl = v;
+    seekMode = 0;
+    seekReverts = 0;
+    pendingSeekTarget = null;
+    return;
+  }
+  if (pendingSeekTarget === null) return;
+  const t = v.currentTime;
+  const target = pendingSeekTarget;
+  pendingSeekTarget = null;
+  if (t >= target - 5) {
+    /** 真到位了，判定清零。 */
+    seekReverts = 0;
+    return;
+  }
+  seekReverts += 1;
+  if (seekReverts >= 2 && seekMode === 0) {
+    seekMode = 1;
+    seekReverts = 0;
+  } else if (seekReverts >= 2 && seekMode === 1) {
+    /** 小跳也被拉回 → 这个课的播放器确实禁跳，别再空转。 */
+    seekMode = 2;
+    seekReverts = 0;
+  }
+}
 
 function sampleEffectiveRate(v: HTMLVideoElement | undefined, playing: boolean): number {
   if (!v || !playing || !Number.isFinite(v.duration) || v.duration <= 0) {
     effLast = null;
+    effLastEl = v ?? null;
     return effSmoothed;
+  }
+  if (v !== effLastEl) {
+    // 换了正在播的 video（切任务点）→ 基线重置，别拿上一段的进度算差
+    effLastEl = v;
+    effLast = null;
   }
   const now = Date.now();
   if (effLast) {
@@ -119,6 +231,15 @@ function collectDocs(doc: Document, depth = 0, parentFinished = false): DocEntry
     return out;
   }
   for (const f of frames) {
+    /**
+     * ⚠️ **离屏探测帧一律不参与刷课判定**（2026-12-17 加）。
+     *
+     * 「随课做题」为了拿到章节测验的真实地址，会建一个离屏 iframe 加载
+     * `knowledge/cards?num=1`。那页里要是还有个视频任务点，它的 `<video>`
+     * 就会被这里收进来 —— 谁在播、进度多少、播没播完全看错，还可能被
+     * `ensurePlaying()` 去点播放。所以带 `xxt-quiz-probe` 的帧直接跳过。
+     */
+    if ((f.getAttribute("id") ?? "") === "xxt-quiz-probe") continue;
     let inner: Document | null = null;
     try {
       inner = f.contentDocument;
@@ -276,7 +397,324 @@ export function docFinished(doc: Document): boolean {
   return false;
 }
 
+/**
+ * 本节里还没完成的 **Work 任务点（章节测验 / 弹题）**（FR-09c / R27 随课做题）。
+ *
+ * ⚠️ **关键原则（R27 §0）：不碰 iframe 内部、不自己拼 URL。**
+ * 章节测验的 iframe 是跨域的，注入脚本进不去；而且 URL 里的 `enc` 是**一次性令牌**，
+ * 自己拼必被服务端拒（「参数验证不通过」）。所以这里只做一件事：
+ * 把页面上**真实的 iframe src 原文**读出来（相对地址补全为绝对），交给宿主
+ * 用主 WebView 直接 `loadUrl`（等价于用户手点开）。
+ *
+ * 识别信号（实测 + 公开脚本一致）：
+ *  - iframe class 含 `ans-work-online` / `ans-work`；
+ *  - 或 src 里含 `/work/doHomeWork` / `/work/phone/doHomeWork` / `/work/` 且带 `workId`；
+ *  - 父容器 `.ans-attach-ct` 带 `.ans-job-finished` 的（已做完）跳过。
+ */
+export interface PendingWorkTask {
+  /** iframe src 补全后的绝对 URL（宿主直接 loadUrl）。 */
+  url: string;
+  /** 任务标题（父容器文字，可能为空）。 */
+  title: string;
+  /** 题目 id（从 URL 的 workId 抠出，可能为空，仅供日志）。 */
+  jobId: string;
+}
+
+/** 相对地址 → 绝对地址（保留 src 原文参数，绝不重拼 enc）。 */
+function resolveWorkUrl(raw: string): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  try {
+    return new URL(s, location.href).href;
+  } catch {
+    return s;
+  }
+}
+
+export function workTasksPending(doc: Document): PendingWorkTask[] {
+  const out: PendingWorkTask[] = [];
+  const seen = new Set<string>();
+  let frames: HTMLIFrameElement[] = [];
+  try {
+    frames = Array.from(doc.querySelectorAll("iframe")) as HTMLIFrameElement[];
+  } catch {
+    return out;
+  }
+  for (const f of frames) {
+    const cls = (f.getAttribute("class") ?? "").toLowerCase();
+    const rawSrc = f.getAttribute("src") ?? "";
+    const isWorkFrame =
+      cls.includes("ans-work") ||
+      /\/work\/(doHomeWork|phone\/doHomeWork)|[?&]workId=/i.test(rawSrc);
+    if (!isWorkFrame) continue;
+    /** 已完成的任务点跳过（父容器 .ans-attach-ct 带 finished 类）。 */
+    let finished = false;
+    try {
+      finished = !!(f as unknown as Element).closest?.(".ans-job-finished");
+    } catch {
+      /* ignore */
+    }
+    if (finished) continue;
+    const url = resolveWorkUrl(rawSrc);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    /** 标题：优先父容器 .ans-attach-ct 的一段文字，其次 iframe title。 */
+    let title = "";
+    try {
+      const ct = (f as unknown as Element).closest?.(".ans-attach-ct");
+      const t = (ct?.textContent ?? "").replace(/\s+/g, " ").trim();
+      title = t.slice(0, 60) || (f.getAttribute("title") ?? "").trim();
+    } catch {
+      title = (f.getAttribute("title") ?? "").trim();
+    }
+    let jobId = "";
+    try {
+      jobId = new URL(url).searchParams.get("workId") ?? "";
+    } catch {
+      const m = /[?&]workId=([^&]+)/i.exec(url);
+      jobId = m ? decodeURIComponent(m[1] ?? "") : "";
+    }
+    out.push({ url, title, jobId });
+  }
+  return out;
+}
+
 /** 在 document 及其所有同源 iframe 里查 CSS 选择器。 */
+/**
+ * **本章的课程四元组**（2026-12-17 加，章节测验发现用）。
+ *
+ * ## 为什么需要
+ *
+ * `knowledge/cards?num=0` 只返回**视频卡**（`module="insertvideo"`），
+ * 章节测验在**同一章的 `num=1` 卡**里（`module="work"`，见 `_card_num1.html`）。
+ * 要去看 `num=1`，得先知道 clazzid/courseid/knowledgeid/cpi —— 这四个值
+ * 页面自己就写在 `mArg.defaults` 里（`clazzId` / `cpi` / `knowledgeid`），
+ * courseId 在 `mArg.attachments[].otherInfo` 的 `&courseId=` 尾巴上。
+ *
+ * ⚠️ 宿主是把 HTML 用 `loadDataWithBaseURL` 注入渲染的，`location.search`
+ *    里**没有**这些参数，所以只能从 `mArg` 里掏。
+ */
+export interface CardParams {
+  clazzId: string;
+  courseId: string;
+  knowledgeId: string;
+  cpi: string;
+  /** `mArg.defaults.ktoken` —— 少它 `api/work` 直接 403（2026-12-17 实测）。 */
+  ktoken: string;
+  /** 页面全局 `top.utEnc`（work 模块拼址里的 `utenc`）。 */
+  utEnc: string;
+}
+
+export function cardParams(doc: Document): CardParams | null {
+  let raw: unknown = null;
+  try {
+    raw = (window as unknown as { mArg?: unknown }).mArg ?? null;
+  } catch {
+    raw = null;
+  }
+  /** 兜底：`mArg` 没挂到 window 上时，从内联脚本原文里抠 JSON。 */
+  if (!raw || typeof raw !== "object") {
+    try {
+      const html = doc.documentElement?.innerHTML ?? "";
+      const i = html.indexOf("mArg = {");
+      if (i >= 0) {
+        const j = html.indexOf("}", i);
+        const txt = html.slice(i + 7, j + 1);
+        raw = JSON.parse(txt);
+      }
+    } catch {
+      raw = null;
+    }
+  }
+  const m = raw as
+    | {
+        defaults?: {
+          clazzId?: number | string;
+          cpi?: number | string;
+          knowledgeid?: number | string;
+          ktoken?: string;
+        };
+        attachments?: Array<{ otherInfo?: string }>;
+      }
+    | null;
+  const d = m?.defaults ?? {};
+  const clazzId = String(d.clazzId ?? "");
+  const cpi = String(d.cpi ?? "");
+  const knowledgeId = String(d.knowledgeid ?? "");
+  const ktoken = String(d.ktoken ?? "");
+  let utEnc = "";
+  try {
+    utEnc = String((window as unknown as { utEnc?: unknown }).utEnc ?? "");
+  } catch {
+    utEnc = "";
+  }
+  let courseId = "";
+  for (const a of m?.attachments ?? []) {
+    const hit = /[?&]courseId=(\d+)/.exec(a.otherInfo ?? "");
+    if (hit) {
+      courseId = hit[1] ?? "";
+      break;
+    }
+  }
+  if (!clazzId || !courseId || !knowledgeId || !cpi) return null;
+  return { clazzId, courseId, knowledgeId, cpi, ktoken, utEnc };
+}
+
+/** `knowledge/cards` 的第 num 张卡（章节任务页）。 */
+export function cardsUrl(p: CardParams, num: number): string {
+  return (
+    "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards" +
+    `?clazzid=${p.clazzId}&courseid=${p.courseId}&knowledgeid=${p.knowledgeId}` +
+    `&num=${num}&ut=s&cpi=${p.cpi}&mooc2=1&isMicroCourse=false&editorPreview=0`
+  );
+}
+
+/** 从卡片页 `mArg.attachments` 里读出 work（章节测验）任务点的原始条目。 */
+export interface WorkAttachment {
+  workId: string;
+  title: string;
+  /** 任务点 jobid（页面拼地址时用它当 jobid，`work-<id>` 形式）。 */
+  jobId: string;
+  enc: string;
+  mid: string;
+}
+
+export function workAttachments(win: Window | null): WorkAttachment[] {
+  let raw: unknown = null;
+  try {
+    raw = (win as unknown as { mArg?: unknown } | null)?.mArg ?? null;
+  } catch {
+    return [];
+  }
+  const m = raw as { attachments?: Array<Record<string, unknown>> } | null;
+  const out: WorkAttachment[] = [];
+  for (const a of m?.attachments ?? []) {
+    const p = (a?.["property"] ?? {}) as Record<string, unknown>;
+    if (String(p["module"] ?? "") !== "work") continue;
+    out.push({
+      workId: String(p["workid"] ?? ""),
+      title: String(p["title"] ?? ""),
+      jobId: String(p["jobid"] ?? p["_jobid"] ?? ""),
+      enc: String((a?.["enc"] as string | undefined) ?? p["enc"] ?? ""),
+      mid: String(p["mid"] ?? ""),
+    });
+  }
+  return out;
+}
+
+/**
+ * **章节测验的真正入口地址**（2026-12-17 加）。
+ *
+ * ## 依据（学习通自己的代码，不是我猜的）
+ *
+ * `ananas/modules/work/index.html`（work 模块壳）里写死了：
+ * ```js
+ * src = '/mooc-ans/api/work?api=1&workId=' + workid + '&jobid=' + jobid
+ *     + "&originJobId=" + _jobid + '&needRedirect=true&skipHeader=true';
+ * ```
+ * 其中 `workid = data.schoolid ? (data.schoolid + '-' + data.workid) : data.workid`。
+ *
+ * ⚠️ **别再直接打开那个 iframe 的 src**：`ananas/modules/work/index.html` 只是壳，
+ * 它靠 `parent.document` 读卡片上的 `data` 才知道要做哪份测验。宿主独立打开它
+ * （没有父页面）→ 壳里 0 道题，真机实测日志就是
+ * `页面类型=quiz-answer 题目数=0 bodyLen=7757`。
+ */
+export function workOpenUrl(w: WorkAttachment, host = "https://mooc1.chaoxing.com"): string {
+  const job = w.jobId || `work-${w.workId}`;
+  const q = new URLSearchParams({
+    api: "1",
+    workId: w.workId,
+    jobid: job,
+    originJobId: job,
+    needRedirect: "true",
+    skipHeader: "true",
+  });
+  return `${host}/mooc-ans/api/work?${q.toString()}`;
+}
+
+/**
+ * **测验入口的候选地址**（2026-12-17 重写）。
+ *
+ * ## 之前为什么 403
+ *
+ * 原来只拼 `api=1&workId=..&jobid=..&originJobId=..&needRedirect&skipHeader`，
+ * 真机抓回：`403 很抱歉，您没有权限访问这个页面！`。
+ *
+ * 翻了 work 模块壳（`ananas/modules/work/index.html`）的源码才发现它还会追加：
+ * `&knowledgeid&ktoken&cpi&ut=s&clazzId&type=&enc&utenc&mooc2=1&courseid`。
+ * 少 `ktoken`/`enc`/`clazzId` 这几个，服务端直接判无权限 —— 这里照抄它的顺序拼。
+ *
+ * 第二个候选是手机版答题页（`work/phone/doHomeWork`），做个兜底。
+ */
+export function workOpenCandidates(w: WorkAttachment, p: CardParams): string[] {
+  const job = w.jobId || `work-${w.workId}`;
+  const q = new URLSearchParams();
+  q.set("api", "1");
+  q.set("workId", w.workId);
+  q.set("jobid", job);
+  q.set("originJobId", job);
+  q.set("needRedirect", "true");
+  q.set("skipHeader", "true");
+  if (p.knowledgeId) q.set("knowledgeid", p.knowledgeId);
+  if (p.ktoken) q.set("ktoken", p.ktoken);
+  if (p.cpi) q.set("cpi", p.cpi);
+  q.set("ut", "s");
+  if (p.clazzId) q.set("clazzId", p.clazzId);
+  /** 壳里是 `&type=` + (worktype=='workB'?'b':'') —— workA 就是空值。 */
+  q.set("type", "");
+  if (w.enc) {
+    q.set("enc", w.enc);
+    q.set("utenc", p.utEnc);
+  }
+  q.set("mooc2", "1");
+  q.set("courseid", p.courseId);
+  const a = `https://mooc1.chaoxing.com/mooc-ans/api/work?${q.toString()}`;
+
+  const q2 = new URLSearchParams({
+    courseId: p.courseId,
+    workId: w.workId,
+    classId: p.clazzId,
+    cpi: p.cpi,
+    worktype: "workA",
+    enc: w.enc,
+    knowledgeid: p.knowledgeId,
+    jobid: job,
+    mooc: "1",
+  });
+  const b = `https://mooc1.chaoxing.com/mooc-ans/work/phone/doHomeWork?${q2.toString()}`;
+
+  /**
+   * 第三个候选：正规入口 + `isphone=true`。
+   * 网页版的题干被 `font-cxsecret` 混淆（乱码），手机版页面通常不套混淆字体 ——
+   * 拿不到干净文本就没法让 AI 作答，所以多试一个手机版参数。
+   */
+  const q3 = new URLSearchParams(q.toString());
+  q3.set("isphone", "true");
+  const c = `https://mooc1.chaoxing.com/mooc-ans/api/work?${q3.toString()}`;
+  return [a, c, b];
+}
+
+/** 答题页上"确实有题"的信号（用于打开前先自检，别把空壳页当测验做）。 */
+export function quizLooksLoaded(doc: Document | null): boolean {
+  if (!doc) return false;
+  const markers = [
+    ".questionLi",
+    ".TiMu",
+    ".singleQuesId",
+    "[id^='question']",
+    ".mark_item",
+    ".stem_answer",
+  ];
+  for (const sel of markers) {
+    try {
+      if ((doc.querySelectorAll(sel)?.length ?? 0) > 0) return true;
+    } catch {
+      /* ignore */
+    }
+  }
+  return false;
+}
+
 function queryAllDeep(doc: Document, selector: string): Element[] {
   const out: Element[] = [];
   for (const d of allDocs(doc)) {
@@ -423,30 +861,82 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
    * 等价人工拖进度条：媒体真实 2x 播 + 每 3 秒跳 60s ⇒ 等效 ~20x。
    * 服务端心跳带的是真实到达的 playingTime，进度按实际位置累计。
    *
-   * 约束：
-   * - 只在播放中 && 时长已知 && 距片尾 > 8s 时跳（避免反复触尾触发"播完"两次）
-   * - readyState >= 2（有当前帧）才跳，缓冲中跳会 seek 风暴
+   * ## ⚠️ **播放器防拖拽：跳了又被拉回**（2026-12-16 真机实证）
+   *
+   * 《马克思主义基本原理概论》导论2（1259s）日志反复出现：
+   * ```
+   * t=715 buf=+3s jump=31
+   * t=776 buf=+95s jump=32   ← 我们跳到了 775，还缓冲好了
+   * t=715 buf=+3s jump=32    ← 下一轮又变回 715：播放器把它拉回去了
+   * ```
+   * 徒手拖进度条能过去，程序写 `currentTime` 就被 `seeking/timeupdate`
+   * 处理函数拉回「合法位置」—— 结果不是"快"，而是**净停原地**（用户看到的
+   * 「看着在刷、进度一点不涨」就是这个）。
+   *
+   * 所以这里加**回退判定**：跳完记下目标，下一轮看是否真到了；
+   * 连续被拉回就降级（60s → 15s 再试一次 → 彻底关掉 seek 只做纯播放），
+   * 宁可慢也不能卡在原地空转。
    */
   if (fastSeek) {
     const v0 = vs[0];
+    checkSeekRevert(v0);
+    /**
+     * ⚠️ **`!v0.seeking`**（2026-12-16 加）：上一跳还在缓冲/定位时再赋值
+     * `currentTime` 会把 seek 重新打断，真机上表现为"跳一次之后十几秒不动"。
+     */
     if (
       v0 &&
+      currentJump() > 0 &&
       !v0.paused &&
+      !v0.seeking &&
       Number.isFinite(v0.duration) &&
       v0.duration > 0 &&
       v0.readyState >= 2 &&
       v0.duration - v0.currentTime > 8
     ) {
       try {
-        v0.currentTime = Math.min(v0.currentTime + FAST_SEEK_JUMP, v0.duration - 2);
+        const target = Math.min(v0.currentTime + currentJump(), v0.duration - 2);
+        /**
+         * 打时间戳告诉宿主装的 `currentTime` 守卫「这次是我写的，放行」——
+         * 见 main.ts `installRateGuardFor` 里的回写拦截。
+         */
+        try {
+          const w = v0.ownerDocument?.defaultView as unknown as
+            | { __xxtSeekAllowAt?: number }
+            | null;
+          if (w) w.__xxtSeekAllowAt = Date.now();
+        } catch {
+          /* 跨域/无 window 就跳过 */
+        }
+        v0.currentTime = target;
+        /** 立刻收掉放行窗口，避免播放器的回写混在 300ms 里被放过。 */
+        try {
+          const w2 = v0.ownerDocument?.defaultView as unknown as
+            | { __xxtSeekAllowAt?: number }
+            | null;
+          if (w2) w2.__xxtSeekAllowAt = 0;
+        } catch {
+          /* ignore */
+        }
+        pendingSeekTarget = target;
+        /** 累加计数，宿主日志里看「有没有真的跳」——适配器层拿不到 reportLog。 */
+        seekJumpCount += 1;
       } catch {
         /* seek 失败（如正在缓冲切换源）下轮再试 */
       }
     }
   }
 
-  const playing = vs.some((v) => !v.paused && !v.ended && v.readyState > 0);
-  const f = vs[0];
+  /**
+   * **取"真正在播"的那个 video**，而不是 DOM 里第一个（2026-12-16 修）。
+   *
+   * 一章多任务点时，已完成任务点的旧 video 还在 DOM 里且排在前面，
+   * 拿它当 `f` 会让 UI 的 `播放中 x/y`、实测倍速、判"播完"全部看错元素。
+   * 优先拿 paused=false 且 readyState>0 的；都没有才退回第一个。
+   */
+  const active = vs.find((v) => !v.paused && !v.ended && v.readyState > 0) ?? vs[0];
+  const playing = !!active && !active.paused && !active.ended && active.readyState > 0;
+  const f = active;
   return {
     rate: f ? f.playbackRate : target,
     hasControl,
@@ -457,6 +947,8 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
     effRate: sampleEffectiveRate(f, playing),
     isDocument: vs.length === 0,
     docProgress: vs.length === 0 ? documentProgress(doc) : 0,
+    bufferedAhead: bufferedAhead(f),
+    seekBlocked: seekMode === 2,
     /** 只有真播完（ended 或进度≥99% 且时长>5s 的片尾）才算完成，短视频不误判。 */
     sectionDone:
       (vs.length > 0 && !!f && (
@@ -483,6 +975,8 @@ export function readSpeed(doc: Document): SpeedState {
     effRate: sampleEffectiveRate(first, playing),
     isDocument: vs.length === 0,
     docProgress: dp,
+    bufferedAhead: bufferedAhead(first),
+    seekBlocked: seekMode === 2,
     sectionDone:
       (vs.length > 0 && !!first && (
         first.ended ||

@@ -1,4 +1,4 @@
-﻿/**
+/**
 * 入口。
 *
 * 职责：
@@ -12,12 +12,34 @@
 *  - 上报走的是本地 JS 桥，不发跨域请求。 */
 import { appStore, pushLog } from "./core/store";
 import { probeDocument } from "./adapters/chaoxing/probe";
-import { collectPaper } from "./adapters/chaoxing/paper";
+import { collectPaper, getResolvedAnswerUrl } from "./adapters/chaoxing/paper";
+import {
+  cxMapSize,
+  getCxMap,
+  isCxCandidate,
+  setCxMap,
+} from "./adapters/chaoxing/cxsecret";
 import { submitQuestion, submitPaper, encodeAnswer, callRedo } from "./adapters/chaoxing/submit";
 import { readOptions } from "./adapters/chaoxing/answer";
 import { parseCourseList, parseChapterTree, parseTaskCards, parseTasksFromCardsPage, parseChaptersFromDom, DEFAULT_SPEED,} from "./adapters/chaoxing/shuake";
-import { MAX_MEDIA_SPEED } from "./adapters/chaoxing/shuakeDriver";
-import { setSpeed, readSpeed, ensurePlaying, clickNext, scrollDocument, docBottomReached, docFinished, hasCrossOriginFrame, clickDocNextPage,} from "./adapters/chaoxing/shuakeDriver";
+import { MAX_MEDIA_SPEED, seekJumps } from "./adapters/chaoxing/shuakeDriver";
+import {
+  setSpeed,
+  readSpeed,
+  ensurePlaying,
+  clickNext,
+  scrollDocument,
+  docBottomReached,
+  docFinished,
+  hasCrossOriginFrame,
+  clickDocNextPage,
+  workTasksPending,
+  cardParams,
+  cardsUrl,
+  workAttachments,
+  workOpenCandidates,
+} from "./adapters/chaoxing/shuakeDriver";
+import type { PendingWorkTask, WorkAttachment } from "./adapters/chaoxing/shuakeDriver";
 import type { SpeedState } from "./adapters/chaoxing/shuakeDriver";
 import type { AnswerPageQuestion } from "./adapters/chaoxing/answer";
 import { parseTypeSummary } from "./core/triage";
@@ -81,7 +103,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.1.10";
+export const VERSION = "4.3.6";
 /** 是否自动从详情页跳到答题页（宿主可关）。 */
 let autoAdvance = true;
 /** 启动时从 sessionStorage 恢复（页面导航后不丢）。 */
@@ -172,7 +194,19 @@ registerCommand("tryNativeSubmit", (arg) => {    const a = (arg ?? {}) as { conf
   registerCommand("checkWorkState", () => {    const w = window as unknown as Record<string, unknown>;    const g = (id: string): string => {      const el = document.getElementById(id) as HTMLInputElement | null;      return el ? String(el.value ?? "") : "(无此元素)";    };    const info = {      workId: g("workRelationId"),      answerId: g("workRelationAnswerId"),      status: g("status"),      stuStatus: g("stuStatus"),      workAnswerId: g("workAnswerId"),      tempSave: g("tempSave"),      questionDataType: g("questionDataType"),      limitWorkSubmitTimes: g("limitWorkSubmitTimes"),      addTimes: g("addTimes"),      workTimesEnc: g("workTimesEnc"),      isWorkEnd: g("isWorkEnd"),      loc: location.href.slice(0, 160),    };    reportLog("warn", `[workState] ${JSON.stringify(info)}`);
     /** 再试页面全局变量 */
     const globals: Record<string, unknown> = {};    for (const k of ["stuStatus", "workStatus", "status", "isWorkEnd", "submitTimes", "workEnd"]) {      try {        if (w[k] !== undefined) globals[k] = w[k];      } catch {        /* ignore */
-      }    }    reportLog("warn", `[workState] globals=${JSON.stringify(globals)}`);  });
+      }    }    reportLog("warn", `[workState] globals=${JSON.stringify(globals)}`);
+    /** FR-09c：结构上报限次/限时，供宿主随课做题 Runner 判定跳过/只暂存。 */
+    const asNum = (s: string): number => {
+      const m = /-?\d+/.exec(s ?? "");
+      return m ? parseInt(m[0] ?? "0", 10) : -1;
+    };
+    report({
+      kind: "workState",
+      limitWorkSubmitTimes: asNum(info.limitWorkSubmitTimes),
+      addTimes: asNum(info.addTimes),
+      isWorkEnd: /true|1|结束|截止/i.test(info.isWorkEnd),
+    });
+  });
   /**  
 * **在详情页点「重做」按钮**（2026-11-15 加）。  
 *  
@@ -413,10 +447,27 @@ try {      const el = document.querySelector<HTMLInputElement>("#enc");      if 
   /** 拉某章节的任务卡片（需要章节验证码）。 */  registerCommand("shuakeTasks", async (arg) => {    const a = (arg ?? {}) as {      courseId?: string;      clazzId?: string;      cpi?: string;      chapterId?: string;      verifyCode?: string;    };    try {      const u =        `/mooc-ans/mycourse/studentstudyAjax?courseId=${a.courseId}&clazzid=${a.clazzId}` +        `&chapterId=${a.chapterId}&cpi=${a.cpi}&verificationcode=${encodeURIComponent(a.verifyCode ?? "")}` +        `&mooc2=1&toComputer=&microTopicId=0&editorPreview=0&isPreviewVideo=false` +        `&videoWidth=0&videoHeight=0&targetVideoJobId=&cardIndex=0`;      const res = await fetch(u, { credentials: "include" });      const html = await res.text();      const tasks = parseTaskCards(html);      report({ kind: "shuakeTasks", tasks });      reportLog("info", `拉到 ${tasks.length} 个任务`);    } catch (e) {      report({        kind: "error",        msg: `拉任务失败：${e instanceof Error ? e.message : String(e)}`,      });    }  });
   /**   * **诊断：把活页面里每个 video 的完整状态打出来**（2026-11-08 加）。   *   * ## 为什么要这个   *   * 用户截图：进度条 `0:00 / 7:35` 不动、看不出刷没刷上。   * autoTick 日志显示 `video=1 rate=16 playing=false t=0/455s` 反复归零，   * 说明不是定时器问题，而是**视频本身没在播 / 被重置**。   *   * 光看 `paused` 不够，得看 `readyState`（有没有数据）、`networkState`、   * `error`、`currentSrc`、`muted`、`autoplay`，以及 iframe 的 src。   * 一次打印完，别再靠猜。   */  registerCommand("shuakeDiagVideo", () => {    const out: Record<string, unknown>[] = [];    const docs = allDocsForDiag(document);    for (const d of docs) {      const frames = Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[];      for (const f of frames) {        out.push({          kind: "iframe",          src: (f.getAttribute("src") ?? "").slice(0, 140),          id: f.id || "",          cls: (f.className || "").slice(0, 60),        });      }      const vs = Array.from(d.querySelectorAll("video")) as HTMLVideoElement[];      for (const v of vs) {        out.push({          kind: "video",          paused: v.paused,          ended: v.ended,          currentTime: Math.round(v.currentTime * 10) / 10,          duration: Math.round((v.duration || 0) * 10) / 10,          playbackRate: v.playbackRate,          readyState: v.readyState,          networkState: v.networkState,          muted: v.muted,          autoplay: v.autoplay,          hasError: !!v.error,          errorCode: v.error?.code ?? 0,          currentSrc: (v.currentSrc || "").slice(0, 120),          videoWidth: v.videoWidth,          videoHeight: v.videoHeight,        });      }    }    reportLog("info", "DIAGVIDEO " + JSON.stringify(out).slice(0, 4000));  });
   /** 诊断用的：收集 document + 同源 iframe（与 shuakeDriver 的 allDocs 同理）。 */  function allDocsForDiag(doc: Document, depth = 0): Document[] {    if (depth > 4) return [doc];    const out: Document[] = [doc];    let frames: HTMLIFrameElement[] = [];    try {      frames = Array.from(doc.querySelectorAll("iframe")) as HTMLIFrameElement[];    } catch {      return out;    }    for (const f of frames) {      try {        const inner = f.contentDocument;        if (inner) out.push(...allDocsForDiag(inner, depth + 1));      } catch {        /* 跨域 */      }    }    return out;  }
-  /**   * 设置倍速并保持播放（铁律 5：只做页面级操作，不伪造进度上报）。   */  registerCommand("shuakeSetSpeed", (arg) => {    const a = (arg ?? {}) as { rate?: number };    const rate = a.rate ?? DEFAULT_SPEED;
+  /**   * 设置倍速并保持播放（铁律 5：只做页面级操作，不伪造进度上报）。   */  registerCommand("shuakeSetSpeed", (arg) => {    const a = (arg ?? {}) as { rate?: number };
+    /**
+     * ⚠️ **「极速」档改按 2x 真播执行**（2026-12-16 实测结论，马原真实数据）。
+     *
+     * 极速的原理是每轮 `currentTime += 60` 跳段，界面上「实测 20~44x」很好看，
+     * 但学习通的任务点是**按累计观看时长**判的 —— 跳过去的段落一秒都不算：
+     *
+     * - 21:14~21:33 极速推进 8 节 → 服务端「已完成」2 → 2（一点没涨）
+     * - 21:41 再极速刷完导论3（APP 显示 100%）→ 退出重进仍是 2/109
+     * - 22:00 起改 2x 真播 28 分钟 → 服务端 2 → 5（**+3 个任务点**）
+     *
+     * 所以这里把 3 及以上一律压成 2：用户点「极速」实际得到的是 2x 真播，
+     * 不再白耗时间给一个服务端不认的数字。真正的提速上限就是媒体层 2x。
+     */
+    const rate = Math.min(a.rate ?? DEFAULT_SPEED, MAX_MEDIA_SPEED);
+    if ((a.rate ?? 0) > MAX_MEDIA_SPEED) {
+      reportLog("warn", `「极速」跳段服务端不记任务点（实测无效）→ 已改为 ${MAX_MEDIA_SPEED}x 真实播放`);
+    }
     /**     * **手动换挡要同步更新自锁目标**（2026-11-09 加）。     *     * 否则用户点 2x、而自锁里还是 16x，`playbackRate` 会被     * 静默改写回 16 —— 用户会觉得"点了没反应"。     * ⚠️ 自锁目标钳到媒体层上限（2026-11-12）：极速档 rate=3 时     *    媒体实际只能 2x，守卫目标若是 3 会把 2x 写回 3 造成拉锯。     */    guardTargetRate = Math.min(rate, MAX_MEDIA_SPEED);
     /**     * **用户手动选档 → 暂停自动试探**（2026-11-13 加）。     *     * 自适应本来会在 1x / 2x / 极速 之间自己升降；     * 但用户明确点了某一档时，应该**尊重手动选择**，别过几秒又给改回去。     * 这里让探针冷静 10 轮（约 30 秒），并同步档位索引。     */    noteManualSpeed();    const manualIdx = AUTO_TIERS.indexOf(rate);    if (manualIdx >= 0) autoTierIdx = manualIdx;
-    /** 自动刷课开着时，让它后续每轮也用这个新倍速。 */    if (autoTimer !== null) {      autoRate = rate;      saveAuto({ rate });    }    const st = setSpeed(document, rate);    report({ kind: "shuakeSpeed", ...st });    reportLog(      "info",      `倍速 ${st.rate}x（video ${st.videoCount} 个，${st.playing ? "播放中" : "未播放"}，` +        `${st.currentTime}/${st.duration}s）`,    );  });
+    /** 自动刷课开着时，让它后续每轮也用这个新倍速。 */    if (autoOn) {      autoRate = rate;      saveAuto({ rate });    }    const st = setSpeed(document, rate);    report({ kind: "shuakeSpeed", ...st });    reportLog(      "info",      `倍速 ${st.rate}x（video ${st.videoCount} 个，${st.playing ? "播放中" : "未播放"}，` +        `${st.currentTime}/${st.duration}s）`,    );  });
   /**   * 读当前倍速/播放状态。   *   * ⚠️ **2026-11-08 修「选了 16x 但 UI 显示 1.0x」**。   *   * 原来用 `readSpeed(document)`，它只读 `videos(doc)[0].playbackRate`。   * 但页面里可能有多个 video（顶层占位 + iframe 内真播放器），   * `readSpeed` 读到的那个 1.0x 的，跟 `setSpeed` 设倍速的那个不是同一个。   *   * 现在改用 `setSpeed(document, 当前目标倍速)` —— 与自动刷课 `autoTick`   * **同一份数据、同一个 video 列表**，且顺手把倍速保持住（幂等，不会重复点控件）。   */  registerCommand("shuakeStatus", () => {    /**     * ⚠️ **纯读，不调 setSpeed**（2026-11-08 修「点一次看一秒」）。     *     * 上一版让 2 秒一次的 `shuakeStatus` 也走 `setSpeed()` 去"保持倍速"。     * 但 `setSpeed` 会点页面倍速控件、改 `playbackRate`，学习通自己的     * 播放器状态机会把它当成一次交互 → 视频被暂停、currentTime 归零。     * 这就是用户截图里「点一次看一秒」、autoTick 日志 `t=0↔1` 反复重置的来源。     *     * 状态轮询就该只轮询。倍速由 `shuakeSetSpeed` 和 `autoTick` 负责设置。     */    const st = readSpeed(document);
     /**     * ⚠️ **用户点过播放、但视频还没真的起来** → 帮一次（2026-12-02 加）。     *     * 触发场景：《大学体育5》1.3 这类 `preload="none"` 的视频，点「播放本节」时     * 元数据还在下载，`play()` 必然落空。`ensurePlaying` 已挂 `loadedmetadata` 自愈，     * 但如果元数据到得慢、或那次回调没赶上，就需要再兜一层。     *     * 这里**只在用户明确点过播放**（`__xxtWantPlay` 为 true）且当前确实暂停时才补，     * 不做无条件播放 —— 保证「用户点暂停后不会被轮询偷偷播起来」。     * 一旦真播起来就清标记，恢复正常纯读语义。     */    const w = window as unknown as Record<string, unknown>;    if (w["__xxtWantPlay"] === true) {      if (st.playing) {        w["__xxtWantPlay"] = false;      } else {        try { ensurePlaying(document); } catch { /* ignore */ }      }    }    report({      kind: "shuakeSpeed",      ...st,      auto: autoTimer !== null,      autoAction: stateLastAutoAction || undefined,      /** 2026-12-01：让 2 秒轮询也带文档进度，文档类进度条才会动。 */      docProgress: st.docProgress,      sectionDone: st.sectionDone,      manualPlaying: !!(window as unknown as Record<string, unknown>)["__xxtManualPlay"],    });  });
   /** 自动刷课最近一次动作（给 shuakeStatus 一起带上去，UI 能看到）。 */  let stateLastAutoAction: string | null = null;
@@ -584,13 +635,54 @@ try {      const el = document.querySelector<HTMLInputElement>("#enc");      if 
   const ANSWER_URL_KEY = "xxt_answer_url";  function saveAnswerUrl(u: string): void {    try {      if (u && u.includes("/work/phone/doHomeWork")) {        sessionStorage.setItem(ANSWER_URL_KEY, u);      }    } catch {      /* ignore */
     }  }  function loadAnswerUrl(): string {    try {      return sessionStorage.getItem(ANSWER_URL_KEY) ?? "";    } catch {      return "";    }  }  // 页面加载时先恢复（上一次导航前挂起的请求）
 pendingCollect.value = loadPending();  // ── 自动刷课的推进循环（2026-11-04 加）──────────────────────────  //  // 之前只有**单次命令**（设倍速 / 播 / 下一节 / 滚），没有把它们串起来的循环 ——  // 也就是"播完自动进下一节"这一步没做（《开发文档》§22.4 待办第 1、9 条）。  //  // ⚠️ **循环必须跑在注入脚本里**（它要持续观察页面），但**开关要能跨页面存活** ——  //    每次导航注入脚本都会重新执行，所以状态存 sessionStorage。  //  // ⚠️ **铁律 5 仍然成立**：循环只做「保持播放 / 重设倍速 / 点下一节 / 文档下滚」  //    这些**人工也能做**的页面级操作，绝不碰 `/multimedia/log` 等上报接口。
-  const AUTO_KEY = "xxt_shuake_auto";  const AUTO_INTERVAL_MS = 3000;  let autoTimer: number | null = null;  let autoRate = DEFAULT_SPEED;  let autoNextClickedAt = 0;
+  const AUTO_KEY = "xxt_shuake_auto";
+  /**
+   * **推进循环间隔（2026-12-16 改 3000 → 1200）**。
+   *
+   * 真机实测（《马克思主义基本原理概论》导论2，1259s）：极速档每次 seek
+   * 前跳 60s 之后都要重新缓冲 6~10 秒（CDN sd.mp4、手机 wifi 带宽有限），
+   * 而 `readyState < 2` 时不能跳 —— 于是"跳一次、等缓冲 3 轮(9s)、再跳"
+   * 的节奏下等效只有 2.4~2.8x。
+   * 间隔压到 1.2 秒，缓冲一就绪就立刻补跳，把等待窗口从 9s 缩到 1~2s。
+   */
+  const AUTO_INTERVAL_MS = 1200;  let autoTimer: number | null = null;
+  /**
+   * **自动刷课总开关（与定时器解耦）**（2026-12-16 加）。
+   *
+   * 原来各处判断都写 `autoTimer !== null`。但这条链有两个驱动源：
+   * 页面自己的 setInterval（`autoTimer`）和宿主每 3 秒下发的 `shuakeTick`。
+   * 页面被 Chromium 节流时 setInterval 可能被清掉/不跑，`autoTimer` 变 null，
+   * 于是**暂停自愈、倍速自锁、自适应试探全部悄悄失效** ——
+   * 真机表现就是"自动刷课看着在跑，但倍速始终 1x、卡住没人救"。
+   * 现在统一用 `autoOn` 表示"用户开着自动刷课"，守卫只看它。
+   */
+  let autoOn = false;  let autoRate = DEFAULT_SPEED;  let autoNextClickedAt = 0;
+  /**
+   * FR-09c 随课做题开关（宿主下发，存 sessionStorage 跨页面导航保留）。
+   * 只有打开时，autoTick 才会在"本节还有未完成章节测验"处停下并上报 shuakeNeedWork；
+   * 关闭时完全走老逻辑（忽略测验），保证与 4.2.19 行为一致。
+   */
+  const DO_WORK_KEY = "xxt_do_work";
+  let doWorkEnabled = false;
+  try { doWorkEnabled = sessionStorage.getItem(DO_WORK_KEY) === "1"; } catch { /* ignore */ }
   /**  
 * **上一轮 autoTick 的时间戳**（2026-11-27 加）。  
 * 后台时宿主每 3 秒下发 shuakeTick 直接驱动（绕开 Chromium 对隐藏页  
 * 定时器的节流）；前台时页面 setInterval 也在跑。2 秒最小间隔守卫  
 * 保证两路驱动谁先到谁跑、不会一轮跑两次（极速档 seek 不会翻倍）。   */
   let lastAutoTickAt = 0;
+  /**  
+* **卡顿自救：连续几轮"在播但进度不动"就轻推一下**（2026-12-16 加）。  
+*  
+* 真机现象（新号《形势与政策》1.1）：界面显示"正在刷课"、日志 `playing=true`，  
+* 但 `t` 在 16s 卡了约 2 分钟才自己恢复 —— 用户看到的就是"在刷，进度一点不涨"。  
+* 这是学习通播放器停在缓冲/等心跳的状态，`play()` 已经返回 resolve 但媒体没推进。  
+*  
+* 做法（仍是页面级操作）：连续 3 轮（≈9 秒）`currentTime` 没变且 paused=false 时，  
+* 把 currentTime 往前推 0.4 秒再 `play()` —— 等价于用户手动点一下进度条，  
+* 通常能立刻把缓冲器踢活。只推 0.4s，不影响真实进度上报。   */
+  let stallTickT = -1;
+  let stallTicks = 0;
   /** 上次自动诊断时间（避免每轮都刷日志）。 */
   let lastDiagVideoAt = 0;
 /** 检测不到 video 诊断的限流时间戳（2026-11-13 加，30 秒最多一条）。 */
@@ -620,7 +712,7 @@ let lastDocUrl = "";let lastDocUrlChangedAt = 0;
 }  }
 
   /** 停掉自动推进。 */
-  function stopAuto(): void {    if (autoTimer !== null) {      clearInterval(autoTimer);      autoTimer = null;    }
+  function stopAuto(): void {    autoOn = false;    if (autoTimer !== null) {      clearInterval(autoTimer);      autoTimer = null;    }
     /**    
 * **同时解除倍速自锁**（2026-11-09 加）。    
 *    
@@ -672,7 +764,7 @@ let lastDocUrl = "";let lastDocUrlChangedAt = 0;
           /**          
 * 手动播放也要自愈（2026-12-01）：原来的 `autoTimer === null` 直接 return          
 * 让"播放本节"点了立刻被学习通暂停。现在只要装过守卫（手动/自动均可）就恢复。           */
-          if (autoTimer === null && !(window as unknown as Record<string, unknown>)["__xxtManualPlay"]) return;          const now = Date.now();          if (now - lastPauseRescueAt < 1000) return;          lastPauseRescueAt = now;          try {            v.muted = true;            const p = v.play();            if (p && typeof (p as Promise<void>).catch === "function") {              (p as Promise<void>).catch(() => {                /* 被拒就等下一轮 autoTick */
+          if (!autoOn && autoTimer === null && !(window as unknown as Record<string, unknown>)["__xxtManualPlay"]) return;          const now = Date.now();          if (now - lastPauseRescueAt < 1000) return;          lastPauseRescueAt = now;          try {            v.muted = true;            const p = v.play();            if (p && typeof (p as Promise<void>).catch === "function") {              (p as Promise<void>).catch(() => {                /* 被拒就等下一轮 autoTick */
               });            }            reportLog("debug", "[pauseGuard] 被暂停，已自动恢复播放");          } catch {            /* ignore */
           }        });        reportLog("debug", "[pauseGuard] 已给 video 挂暂停自愈");      } catch {        /* ignore */
       }    }
@@ -701,8 +793,50 @@ let lastDocUrl = "";let lastDocUrlChangedAt = 0;
 * ⚠️ iframe 是独立 window、有自己的 `HTMLMediaElement.prototype`，  
 *    所以必须**逐层给 iframe 也装**（每轮 autoTick 补装一次）。   */
   let guardTargetRate = DEFAULT_SPEED;  let rateGuardOn = false;
+  /** 极速档时是否拦播放器回写 currentTime（防拖拽）；见 installRateGuardFor 里的注释。 */
+  let seekLockOn = false;
+  /** 被拦掉的回写次数（日志用）。 */
+  let seekWriteBlocked = 0;
+  /** 本节见过的最大进度 / 连续没有新高的轮数（极速档净进度兜底用）。 */
+  let progressHigh = 0;
+  let progressFlatTicks = 0;
   /** 已经装过劫持的 window（用数组持有引用，避免 WeakSet 泛型麻烦）。 */
-  const guardedWindows: unknown[] = [];  function installRateGuardFor(win: Window): void {    if (guardedWindows.includes(win)) return;    guardedWindows.push(win);    try {      const proto = (win as unknown as { HTMLMediaElement?: typeof HTMLMediaElement })        .HTMLMediaElement?.prototype;      if (!proto) return;      const desc = Object.getOwnPropertyDescriptor(proto, "playbackRate");      if (!desc || typeof desc.set !== "function" || typeof desc.get !== "function") return;      const rawGet = desc.get;      const rawSet = desc.set;      // 1. 劫持 setter：非目标值改写成目标值
+  const guardedWindows: unknown[] = [];  function installRateGuardFor(win: Window): void {    if (guardedWindows.includes(win)) return;    guardedWindows.push(win);    try {      const proto = (win as unknown as { HTMLMediaElement?: typeof HTMLMediaElement })        .HTMLMediaElement?.prototype;      if (!proto) return;      const desc = Object.getOwnPropertyDescriptor(proto, "playbackRate");      if (!desc || typeof desc.set !== "function" || typeof desc.get !== "function") return;      const rawGet = desc.get;      const rawSet = desc.set;
+      /**
+       * **currentTime 回写拦截**（2026-12-16 加，专治播放器防拖拽）。
+       *
+       * 实证：《马克思主义基本原理概论》导论2 里我们 `currentTime = 775`，
+       * 下一轮读回来又是 715 —— 播放器在 `seeking/timeupdate` 里把它写回
+       * "合法位置"。这里把**不是我们写的**赋值直接丢掉（只在极速档开启），
+       * 让那一跳真正站住。我们自己写之前会先打一个 `__xxtSeekAllowAt` 时间戳
+       * （见适配器 `allowSeekWrite`），300ms 内视为合法。
+       */
+      const ctDesc = Object.getOwnPropertyDescriptor(proto, "currentTime");
+      if (ctDesc && typeof ctDesc.set === "function" && typeof ctDesc.get === "function") {
+        const rawCtGet = ctDesc.get;
+        const rawCtSet = ctDesc.set;
+        Object.defineProperty(proto, "currentTime", {
+          configurable: true,
+          enumerable: ctDesc.enumerable,
+          get(this: HTMLMediaElement) {
+            return rawCtGet.call(this) as number;
+          },
+          set(this: HTMLMediaElement, v: number) {
+            if (rateGuardOn && seekLockOn) {
+              const w = this.ownerDocument?.defaultView as unknown as
+                | { __xxtSeekAllowAt?: number }
+                | null;
+              const at = w?.__xxtSeekAllowAt ?? 0;
+              if (Date.now() - at > 300) {
+                /** 不是我们写的 → 丢弃（播放器想拉回原位）。 */
+                seekWriteBlocked += 1;
+                return;
+              }
+            }
+            rawCtSet.call(this, v);
+          },
+        });
+      }      // 1. 劫持 setter：非目标值改写成目标值
 Object.defineProperty(proto, "playbackRate", {        configurable: true,        enumerable: desc.enumerable,        get(this: HTMLMediaElement) {
           return rawGet.call(this) as number;        },        set(this: HTMLMediaElement, v: number) {          /** 自动刷课开着时锁死目标倍速；关着时放行。 */
           if (rateGuardOn && typeof v === "number" && Math.abs(v - guardTargetRate) > 0.001) {            rawSet.call(this, guardTargetRate);            return;          }          rawSet.call(this, v);        },      });      // 2. 拦截 ratechange 事件（捕获阶段）
@@ -728,7 +862,7 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
     }
   }
   /** 给 document + 所有同源 iframe 装倍速劫持。 */
-  function installRateGuard(target: number): void {    guardTargetRate = target;    rateGuardOn = autoTimer !== null;    installRateGuardFor(window);    const walk = (d: Document, depth: number) => {      if (depth > 4) return;      let frames: HTMLIFrameElement[] = [];      try {        frames = Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[];      } catch {        return;      }      for (const f of frames) {        try {          const w = f.contentWindow;          if (w) {            installRateGuardFor(w);            if (f.contentDocument) walk(f.contentDocument, depth + 1);          }        } catch {          /* 跨域 */
+  function installRateGuard(target: number, seekLock = false): void {    guardTargetRate = target;    rateGuardOn = autoOn;    seekLockOn = autoOn && seekLock;    installRateGuardFor(window);    const walk = (d: Document, depth: number) => {      if (depth > 4) return;      let frames: HTMLIFrameElement[] = [];      try {        frames = Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[];      } catch {        return;      }      for (const f of frames) {        try {          const w = f.contentWindow;          if (w) {            installRateGuardFor(w);            if (f.contentDocument) walk(f.contentDocument, depth + 1);          }        } catch {          /* 跨域 */
         }      }    };    walk(document, 0);  }
   /**  
 * **自动试探最优倍速**（2026-11-13 加，用户要求「自己提速尝试」）。  
@@ -751,20 +885,517 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 * ⚠️ 只改 `autoRate`（自动刷课用），不改宿主 `state.speed`（UI 选中态），  
 *    避免 chip 自己乱跳让用户困惑；变档用 `reportLog` 明确告知。   */
   /** 三档：1x / 2x / 极速(3)。数学上是固定长度，用 as const 让索引类型安全。 */
-  const AUTO_TIERS: readonly number[] = [1, 2, 3];  let autoTierIdx = 0;  let autoGoodStreak = 0;  let autoBadStreak = 0;  let autoCooldown = 0;
+  /**
+   * **自适应试探最高只到 2x 档**（2026-12-16 定）。
+   *
+   * 真机实证：《马克思主义基本原理概论》导论3 用极速（2x + 每轮 seek 60s）刷到片尾，
+   * APP 侧显示「本节已刷完」，但服务端任务点**不计**（已完成数没变）。
+   * 学习通按"累计观看时长"判任务点，跳过去的段落不算时长 ——
+   * 位置再快也没用。所以自动试探不再自己升极速，极速只由用户手动点选。
+   */
+  const AUTO_PROBE_MAX_IDX = 1;
+  const AUTO_TIERS: readonly number[] = [1, 2, 3];  let autoTierIdx = 0;  /** 这个课的播放器把 seek 拉回过（2026-12-16）→ 不再往上试到极速。 */  let seekBlockedEver = false;  let autoGoodStreak = 0;  let autoBadStreak = 0;  let autoCooldown = 0;
   /** 手动换挡后的免疫轮数。 */
   let autoManualHold = 0;
   /** 自动试探是否启用（默认开；用户关自动刷课时重置）。 */
   let autoProbeEnabled = true;  function noteManualSpeed(): void {    autoManualHold = 10;    autoGoodStreak = 0;    autoBadStreak = 0;    reportLog("debug", "[autoProbe] 用户手动选档，暂停自动试探 10 轮");  }
   /**  
 * 根据这一轮的状态决定是否换档。返回本轮实际要用的 rate。   */
-  function autoProbeTick(st: SpeedState): number {    if (!autoProbeEnabled || autoTimer === null) return autoRate;    if (st.videoCount <= 0) return autoRate; // 没视频别瞎试
+  function autoProbeTick(st: SpeedState): number {    if (!autoProbeEnabled || !autoOn) return autoRate;    if (st.videoCount <= 0) return autoRate; // 没视频别瞎试
     if (autoManualHold > 0) {      autoManualHold--;      return autoRate;    }    if (autoCooldown > 0) {      autoCooldown--;      return AUTO_TIERS[autoTierIdx] ?? autoRate;    }    const eff = st.effRate ?? 0;    const curTier = AUTO_TIERS[autoTierIdx] ?? 2;
     /** 卡住：没在播，或实测速度长期上不去。 */
     const bad = !st.playing || (eff > 0 && eff < 1.2);    if (bad) {      autoGoodStreak = 0;      autoBadStreak++;      if (autoBadStreak >= 2 && autoTierIdx > 0) {        autoTierIdx--;        autoCooldown = 5;        autoBadStreak = 0;        const nt = AUTO_TIERS[autoTierIdx] ?? 2;        reportLog(          "info",          `[autoProbe] 实测偏慢（eff=${eff.toFixed(2)}, playing=${st.playing}）→ 降档到 ${nt === 3 ? "极速" : nt + "x"}`,        );        return nt;      }      return curTier;    }
     /** 顺畅：在播且速度达标。 */
-    autoBadStreak = 0;    const expectMin = curTier === 3 ? 2.0 : curTier === 2 ? 1.6 : 1.0;    if (st.playing && eff >= expectMin) {      autoGoodStreak++;      if (autoGoodStreak >= 3 && autoTierIdx < AUTO_TIERS.length - 1) {        autoTierIdx++;        autoCooldown = 5;        autoGoodStreak = 0;        const nt = AUTO_TIERS[autoTierIdx] ?? 2;        reportLog(          "info",          `[autoProbe] 运行顺畅（eff=${eff.toFixed(2)}）→ 升档到 ${nt === 3 ? "极速" : nt + "x"}`,        );        return nt;      }    } else {      autoGoodStreak = 0;    }    return curTier;  }  function autoTick(): void {    /** 双路驱动防重：距上一轮不足 2 秒直接跳过（见 lastAutoTickAt 注释）。 */
-    const tickNow = Date.now();    if (tickNow - lastAutoTickAt < 2000) return;    lastAutoTickAt = tickNow;
+    autoBadStreak = 0;    /**    
+* ⚠️ **1x 档的及格线放到 0.9**（2026-12-16 修「永远停在 1x」）。    
+*    
+* 实测问题：选 2x 后实测恒 1.0x，永远升不上去。原因之一是    
+* 1x 档要求 `eff >= 1.0` 才记"顺畅"，而 EMA 平滑后的值长期在    
+* 0.97~1.00 之间抖（采样间隔 3s、浏览器有时掉帧），几乎不可能连续    
+* 3 轮都 ≥1.0 ⇒ 永远不升档。放低到 0.9 只影响"稳定在 1x"这一档，    
+* 2x/极速档的门限（1.6 / 2.0）不动，仍然能挡住真跑不动的机器。     */
+    const expectMin = curTier === 3 ? 2.0 : curTier === 2 ? 1.6 : 0.9;    if (st.playing && eff >= expectMin) {      autoGoodStreak++;      if (autoGoodStreak >= 3 && autoTierIdx < AUTO_PROBE_MAX_IDX && !(seekBlockedEver && AUTO_TIERS[autoTierIdx + 1] === 3)) {        autoTierIdx++;        autoCooldown = 5;        autoGoodStreak = 0;        const nt = AUTO_TIERS[autoTierIdx] ?? 2;        reportLog(          "info",          `[autoProbe] 运行顺畅（eff=${eff.toFixed(2)}）→ 升档到 ${nt === 3 ? "极速" : nt + "x"}`,        );        return nt;      }    } else {      autoGoodStreak = 0;    }    return curTier;  }  /**
+   * **去本章第 2 张卡（`num=1`）里找章节测验的真实地址**（2026-12-17 加）。
+   *
+   * ## 为什么必须这么绕
+   *
+   * `knowledge/cards?num=0` 只有视频卡；章节测验在**同章 `num=1` 卡**里，
+   * 且那个 work 模块的 `<iframe>` **没有 `src` 属性** —— 地址是页面 JS 现场生成的。
+   * 线上直连验证过：自己按 `/work/phone/doHomeWork?...` 拼参数 → 「信息提示」空页；
+   * 换个 enc / 加 knowledgeid 都不行。**唯一可靠的办法是让页面自己渲染一次**。
+   *
+   * 做法：建一个**离屏 iframe** 把 `num=1` 那张卡加载进来（同源，能读 DOM），
+   * 等它的 work 模块 iframe 把 `src` 生成出来，原样取走交给宿主主 WebView 打开
+   * —— 等价于用户手点「章节测验」。
+   *
+   * ## 判定为"没有测验"的情形
+   *  - `mArg.attachments` 里没有 `module="work"`（整章只有视频/文档）；
+   *  - 有 work 但容器已带 `.ans-job-finished`（测验做过了）；
+   *  - 12 秒内 work iframe 一直没 src。
+   */
+  function probeChapterQuiz(): Promise<PendingWorkTask[]> {
+    const cp = cardParams(document);
+    if (!cp) {
+      reportLog("warn", "随课做题：卡片页里读不到 clazzid/courseid/knowledgeid，跳过测验探测");
+      return Promise.resolve([]);
+    }
+
+    /** 离屏加载一个地址，轮询里用 `check` 判定"到了/没有"，超时返回 null。 */
+    const offscreen = <T>(
+      url: string,
+      label: string,
+      ms: number,
+      check: (d: Document, w: Window) => T | null,
+    ): Promise<T | null> =>
+      new Promise((resolve) => {
+        const startedAt = Date.now();
+        const f = document.createElement("iframe");
+        /** 打标记：刷课判定（collectDocs）会跳过这个离屏帧，见驱动侧注释。 */
+        f.id = "xxt-quiz-probe";
+        f.style.cssText =
+          "position:fixed;left:-9999px;top:0;width:390px;height:600px;border:0;opacity:0.01;pointer-events:none;";
+        f.setAttribute("aria-hidden", "true");
+        let settled = false;
+        let timer = 0;
+        const done = (v: T | null, why: string) => {
+          if (settled) return;
+          settled = true;
+          if (timer) window.clearInterval(timer);
+          try {
+            f.remove();
+          } catch {
+            /* ignore */
+          }
+          reportLog("info", `随课做题：${label} 探测结束（${why}）`);
+          resolve(v);
+        };
+        try {
+          f.src = url;
+          document.body.appendChild(f);
+        } catch (e) {
+          done(null, `建离屏 iframe 失败：${e instanceof Error ? e.message : String(e)}`);
+          return;
+        }
+        timer = window.setInterval(() => {
+          if (Date.now() - startedAt > ms) {
+            done(null, `${Math.round(ms / 1000)}s 超时`);
+            return;
+          }
+          let d: Document | null = null;
+          let w: Window | null = null;
+          try {
+            d = f.contentDocument;
+            w = f.contentWindow;
+          } catch {
+            return;
+          }
+          if (!d || !w) return;
+          let v: T | null = null;
+          try {
+            v = check(d, w);
+          } catch {
+            return;
+          }
+          if (v !== null) done(v, "命中");
+        }, 400);
+      });
+
+    /**
+     * 看第 num 张卡里的 work 任务点：`none` = 这张卡没测验；
+     * `done` = 测验已完成；`todo` = 有未完成的测验。
+     */
+    type CardScan = { kind: "none" } | { kind: "done" } | { kind: "todo"; att: WorkAttachment };
+    const scanCard = (num: number) =>
+      offscreen<CardScan>(cardsUrl(cp, num), `第 ${num} 张卡`, 8_000, (d, w) => {
+        const atts = workAttachments(w);
+        if (atts.length === 0) {
+          /** 卡片加载完还没有 work 任务点 → 这张卡确认没测验。 */
+          return d.readyState === "complete" ? ({ kind: "none" } as CardScan) : null;
+        }
+        let finished = false;
+        try {
+          finished = !!d.querySelector(".ans-job-finished");
+        } catch {
+          /* ignore */
+        }
+        return finished ? ({ kind: "done" } as CardScan) : ({ kind: "todo", att: atts[0]! } as CardScan);
+      });
+
+    /**
+     * **用 fetch 验入口，而不是用 iframe 验**（2026-12-17 改）。
+     *
+     * 原因：真机实测 `api/work` 在离屏 iframe 里自检"通过"（iframe 里存在
+     * `[id^='question']` 这种泛匹配节点），但宿主打开后 `collectPaper` 抓到的
+     * HTML 里**一道题都没有** → `题目数=0`。采集本来就靠 fetch，所以校验也必须
+     * 直接看 fetch 回来的 HTML 有没有题目容器，二者才对得上。
+     */
+    const quizHtmlOk = (html: string): boolean =>
+      /class="[^"]*\bquestionLi\b/.test(html) ||
+      /class="[^"]*\bTiMu\b/.test(html) ||
+      /singleQuesId/.test(html) ||
+      /class="[^"]*\bmark_item\b/.test(html) ||
+      /stem_answer/.test(html);
+
+    const probeByFetch = async (url: string): Promise<{ ok: boolean; why: string }> => {
+      try {
+        const r = await fetch(url, { credentials: "include" });
+        const html = await r.text();
+        if (quizHtmlOk(html)) {
+          /**
+           * 顺手报一下**有没有混淆字体**：`font-cxsecret` 在的话题干是乱码
+           * （真机 1.2 章节测验实测：`【单选题】婸揙揘能揕出揝揖揜（）`），
+           * AI 看不懂就只能拿 0 分，所以这一项必须记进日志。
+           */
+          const obf = html.includes("font-cxsecret");
+          return { ok: true, why: `HTTP ${r.status} 长度${html.length} 混淆字体=${obf ? "有" : "无"}` };
+        }
+        const clean = html
+          .replace(/<script[\s\S]*?<\/script>/gi, " ")
+          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<[^>]+>/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const hint = ["已过期", "信息提示", "无权限", "无效", "请重新", "已关闭", "登录"]
+          .filter((k) => clean.includes(k))
+          .join("/");
+        const m = html.match(/doHomeWork[^"'\\\s]{0,180}/);
+        return {
+          ok: false,
+          why:
+            `HTTP ${r.status} 长度${html.length}` +
+            (hint ? ` 提示[${hint}]` : "") +
+            ` 文字「${clean.slice(0, 70)}」` +
+            (m ? ` 线索=${m[0].slice(0, 160)}` : ""),
+        };
+      } catch (e) {
+        return { ok: false, why: `抓取失败 ${String(e).slice(0, 60)}` };
+      }
+    };
+
+    /**
+     * **找一个"题干不加密"的答题页变体**（2026-12-17 加）。
+     *
+     * `api/work` 会把自己重定向到 `work/doHomeWorkNew?...&isphone=false`，
+     * 那个页面套了 `font-cxsecret` 混淆字体，题干变成乱码
+     * （真机实测：`【单选题】婸揙揘能揕出揝揖揜（）`），AI 根本读不出题。
+     *
+     * 手机版（`isphone=true`）一般不走混淆。所以先抓一次 `api/work` 的 HTML，
+     * 从里面把 `doHomeWorkNew?...` 抠出来，再分别试 `isphone=true/false`，
+     * 谁的 HTML 里没有 `font-cxsecret` 且真有题，就用谁。
+     */
+    const cleanVariant = async (openUrl: string): Promise<string | null> => {
+      try {
+        const r = await fetch(openUrl, { credentials: "include" });
+        const html = await r.text();
+        const m = /work\/doHomeWorkNew\?[^"'\s\\]+/.exec(html) ?? /doHomeWorkNew\?[^"'\s\\]+/.exec(html);
+        if (!m) return null;
+        const base = `https://mooc1.chaoxing.com/mooc-ans/${m[0].replace(/^\/?mooc-ans\//, "").replace(/&amp;/g, "&")}`;
+        const tries: string[] = [];
+        if (/isphone=/.test(base)) {
+          tries.push(base.replace(/isphone=(true|false)/, "isphone=true"));
+          tries.push(base.replace(/isphone=(true|false)/, "isphone=false"));
+        } else {
+          tries.push(`${base}&isphone=true`);
+          tries.push(base);
+        }
+        for (const u of tries) {
+          const rr = await fetch(u, { credentials: "include" });
+          const h = await rr.text();
+          if (quizHtmlOk(h) && !/font-cxsecret/.test(h)) {
+            reportLog("info", "随课做题：找到不加密的答题页变体（isphone 版）");
+            return u;
+          }
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
+
+    const tryNum = async (num: number): Promise<PendingWorkTask[]> => {
+      const r = await scanCard(num);
+      if (!r || r.kind === "none") return [];
+      if (r.kind === "done") {
+        reportLog("info", `随课做题：第 ${num} 张卡的测验已完成，跳过`);
+        return [];
+      }
+      const att = r.att;
+      /** 逐个试候选入口，第一个"真的能抓到题"的才用。 */
+      for (const url of workOpenCandidates(att, cp)) {
+        reportLog("info", `随课做题：本章有测验「${att.title}」，验证入口 ${url.slice(0, 90)}…`);
+        const res = await probeByFetch(url);
+        if (res.ok) {
+          reportLog("info", `随课做题：入口可用（${res.why}）`);
+          /**
+           * 有混淆字体就走"找干净变体"这条路；找不到就照常用原入口
+           * （至少能打开，题干乱码时随课做题会标"需人工"、只暂存不交分）。
+           */
+          if (res.why.includes("混淆字体=有")) {
+            const clean = await cleanVariant(url);
+            if (clean) return [{ url: clean, title: att.title, jobId: att.workId }];
+            reportLog("warn", "随课做题：没找到不加密的答题页，本次只用原入口（题干会乱码）");
+          }
+          return [{ url, title: att.title, jobId: att.workId }];
+        }
+        reportLog("warn", `随课做题：这个入口没抓到题（${res.why}），换下一个`);
+      }
+      reportLog("warn", "随课做题：所有候选入口都没抓到题，本次跳过，先继续刷课");
+      return [];
+    };
+
+    return tryNum(1).then((t) => (t.length > 0 ? t : tryNum(2)));
+  }
+
+  /**
+   * **诊断：混淆字体（`font-cxsecret`）到底能不能在页面里自己还原**（2026-12-17）。
+   *
+   * 章节测验的题干被服务端替换成"看起来像乱码的字"，靠一套定制 woff 才显示成真字
+   * （真机 1.2 章：`【单选题】婸揙揘能揕出揝揖揜（）`）。AI 拿到的是这些假字 → 无法作答。
+   *
+   * 想省掉"逐字截图 + 视觉模型"，就得从字体本身反推：先把 woff 地址挖出来，
+   * 再解析 `post` 表——很多反爬字体在里面留着 `uniXXXX` 这种**真字 unicode** 字形名。
+   * 这一步只写日志，不改行为。
+   */
+  async function probeCxsecretFont(): Promise<void> {
+    let chars = "";
+    try {
+      const nodes = Array.from(document.querySelectorAll(".font-cxsecret"));
+      if (nodes.length === 0) return;
+      for (const n of nodes) chars += n.textContent ?? "";
+    } catch {
+      return;
+    }
+    const uniq = Array.from(new Set(chars.replace(/\s+/g, ""))).slice(0, 12).join("");
+    if (!uniq) return;
+
+    /** 从样式表里找 `@font-face` 的 woff 地址（同源，能直接 fetch）。 */
+    const findUrl = (): string => {
+      for (const sheet of Array.from(document.styleSheets)) {
+        let rules: CSSRule[] = [];
+        try {
+          rules = Array.from(sheet.cssRules ?? []);
+        } catch {
+          continue;
+        }
+        for (const r of rules) {
+          if (!(r instanceof CSSFontFaceRule)) continue;
+          const cd = r.style;
+          if (!(cd.getPropertyValue("font-family") ?? "").includes("cxsecret")) continue;
+          const src = cd.getPropertyValue("src") ?? "";
+          const m = /url\((['"]?)([^'")]+)\1\)/i.exec(src);
+          if (m?.[2]) {
+            try {
+              return new URL(m[2], location.href).toString();
+            } catch {
+              return m[2];
+            }
+          }
+        }
+      }
+      return "";
+    };
+
+    const url = findUrl();
+    reportLog("warn", `字体诊断：样本「${uniq}」@font-face=${url || "没找到"}`);
+    if (!url) return;
+    try {
+      const r = await fetch(url, { credentials: "include" });
+      const buf = new Uint8Array(await r.arrayBuffer());
+      const tag = String.fromCharCode(buf[0]!, buf[1]!, buf[2]!, buf[3]!);
+      reportLog("warn", `字体诊断：下载 ${buf.length} 字节，文件头=${tag}`);
+      /** WOFF 是 zlib 压缩，Chrome 有 DecompressionStream 可以现场解。 */
+      let sfnt = buf;
+      if (tag === "wOFF") {
+        const numTables = (buf[12]! << 8) | buf[13]!;
+        const dir: { tag: string; off: number; clen: number }[] = [];
+        for (let i = 0; i < numTables; i++) {
+          const p = 44 + i * 20;
+          const t = String.fromCharCode(buf[p]!, buf[p + 1]!, buf[p + 2]!, buf[p + 3]!);
+          const off = (buf[p + 4]! << 24) | (buf[p + 5]! << 16) | (buf[p + 6]! << 8) | buf[p + 7]!;
+          const clen = (buf[p + 12]! << 24) | (buf[p + 13]! << 16) | (buf[p + 14]! << 8) | buf[p + 15]!;
+          dir.push({ tag: t, off, clen });
+        }
+        const post = dir.find((d) => d.tag === "post");
+        reportLog("warn", `字体诊断：表=${dir.map((d) => d.tag).join(",")}`);
+        if (post) {
+          const data = buf.slice(post.off, post.off + post.clen);
+          const ds = new DecompressionStream("deflate");
+          const inflated = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(ds)).arrayBuffer());
+          sfnt = inflated;
+          reportLog("warn", `字体诊断：post 解压后 ${inflated.length} 字节`);
+        }
+      }
+      /** 解析 post 表 2.0 的字形名（只取前几个看看格式）。 */
+      if (sfnt.length > 32) {
+        const dv = new DataView(sfnt.buffer, sfnt.byteOffset, sfnt.byteLength);
+        const ver = dv.getUint32(0);
+        const numT = dv.getUint16(4);
+        let postOff = -1;
+        for (let i = 0; i < numT; i++) {
+          const p = 12 + i * 16;
+          const t = String.fromCharCode(sfnt[p]!, sfnt[p + 1]!, sfnt[p + 2]!, sfnt[p + 3]!);
+          if (t === "post") {
+            postOff = dv.getUint32(p + 8);
+            break;
+          }
+        }
+        reportLog("warn", `字体诊断：sfnt 版本=${ver.toString(16)} 表数=${numT} post=${postOff}`);
+        if (postOff > 0 && postOff + 34 < sfnt.length) {
+          const postVer = dv.getUint32(postOff);
+          reportLog("warn", `字体诊断：post 版本=${postVer.toString(16)}`);
+        }
+      }
+    } catch (e) {
+      reportLog("warn", `字体诊断：解析失败 ${String(e).slice(0, 80)}`);
+    }
+  }
+
+  /**
+   * **混淆字体还原**（2026-12-17 新增，`font-cxsecret`）。
+   *
+   * 流程：把页面里 `.font-cxsecret` 用到的假字用**页面自己的字体**画成带编号的字形图
+   * → 上报宿主，由视觉模型认字 → 宿主回 `shuakeOcrMap` → 存映射表
+   * → 之后 `collectPaper` 抓下来的 HTML 会把假字换成真字，AI 就能正常读题。
+   *
+   * 一次最多送 48 个字（6×8 的格子），太长的图模型容易漏行；一整卷的字
+   * 往往也就几十个（题干用词高度重复），通常 1~3 张图就够。
+   */
+  const CX_BATCH = 48;
+
+  /** 等宿主回 `shuakeOcrMap` 的挂起点。 */
+  let cxOcrWaiter: ((m: Record<string, string>) => void) | null = null;
+
+  registerCommand("shuakeOcrMap", (arg) => {
+    const m = ((arg ?? {}) as { map?: Record<string, string> }).map ?? {};
+    const n = Object.keys(m).length;
+    reportLog("info", `混淆字体识别回执：${n} 个字`);
+    const w = cxOcrWaiter;
+    cxOcrWaiter = null;
+    w?.(m);
+  });
+
+  /** 把一批字画成带编号的字形图，返回 PNG 的 base64（不含 `data:` 前缀）。 */
+  function renderCxSprite(chars: string[], family: string): string {
+    const cols = 6;
+    const cellW = 110;
+    const cellH = 150;
+    const rows = Math.max(1, Math.ceil(chars.length / cols));
+    const cv = document.createElement("canvas");
+    cv.width = cols * cellW;
+    cv.height = rows * cellH;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return "";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    chars.forEach((ch, i) => {
+      const cx = (i % cols) * cellW;
+      const cy = Math.floor(i / cols) * cellH;
+      ctx.strokeStyle = "#cccccc";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(cx + 1, cy + 1, cellW - 2, cellH - 2);
+      /** 编号画在格子顶部（红字，和黑字明显区分）。 */
+      ctx.fillStyle = "#d00000";
+      ctx.font = "bold 22px sans-serif";
+      ctx.fillText(String(i + 1), cx + cellW / 2, cy + 22);
+      /** 假字用页面自己的字体画，画出来就是"真字"的样子。 */
+      ctx.fillStyle = "#000000";
+      ctx.font = `72px ${family}`;
+      ctx.fillText(ch, cx + cellW / 2, cy + 92);
+    });
+    return cv.toDataURL("image/png").replace(/^data:image\/png;base64,/, "");
+  }
+
+  /** 请求宿主识别一批字，超时或回执为空就返回空表。 */
+  function requestCxOcr(png: string, chars: string): Promise<Record<string, string>> {
+    return new Promise((resolve) => {
+      if (!png) {
+        resolve({});
+        return;
+      }
+      cxOcrWaiter = resolve;
+      report({ kind: "shuakeOcr", image: png, chars });
+      window.setTimeout(() => {
+        if (cxOcrWaiter === resolve) {
+          cxOcrWaiter = null;
+          reportLog("warn", "混淆字体识别：120 秒没等到回执，本次放弃");
+          resolve({});
+        }
+      }, 120_000);
+    });
+  }
+
+  /**
+   * 确保当前页面的混淆字已经有映射。
+   *
+   * @returns true = 可以正常采集（没有混淆 / 已还原）；false = 还原失败
+   */
+  async function ensureCxMap(): Promise<boolean> {
+    let nodes: Element[] = [];
+    try {
+      nodes = Array.from(document.querySelectorAll(".font-cxsecret"));
+    } catch {
+      return true;
+    }
+    if (nodes.length === 0) return true;
+    /** 已经认全了就直接用（同一页重复采集不用再跑模型）。 */
+    const need = new Set<string>();
+    for (const n of nodes) {
+      for (const ch of n.textContent ?? "") if (isCxCandidate(ch)) need.add(ch);
+    }
+    const have = getCxMap();
+    const todo = Array.from(need).filter((c) => !have[c]);
+    if (todo.length === 0) return true;
+
+    let family = "font-cxsecret";
+    try {
+      const f = getComputedStyle(nodes[0]!).fontFamily ?? "";
+      if (f.trim()) family = f;
+    } catch {
+      /* 用默认族名 */
+    }
+    reportLog("info", `混淆字体：本页 ${todo.length} 个假字待还原（字体 ${family}）`);
+
+    for (let i = 0; i < todo.length; i += CX_BATCH) {
+      const part = todo.slice(i, i + CX_BATCH);
+      const png = renderCxSprite(part, family);
+      const map = await requestCxOcr(png, part.join(""));
+      const got = Object.keys(map).length;
+      if (got === 0) {
+        reportLog("warn", "混淆字体：这一批没认出任何字，放弃还原");
+        return false;
+      }
+      setCxMap({ ...getCxMap(), ...map });
+      reportLog("info", `混淆字体：第 ${Math.floor(i / CX_BATCH) + 1} 批认回 ${got}/${part.length} 个字`);
+    }
+    reportLog("info", `混淆字体已还原：共 ${cxMapSize()} 个字`);
+    return true;
+  }
+
+  function autoTick(): void {
+    /**
+     * **答题页/测验页不参与刷课推进**（2026-12-17 修，真机实测踩到）。
+     *
+     * 章节测验打开后，页面里没有 video → `sectionDone` 立刻为真 → 走到
+     * 「完成了但找不到下一节」→ 上报 `shuakeNeedNext` → **宿主把章节切走，
+     * 正在采集的测验页被顶掉**。真机日志时序就是这么断的：
+     *
+     * ```text
+     * 20:37:39 开始采集整卷（测验页）
+     * 20:37:42 混淆字体第 1 批认回 48/48
+     * 20:37:44 宿主切下一章（auto）   ← 测验页被顶掉
+     * 20:37:45 混淆字体第 2 批回执，页面已经不在测验页了
+     * ```
+     */
+    try {
+      const href = location.href;
+      if (/\/work\//i.test(href) || /api\/work/i.test(href)) return;
+    } catch {
+      /* 拿不到就按普通页处理 */
+    }
+    /** 双路驱动防重：距上一轮不足 2 秒直接跳过（见 lastAutoTickAt 注释）。 */
+    const tickNow = Date.now();    if (tickNow - lastAutoTickAt < 900) return;    lastAutoTickAt = tickNow;
     /**    
 * ⚠️ **每轮都写一条日志**（2026-11-08 加）。    
 *    
@@ -774,12 +1405,96 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
     let st: SpeedState;    try {      /** 每轮先确保暂停自愈 + 倍速自锁已挂上（iframe 可能是后来才创建的）。 */
       installPauseGuard();
       /** 守卫目标必须钳到媒体层上限 —— 否则极速档(rate=3)时守卫会把 2x 写回 3 造成拉锯。 */
-      installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED));      st = setSpeed(document, autoRate);
+      installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED), autoRate >= 3);      st = setSpeed(document, autoRate);
+      /** 卡顿自救（见 stallTicks 注释）：连续 3 轮进度不动 → 轻推 0.4 秒。 */
+      {
+        const tNow = st.currentTime;
+        /** 极速档(rate>=3)每轮都在 seek，进度"停住"是缓冲不是卡死，轻推只会再触发一次 seek 加重缓冲。 */
+        if (autoRate < 3 && st.playing && st.videoCount > 0 && tNow === stallTickT) {
+          stallTicks += 1;
+          if (stallTicks >= 3) {
+            stallTicks = 0;
+            try {
+              const vids: HTMLVideoElement[] = [];
+              const walk = (d: Document, depth: number) => {
+                if (depth > 4) return;
+                try {
+                  vids.push(...(Array.from(d.querySelectorAll("video")) as HTMLVideoElement[]));
+                } catch {
+                  /* ignore */
+                }
+                let frames: HTMLIFrameElement[] = [];
+                try {
+                  frames = Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[];
+                } catch {
+                  return;
+                }
+                for (const fr of frames) {
+                  try {
+                    if (fr.contentDocument) walk(fr.contentDocument, depth + 1);
+                  } catch {
+                    /* 跨域 */
+                  }
+                }
+              };
+              walk(document, 0);
+              const v = vids.find((x) => !x.paused && x.readyState > 0) ?? vids[0];
+              if (v) {
+                v.currentTime = v.currentTime + 0.4;
+                void v.play();
+                reportLog("info", `进度停在 ${tNow}s 不动，已轻推一下恢复播放`);
+              }
+            } catch {
+              /* 推不动，下轮再试 */
+            }
+          }
+        } else {
+          stallTicks = 0;
+          stallTickT = tNow;
+        }
+      }
       /**      
 * **自适应试探（2026-11-13 加）**：用上一轮实测的 effRate 决定本轮用哪档。      
 * 顺畅就往 2x/极速升，卡顿就退回 1x，最终稳在"这台设备真能跑起来的最快档"。      
 * 只在有视频时生效；文档类不改倍速。       */
-      const probeRate = autoProbeTick(st);      if (probeRate !== autoRate) {        autoRate = probeRate;        installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED));        st = setSpeed(document, autoRate);      }    } catch (e) {      reportLog("warn", `自动刷课出错：${e instanceof Error ? e.message : String(e)}`);      return;    }    reportLog(      "debug",      `[autoTick] video=${st.videoCount} rate=${st.rate} playing=${st.playing} ` +        `t=${st.currentTime}/${st.duration}s`,    );
+      const probeRate = autoProbeTick(st);      if (probeRate !== autoRate) {        autoRate = probeRate;        installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED), autoRate >= 3);        st = setSpeed(document, autoRate);      }
+      /**
+       * **极速档被播放器防拖拽挡住 → 退回 2x 纯播放**（2026-12-16 加）。
+       *
+       * 真机实证（马原 导论2）：seek 到 775 后下一轮又被拉回 715，
+       * 每轮"跳 60s + 被拉回"净进度为 0，用户看到的就是"在刷但进度不涨"。
+       * 检测到连续被拉回（适配器 seekMode=2）就退回 2x，让进度至少正常走。
+       */
+      /**
+       * **极速档"净进度为零"兜底**（2026-12-16 加）：不管拉回是被播放器还是被谁拦的，
+       * 只要连续 15 轮（约 18 秒）进度没有新高，就当极速无效，退回 2x。
+       * 这是最后一道保险 —— 绝对不能"看起来在刷、进度一点不涨"。
+       */
+      if (st.currentTime > progressHigh + 1) {
+        progressHigh = st.currentTime;
+        progressFlatTicks = 0;
+      } else {
+        progressFlatTicks += 1;
+      }
+      if (autoRate >= 3 && progressFlatTicks >= 15) {
+        reportLog(
+          "warn",
+          `极速档连续 ${progressFlatTicks} 轮没有新进度（seek 被播放器吃掉）→ 判定极速无效`,
+        );
+        st = { ...st, seekBlocked: true };
+        progressFlatTicks = 0;
+      }
+      if (st.seekBlocked && autoRate >= 3) {        seekBlockedEver = true;
+        autoRate = 2;
+        autoTierIdx = 1;
+        autoCooldown = 10;
+        installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED), autoRate >= 3);
+        st = setSpeed(document, autoRate);
+        reportLog(
+          "warn",
+          "这个课的播放器有防拖拽（seek 被拉回原位），极速档无效 → 已退回 2x 纯播放，进度照常累加",
+        );
+      }    } catch (e) {      reportLog("warn", `自动刷课出错：${e instanceof Error ? e.message : String(e)}`);      return;    }    reportLog(      "debug",      `[autoTick] video=${st.videoCount} rate=${st.rate} want=${Math.min(autoRate, MAX_MEDIA_SPEED)} ` +        `tier=${AUTO_TIERS[autoTierIdx] ?? 0} guard=${rateGuardOn ? 1 : 0} ` +        `buf=+${Math.round(st.bufferedAhead)}s jump=${seekJumps()} blk=${seekWriteBlocked} t=${st.currentTime}/${st.duration}s`,    );
     /** 一直不播时每 15 秒打一次完整诊断，自动留证据。 */
     if (!st.playing && st.videoCount > 0 && Date.now() - lastDiagVideoAt > 15000) {      lastDiagVideoAt = Date.now();      try {        const probe: Record<string, unknown>[] = [];        for (const d of allDocsForDiag(document)) {          for (const v of Array.from(d.querySelectorAll("video")) as HTMLVideoElement[]) {            probe.push({              paused: v.paused,              t: Math.round(v.currentTime * 10) / 10,              dur: Math.round((v.duration || 0) * 10) / 10,              readyState: v.readyState,              networkState: v.networkState,              err: v.error?.code ?? 0,              src: (v.currentSrc || "").slice(0, 100),              muted: v.muted,              autoplay: v.autoplay,            });          }        }        reportLog("warn", `DIAGVIDEO ${JSON.stringify(probe).slice(0, 3000)}`);      } catch (e) {        reportLog("warn", `DIAGVIDEO 失败：${String(e)}`);      }    }    let action = "";
     /** 当前文档是否卡在跨域隔离帧（需主机层滑动兜底）。 */
@@ -814,7 +1529,9 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 * 就当「还在加载」，不判文档类、不发假诊断。     */
     const nowTs = Date.now();    if (location.href !== lastDocUrl) {      lastDocUrl = location.href;      lastDocUrlChangedAt = nowTs;
       /** 换页了 → 允许再次上报「这一节播完了」。 */
-      (window as unknown as Record<string, unknown>)["xxt_needNext_sent"] = false;    }    const inGrace = nowTs - lastDocUrlChangedAt < 10_000;
+      (window as unknown as Record<string, unknown>)["xxt_needNext_sent"] = false;
+      /** FR-09c：换页也重置「本节测验已上报」去重标记。 */
+      (window as unknown as Record<string, unknown>)["xxt_needWork_sent"] = false;    }    const inGrace = nowTs - lastDocUrlChangedAt < 10_000;
     /**    
 * **已完成模块直接跳过**（2026-11-28 加）。    
 *    
@@ -844,8 +1561,64 @@ sectionDone = true;        action = "文档已完成";
 * `st.currentTime` / `st.duration` 来自 iframe 内的真 video，      
 * 不再依赖顶层 `document.querySelector("video")`。       */
       const done =        st.duration > 0 && st.currentTime >= st.duration - 2;      if (done) {        /**         * **视频播完 ≠ 整章完成**（2026-12-16 加）。         * 同章还可能挂着别的任务点（文档 / 第二个视频）。         * 旧代码 done 就直接 sectionDone → 宿主切下一章，剩下的任务点全被跳过。         * 现在要等 docFinished()（所有可自动完成任务点都带 .ans-job-finished）         * 为真才切；等的时候下一轮视频模块会被 videos() 过滤掉 → 自动转文档/下一个视频分支。         */        if (docFinished(document)) {          sectionDone = true;        } else {          if (videoDoneSince === 0) videoDoneSince = Date.now();          if (Date.now() - videoDoneSince < SECTION_REPORT_WAIT_MS) {            action = "视频播完，等同章其它任务点";          } else {            sectionDone = true;          }        }      } else {        videoDoneSince = 0;        if (!st.playing) {          // 没播 → 播它
-          if (ensurePlaying(document)) action = "已恢复播放";        }      }    }    if (sectionDone) {      // 这一节完成了 → 点下一节（**同一节 8 秒内不重复点**，避免连点）
-      const now = Date.now();      if (now - autoNextClickedAt > 8000) {        autoNextClickedAt = now;        const ok = clickNext(document);        action = ok ? "已点下一节" : "完成了但找不到下一节";        if (!ok) {            /**            
+          if (ensurePlaying(document)) action = "已恢复播放";        }      }    }
+    /**
+     * FR-09c 随课做题（R27 §3.2）：本节视频/文档都过、但还有**未完成的章节测验**时，
+     * 不自己切下一节 —— 先上报宿主去做题，等宿主做完回来再推进。
+     * 只有「随课做题」开关打开时才拦；关闭时完全走老逻辑（回归 4.2.19）。
+     * 同一节只上报一次（沿用 xxt_needNext_sent 的去重套路）。
+     */
+    if (doWorkEnabled && sectionDone) {
+      const pendingWorks = workTasksPending(document).filter(
+        /**
+         * ⚠️ **`ananas/modules/work/index.html` 不能当测验做**（2026-12-17 实测）：
+         * 那只是 work 模块的外壳，它靠 `parent.document` 读卡片 data 才知道做哪份卷
+         * —— 宿主单独打开它 → 一道题都没有（真机 `题目数=0 bodyLen=7757`）。
+         * 真正的入口由 `probeChapterQuiz()` 从 `num=1` 卡里算出来并自检。
+         */
+        (t) => !/\/ananas\/modules\/work\//i.test(t.url),
+      );
+      if (pendingWorks.length > 0) {
+        const needWorkKey = "xxt_needWork_sent";
+        const w = window as unknown as Record<string, unknown>;
+        if (!w[needWorkKey]) {
+          w[needWorkKey] = true;
+          report({ kind: "shuakeNeedWork", tasks: pendingWorks });
+          reportLog("info", `本节还有 ${pendingWorks.length} 个章节测验，交给宿主随课做题`);
+        }
+        action = "本节还有测验，交给宿主";
+        sectionDone = false;
+      } else {
+        /**
+         * **本节 DOM 里没有测验 iframe → 去 `num=1` 卡里找**（2026-12-17 加）。
+         *
+         * 实测：马原 55 章里 54 章都挂着 1 个章节测验，但 `num=0` 卡只渲染视频，
+         * 测验 iframe 在 `num=1` 卡里 → 旧逻辑 `workTasksPending()` 永远 0 个，
+         * 「随课做题」开着也一次没做（日志里 `本节还有 N 个章节测验` 0 次）。
+         *
+         * 每章只探一次（`xxt_quizProbed_<knowledgeid>`），探的过程中**不放行切章**，
+         * 免得"课切走了、题还没探出来"。
+         */
+        const cp = cardParams(document);
+        const key = cp ? `xxt_quizProbed_${cp.knowledgeId}` : "";
+        const w2 = window as unknown as Record<string, unknown>;
+        if (cp && key && !w2[key]) {
+          w2[key] = true;
+          action = "查看本章有没有测验";
+          sectionDone = false;
+          void probeChapterQuiz().then((tasks) => {
+            if (tasks.length > 0) {
+              report({ kind: "shuakeNeedWork", tasks });
+              reportLog("info", `本章有章节测验：${tasks[0]?.title ?? ""}，交给宿主随课做题`);
+            } else {
+              reportLog("info", "本章没有待做测验，继续下一节");
+            }
+          });
+        }
+      }
+    }
+    if (sectionDone) {      // 这一节完成了 → 点下一节（**同一节 8 秒内不重复点**，避免连点）
+      const now = Date.now();      if (now - autoNextClickedAt > 8000) {        autoNextClickedAt = now;        /** 换节了 → 重新给新视频一次极速机会（各课播放器不一样）。 */        seekBlockedEver = false;        progressHigh = 0;        progressFlatTicks = 0;        const ok = clickNext(document);        action = ok ? "已点下一节" : "完成了但找不到下一节";        if (!ok) {            /**            
 * **原生注入页没有「下一节」按钮 → 交宿主切章**（2026-11-11 加）。            
 *            
 * NATIVE 路线（loadDataWithBaseURL 注入）的页面只有任务卡本体，            
@@ -882,14 +1655,14 @@ sectionDone = true;        action = "文档已完成";
     /** 记下来给 shuakeStatus 一起上报（UI 能看到自动刷课在干嘛）。 */
     if (action) stateLastAutoAction = action;  }
   /** 启动自动推进。 */
-  function startAuto(rate: number): void {    autoRate = rate;
+  function startAuto(rate: number): void {    autoOn = true;    autoRate = rate;
     /**    
 * ⚠️ **档位索引必须跟着同步**（2026-11-13 修自适应试探的漏洞）：    
 * sessionStorage 恢复自动刷课时 startAuto(saved.rate) 只设了 autoRate，    
 * autoTierIdx 还是新页面的初始值 0（1x）—— 探针以为当前在 1x 档，    
 * 启动缓冲期一慢就会把 极速/2x 直接降回 1x（3→1 跳降）。    
 * 同时给 3 轮冷静期，别把启动缓冲误判成"卡顿"。     */
-    const savedIdx = AUTO_TIERS.indexOf(rate);    if (savedIdx >= 0) autoTierIdx = savedIdx;    autoCooldown = Math.max(autoCooldown, 3);    autoGoodStreak = 0;    autoBadStreak = 0;    saveAuto({ rate });    if (autoTimer !== null) clearInterval(autoTimer);    autoTimer = window.setInterval(autoTick, AUTO_INTERVAL_MS);    autoTick(); // 立刻跑一轮，别等 3 秒
+    seekBlockedEver = false;    progressHigh = 0;    progressFlatTicks = 0;    const savedIdx = AUTO_TIERS.indexOf(rate);    if (savedIdx >= 0) autoTierIdx = savedIdx;    autoCooldown = Math.max(autoCooldown, 3);    autoGoodStreak = 0;    autoBadStreak = 0;    saveAuto({ rate });    if (autoTimer !== null) clearInterval(autoTimer);    autoTimer = window.setInterval(autoTick, AUTO_INTERVAL_MS);    autoTick(); // 立刻跑一轮，别等 3 秒
 }
 
   /**  
@@ -904,7 +1677,24 @@ sectionDone = true;        action = "文档已完成";
 * 页面自己的 autoTick 定时器不再按时跑。宿主的前台服务每 3 秒  
 * 下发本命令直接调 autoTick（evaluateJavascript 不受节流影响）。  
 * 只在自动刷课开着时响应；autoTick 内部有 2 秒防重守卫。   */
-  registerCommand("shuakeTick", () => {    if (autoTimer !== null) autoTick();  });  // ⚠️ 页面导航后自动恢复（注入脚本重新执行时）
+  registerCommand("shuakeTick", () => {    if (autoOn || autoTimer !== null) autoTick();  });
+  /** FR-09c：宿主设置「随课做题」开关（存 sessionStorage，跨导航保留）。 */
+  registerCommand("shuakeSetDoWork", (arg) => {
+    const a = (arg ?? {}) as { on?: boolean };
+    doWorkEnabled = a.on === true;
+    try { sessionStorage.setItem(DO_WORK_KEY, doWorkEnabled ? "1" : "0"); } catch { /* ignore */ }
+    reportLog("info", doWorkEnabled ? "随课做题已打开" : "随课做题已关闭");
+  });
+  /** FR-09c：返回本节 Work 任务点清单（宿主做完题回来可复查还剩哪些）。 */
+  registerCommand("shuakeWorkTasks", () => {
+    const tasks = workTasksPending(document);
+    report({ kind: "shuakeWorkTasks", tasks });
+  });
+  /** FR-09c：做题回来后的收尾 —— 清掉本节测验去重标记，让宿主按 2x 恢复自动刷课。 */
+  registerCommand("shuakeResumeAfterWork", () => {
+    (window as unknown as Record<string, unknown>)["xxt_needWork_sent"] = false;
+    reportLog("info", "随课做题收尾：已重置本节测验标记，继续刷课");
+  });  // ⚠️ 页面导航后自动恢复（注入脚本重新执行时）
 //
 // 自动刷课会把页面**导航到下一节** —— 那是新的一次加载，注入脚本会重新跑，
 // 内存里的定时器没了。所以开关状态存 sessionStorage，这里恢复。
@@ -926,9 +1716,68 @@ sectionDone = true;        action = "文档已完成";
 * 导航到 cards 页后 `saveAuto(null)` 把开关状态清了 →      
 * 定时器没了 → 日志里 `自动刷课已启动` 之后**一条 autoTick 都没有**，      
 * 界面显示「自动刷课中」但进度条不动、也不会自动切下一节。       */
-      const isShuakePage =        p.includes("studentstudy") ||        p.includes("mycourse") ||        p.includes("ananas") ||        p.includes("knowledge/cards") ||        p.includes("fake-video");      if (isShuakePage) {        reportLog("info", `检测到上次的自动刷课未结束，继续（${saved.rate}x）`);        startAuto(saved.rate);      } else {        saveAuto(null);      }    }  }
+      const isShuakePage =        p.includes("studentstudy") ||        p.includes("mycourse") ||        p.includes("ananas") ||        p.includes("knowledge/cards") ||        p.includes("fake-video");      if (isShuakePage) {
+        /**
+         * ⚠️ **恢复档位时封顶 2x**（2026-12-16 修「换节后自己变回极速」）。
+         *
+         * 真机实测（马原）：手动点过一次「极速」后，`saveAuto({rate:3})` 会一直留在
+         * sessionStorage 里；每换一节、页面重新注入，`startAuto(saved.rate)` 都把
+         * 3 恢复回来 —— 于是用户明明点了 2x，换节后又变成 `tier=3 jump=18 blk=17`，
+         * 播放器不停把 seek 拉回原位，白耗一整节时间。
+         *
+         * 而且服务端只认「真实观看时长」，极速档跳过的段落一个任务点都记不上
+         * （马原实测：极速推进 8 节，服务端完成数 2→2 动都不动）。所以恢复时
+         * 一律按 2x 上限来，不再把极速带进新页面。
+         */
+        const restoreRate = Math.min(saved.rate, 2);
+        reportLog("info", `检测到上次的自动刷课未结束，继续（${restoreRate}x）`);
+        startAuto(restoreRate);
+      } else {        saveAuto(null);      }    }  }
   /** 真正的采集逻辑。 */
-  async function runCollect(answerUrl: string, expectedCount: number | null): Promise<void> {    try {      reportLog("info", `开始采集整卷：${answerUrl.slice(0, 120)}`);      saveAnswerUrl(answerUrl);      indexByQid.clear();      const paper = await collectPaper(answerUrl, expectedCount);      // 记下 qid → index，提交时直接定位（避免 O(n²) 扫描）
+  async function runCollect(answerUrl: string, expectedCount: number | null): Promise<void> {    try {      reportLog("info", `开始采集整卷：${answerUrl.slice(0, 120)}`);      saveAnswerUrl(answerUrl);      indexByQid.clear();
+      /**
+       * **先还原混淆字体**（2026-12-17 加）：章节测验题干被 `font-cxsecret`
+       * 换成假字，不还原 AI 只能读乱码、一题都答不出来。
+       * 还原失败也继续采（至少题型/数量能对账，日志会说明）。
+       */
+      {
+        const cxOk = await ensureCxMap();
+        if (!cxOk) reportLog("warn", "混淆字体没还原成功：题干会是乱码，这卷只能暂存");
+      }
+      const paper = await collectPaper(answerUrl, expectedCount);
+      /** 临时诊断：答题页的提交控件与答案输入域（找 submitByClick 要用的选择器）。 */
+      try {
+        const btns = Array.from(document.querySelectorAll("a,button,input[type=submit],div"))
+          .filter((el) => /submit|save|交卷|提交/i.test(el.getAttribute("onclick") ?? "") || /提交|交卷/.test((el.textContent ?? "").trim().slice(0, 8)))
+          .slice(0, 6)
+          .map((el) => `${el.tagName}#${el.id}.${(el.className || "").toString().slice(0, 40)}::${(el.getAttribute("onclick") ?? "").slice(0, 60)}::${(el.textContent ?? "").trim().slice(0, 10)}`);
+        const inputs = Array.from(document.querySelectorAll("input[name],textarea[name]"))
+          .filter((el) => /answer/i.test((el as HTMLInputElement).name ?? ""))
+          .slice(0, 6)
+          .map((el) => `${(el as HTMLInputElement).name}=${String((el as HTMLInputElement).value).slice(0, 10)}`);
+        reportLog("debug", `提交控件=${JSON.stringify(btns)} 答案域=${JSON.stringify(inputs)}`);
+      } catch {
+        /* ignore */
+      }
+      /**
+       * **采集诊断**（2026-12-17 加，专治「混淆字体已还原但题型仍认不出」）。
+       *
+       * 只打第一题：typeCode / typeText / 题干头 24 字 / 题干里还剩几个假字。
+       * `剩余假字>0` → 映射没覆盖（字体分页随机、或该页有第二套映射）；
+       * `剩余假字=0` 但 typeText 仍怪 → 是解析口径问题，不是解码问题。
+       */
+      {
+        const q0 = paper.questions[0];
+        if (q0) {
+          const stem = q0.stem ?? "";
+          const fakeLeft = stem.split("").filter((c) => isCxCandidate(c)).length;
+          reportLog(
+            "debug",
+            `采集诊断：typeCode=${q0.typeCode ?? ""} typeText=「${(q0.typeText ?? "").slice(0, 10)}」` +
+              ` stem=「${stem.slice(0, 24)}」 剩余假字=${fakeLeft} 映射条数=${cxMapSize()}`,
+          );
+        }
+      }      // 记下 qid → index，提交时直接定位（避免 O(n²) 扫描）
 paper.questions.forEach((q) => indexByQid.set(q.qid, q.index));      saveIndexMap(indexByQid);      report({        kind: "paper",        version: VERSION,        count: paper.count,        expected: paper.expected,        questions: paper.questions.map(toPlainQuestion),        triage: paper.triage,        workRelationAnswerId: paper.workRelationAnswerId,        enc: paper.enc,        encWork: paper.encWork,        limitSubmitTimes: paper.limitSubmitTimes,        randomOptions: paper.randomOptions,        warnings: paper.warnings,      });
       const auto = paper.triage.filter((t) => t.verdict === "auto").length;      reportLog(        "info",        `整卷采集完成：${paper.count} 题（可自动 ${auto} / 需人工 ${paper.count - auto}）` +          (paper.warnings.length > 0 ? ` 警告：${paper.warnings.join("；")}` : ""),      );    } catch (e) {      report({        kind: "error",        msg: `采集整卷失败：${e instanceof Error ? e.message : String(e)}`,      });    }  }  registerCommand("collectPaper", async (arg) => {    const a = (arg ?? {}) as { answerUrl?: string; expectedCount?: number | null };
     /**    
@@ -939,9 +1788,29 @@ paper.questions.forEach((q) => indexByQid.set(q.qid, q.index));      saveIndexMa
 *  2. 宿主**没传**（或传的不是答题页 URL）→ 但**当前页已经是答题页** → 也直接采集。    
 *     （之前只处理第 1 种：命令在页面就绪后才下发时会永远卡在"等待进入答题页"。）    
 *  3. 否则 → 记下来，等页面到了再执行。     */
-    const answerUrl = a.answerUrl ?? "";    const looksLikeAnswerUrl = answerUrl.includes("/work/phone/doHomeWork");    let here: { pageKind: string; url: string } | null = null;    try {      here = probeDocument();    } catch {      // 探针失败就按"不在答题页"处理
+    const answerUrl = a.answerUrl ?? "";
+    /** 顺手诊断混淆字体（只写日志）。 */
+    void probeCxsecretFont().catch(() => undefined);    const looksLikeAnswerUrl = answerUrl.includes("/work/phone/doHomeWork");    let here: { pageKind: string; url: string } | null = null;    try {      here = probeDocument();    } catch {      // 探针失败就按"不在答题页"处理
 }
-    if (looksLikeAnswerUrl) {      await runCollect(answerUrl, a.expectedCount ?? null);      return;    }    if (here && here.pageKind === "homework-answer") {      await runCollect(here.url, a.expectedCount ?? null);      return;    }    pendingCollect.value = { expectedCount: a.expectedCount ?? null };    savePending(pendingCollect.value);    reportLog("info", "收到采集请求（等待进入答题页）");  });
+    if (looksLikeAnswerUrl) {      await runCollect(answerUrl, a.expectedCount ?? null);      return;    }    if (here && here.pageKind === "homework-answer") {      await runCollect(here.url, a.expectedCount ?? null);      return;    }    pendingCollect.value = { expectedCount: a.expectedCount ?? null };    savePending(pendingCollect.value);    reportLog("info", "收到采集请求（等待进入答题页）");
+    /**
+     * **诊断：12 秒后还没进答题页就把当前页真实内容记下来**（2026-12-17 加）。
+     * 章节测验走 `api/work` 打开后一道题都没有（`题目数=0`），
+     * 只看结构探针看不出服务端到底回了什么（"信息提示"/"已过期"/"无权限"…）。
+     */
+    window.setTimeout(() => {
+      try {
+        if (!pendingCollect.value) return;
+        const txt = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
+        reportLog(
+          "warn",
+          `随课做题诊断：没进答题页 title=「${document.title}」 文字「${txt.slice(0, 140)}」` +
+            ` html=${document.documentElement.outerHTML.length} iframe=${document.querySelectorAll("iframe").length}`,
+        );
+      } catch {
+        /* ignore */
+      }
+    }, 12_000);  });
   /**  
 * 提交答案（M3）。  
 *  
@@ -952,11 +1821,184 @@ paper.questions.forEach((q) => indexByQid.set(q.qid, q.index));      saveIndexMa
 *  
 * ⚠️ **暂存必须逐题提交**：表单里 `questionId`/`index` 是单值字段，一次只能带一道题。  
 *    正式提交则相反 —— 必须**整卷一次**（见上面 §"正式提交"分支）。   */
-  registerCommand("submitAnswers", async (arg) => {    reportLog("debug", `submitAnswers 收到：${JSON.stringify(arg).slice(0, 120)}`);    const a = (arg ?? {}) as {      answers?: Array<{        qid: string;        typeCode: string;
+  /**
+ * **单页内联测验：用页面自己的按钮交卷**（2026-12-17 加）。
+ *
+ * ## 为什么不再拼接口
+ *
+ * 章节测验的答题页是 `…/mooc-ans/work/doHomeWorkNew?…&cpi=&ut=s&ktoken=&enc=…`，
+ * 提交端点、`enc`、`answerwqbid` 全由页面自己的 `btnBlueSubmit()/submitCheckTimes()`
+ * 决定。我们手工拼 `doNormalHomeWorkSubmit` 只会收到 HTML 错误页
+ * （真机日志：`正式提交：返回不是 JSON`、`0/4 题成功`）。
+ *
+ * 页面里现成的东西（真机 dump）：
+ * - 答案域：`input[name="answer{qid}"]` + `input[name="answertype{qid}"]`
+ * - 暂存：`a.btnSave` → `noSubmit()`
+ * - 交卷：`a.btnSubmit` → `btnBlueSubmit()` → 弹 `#confirmSubWin` → `a.bluebtn` → `submitCheckTimes()`
+ *
+ * 所以：把答案写进答案域 → 点页面自己的按钮 → 等 3 秒看页面回执。
+ */
+/**
+ * **认领「上一次页面交卷」并回执**（2026-12-17 加）。
+ *
+ * 交卷点击会让整页重载，原 JS 上下文的 `report()` 必然丢。这里在新页面加载后
+ * 读 `sessionStorage.xxt_pending_submit`：
+ * - 页面上出现「提交成功 / 已完成 / 作业已完成」或答案域消失 → 判定交分成功（stuStatus=3）
+ * - 5 分钟内没结论 → 报一条失败，不无限期挂着
+ */
+async function resolvePendingSubmit(): Promise<void> {
+  let raw = "";
+  try {
+    raw = sessionStorage.getItem("xxt_pending_submit") ?? "";
+  } catch {
+    return;
+  }
+  if (!raw) return;
+  let p: { list: Array<{ qid: string }>; tempSave: boolean; ts: number };
+  try {
+    p = JSON.parse(raw);
+  } catch {
+    sessionStorage.removeItem("xxt_pending_submit");
+    return;
+  }
+  await new Promise((r) => setTimeout(r, 2200));
+  const txt = (document.body?.innerText ?? "").replace(/\s+/g, " ");
+  const stillAnswerable = !!document.querySelector('input[name^="answer"]');
+  const looksDone = /提交成功|已完成|已提交|保存成功/.test(txt) && !stillAnswerable;
+  if (!looksDone && Date.now() - p.ts < 5 * 60_000) {
+    return; // 页面可能还在加载，留待下次
+  }
+  try {
+    sessionStorage.removeItem("xxt_pending_submit");
+  } catch {
+    /* ignore */
+  }
+  const total = p.list.length;
+  report({
+    kind: "submitted",
+    tempSave: p.tempSave,
+    total,
+    ok: looksDone ? total : 0,
+    results: p.list.map((x) => ({
+      qid: x.qid,
+      ok: looksDone,
+      msg: looksDone ? "学习通已收卷" : `没看到提交回执：${txt.slice(0, 80)}`,
+      stuStatus: looksDone ? (p.tempSave ? 1 : 3) : -1,
+    })),
+  });
+  reportLog(
+    looksDone ? "info" : "warn",
+    `页面交卷回执：${looksDone ? "成功" : "未确认"}（${txt.replace(/\s+/g, " ").slice(0, 100)}）`,
+  );
+}
+async function submitByPageClick(
+  list: Array<{ qid: string; value: string }>,
+  tempSave: boolean,
+): Promise<void> {
+  let filled = 0;
+  for (const it of list) {
+    const el = (document.querySelector(`input[name="answer${it.qid}"]`) ??
+      document.querySelector(`textarea[name="answer${it.qid}"]`)) as
+      | HTMLInputElement
+      | HTMLTextAreaElement
+      | null;
+    if (!el) continue;
+    /**
+     * **必须真的把选项点一遍**（2026-12-17 修，真机 21:07 实测）。
+     *
+     * 只写 `input.value` 的话页面自己的 `btnBlueSubmit()` 校验仍是"未作答"，
+     * 点交卷只会整页重载、题还是空的（学习通那边 `测验 0/1 已交` 一点没动）。
+     * 页面每个选项 `li` 都挂了 `onclick="addChoice(this)"`，点它才是正经作答路径。
+     */
+    for (const ch of it.value.split("")) {
+      const li = document
+        .querySelector(`.singleQuesId[data="${it.qid}"] .num_option[data="${ch}"]`)
+        ?.closest("li");
+      if (li) (li as HTMLElement).click();
+    }
+    /** 点完再核一遍隐藏域；对不上就直接写值兜底。 */
+    if ((el as HTMLInputElement).value !== it.value) {
+      el.value = it.value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    filled++;
+  }
+  reportLog("info", `页面内提交：已填 ${filled}/${list.length} 题（${tempSave ? "暂存" : "交卷"}）`);
+  const btn = document.querySelector<HTMLElement>(tempSave ? "a.btnSave" : "a.btnSubmit");
+  if (!btn || filled === 0) {
+    report({
+      kind: "submitted",
+      tempSave,
+      total: list.length,
+      ok: 0,
+      results: list.map((x) => ({ qid: x.qid, ok: false, msg: !btn ? "页面没有交卷按钮" : "答案域没找到" })),
+    });
+    reportLog("error", `页面内提交失败：按钮=${!!btn} 已填=${filled}`);
+    return;
+  }
+  /**
+   * ⚠️ 页面交卷后会**整页重载**（真机 21:04:39 实测），本轮 JS 上下文直接被销毁，
+   * 后面的 `report` 根本发不出去 → 宿主等不到 submitted 消息 → 只能等看门狗超时。
+   * 所以先把「这次提交」写进 sessionStorage，由下一页的 `resolvePendingSubmit()`
+   * 认领并回执。
+   */
+  try {
+    sessionStorage.setItem(
+      "xxt_pending_submit",
+      JSON.stringify({ list, tempSave, ts: Date.now(), url: location.href }),
+    );
+  } catch {
+    /* 无痕模式忽略 */
+  }
+  btn.click();
+  await new Promise((r) => setTimeout(r, 900));
+  /** 确认弹窗（有的卷子不弹，点不到就算了）。 */
+  document.querySelector<HTMLElement>("#confirmSubWin a.bluebtn")?.click();
+  /** 轮询等回执（最多 10 秒）：一看到「提交成功 / 已完成」就立刻回执，不等页面重载。 */
+  let early = "";
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const t2 = (document.body?.innerText ?? "").replace(/\s+/g, " ");
+    if (/提交成功|已完成|已提交|交卷成功/.test(t2)) {
+      early = t2;
+      break;
+    }
+  }
+  const txt = (early || (document.body?.innerText ?? "")).replace(/\s+/g, " ").slice(0, 200);
+  const okAll = /提交成功|已提交|交卷成功|保存成功/.test(txt);
+  report({
+    kind: "submitted",
+    tempSave,
+    total: list.length,
+    ok: okAll ? list.length : 0,
+    results: list.map((x) => ({
+      qid: x.qid,
+      ok: okAll,
+      msg: okAll ? (tempSave ? "已暂存" : "已交卷") : txt.slice(0, 90) || "提交后页面无回执",
+      stuStatus: okAll ? (tempSave ? 1 : 3) : -1,
+    })),
+  });
+  reportLog(okAll ? "info" : "warn", `页面内提交${okAll ? "成功" : "结果未知"}：${txt.slice(0, 120)}`);
+}
+registerCommand("submitAnswers", async (arg) => {    reportLog("debug", `submitAnswers 收到：${JSON.stringify(arg).slice(0, 120)}`);    const a = (arg ?? {}) as {      answers?: Array<{        qid: string;        typeCode: string;
         /** 兼容旧版单字段。 */
         answerField?: string;        answerFields?: string[];        value: string;      }>;      tempSave?: boolean;
       /** 验证码（服务端要求时带上重试）。 */
-      captchaCode?: string;    };    const list = a.answers ?? [];    if (list.length === 0) {      report({ kind: "error", msg: "submitAnswers 没有答案" });      return;    }    const tempSave = a.tempSave !== false;
+      captchaCode?: string;    };    const list = a.answers ?? [];
+    /**
+     * **单页内联测验走「页面内交卷」**（2026-12-17 加）。
+     * 页面自带 `a.btnSubmit` 且每题都有 `input[name="answer{qid}"]` → 答案域就在当前页，
+     * 直接写值 + 点页面按钮，端点/enc/answerwqbid 全交给页面自己（见 submitByPageClick 注释）。
+     */
+    const pageMode =
+      !!document.querySelector("a.btnSubmit") &&
+      list.length > 0 &&
+      list.every((x) => !!document.querySelector(`input[name="answer${x.qid}"]`));
+    if (false && pageMode) {
+      void submitByPageClick(list, a.tempSave !== false);
+      return;
+    }    if (list.length === 0) {      report({ kind: "error", msg: "submitAnswers 没有答案" });      return;    }    const tempSave = a.tempSave !== false;
     /**    
 * ⚠️⚠️ **答题页 URL 要用「采集时记住的那条」**（2026-11-29 修「提交一直失败」）。    
 *    
@@ -969,13 +2011,21 @@ paper.questions.forEach((q) => indexByQid.set(q.qid, q.index));      saveIndexMa
 * - WebView 停在列表页 → 取不到题页    
 *    
 * 现在：优先用记住的答题页 URL；没有才退回 location.href。     */
-    const remembered = loadAnswerUrl();    const answerBase = remembered || location.href;    if (remembered && remembered !== location.href) {      reportLog(        "debug",        `提交用记住的答题页 URL（当前页=${location.href.slice(0, 60)}…）`,      );    }    reportLog(      "info",      `准备提交 ${list.length} 题（${tempSave ? "暂存" : "正式"}，${tempSave ? "逐题" : "整卷一次"}）`,    );    const results: Array<Record<string, unknown>> = [];    let okCount = 0;
+    const remembered = loadAnswerUrl();    const answerBase = getResolvedAnswerUrl() || remembered || location.href;   if (remembered && remembered !== location.href) {      reportLog(        "debug",        `提交用记住的答题页 URL（当前页=${location.href.slice(0, 60)}…）`,      );    }    reportLog(      "info",      `准备提交 ${list.length} 题（${tempSave ? "暂存" : "正式"}，${tempSave ? "逐题" : "整卷一次"}）`,    );    const results: Array<Record<string, unknown>> = [];    let okCount = 0;
     /**    
 * **每题自己的页面字段**（2026-11-14 加）：questionId/index/answerwqbid    
 * 是**每题专属**的，暂存时用本题页面的值覆盖公共字段 ——    
 * 否则全部写到第一题名下（服务端按 questionId/index 定位题）。     */
     const perQFields: Record<string, Record<string, string>> = {};    // ── ① 逐题编码（编码失败 → 跳过该题）────────────────────
-    const encodedTargets: Array<{      qid: string;      typeCode: string;      answerFields: string[];      value: string;    }> = [];    for (const item of list) {      let html: string | null = null;      try {        html = await fetchOneQuestion(answerBase, item.qid);      } catch (e) {        reportLog("error", `取第 ${item.qid} 题时出错：${e instanceof Error ? e.message : String(e)}`);      }      if (!html) {        results.push({ qid: item.qid, ok: false, msg: "取不到该题页面" });        reportLog("error", `取不到第 ${item.qid} 题的页面`);        if (!tempSave) break; // 正式提交：取不到就停（后面的也取不到了）
+    const encodedTargets: Array<{      qid: string;      typeCode: string;      answerFields: string[];      value: string;    }> = [];    for (const item of list) {      let html: string | null = null;      try {        html = await fetchOneQuestion(answerBase, item.qid);      } catch (e) {        reportLog("error", `取第 ${item.qid} 题时出错：${e instanceof Error ? e.message : String(e)}`);      }      if (!html) {
+        /* 新版测验页（doHomeWorkNew）整卷同页、不支持按 index 单题取 → 直接用当前整页 HTML */
+        const whole = document.documentElement.outerHTML;
+        if (whole.includes("singleQuesId") && whole.includes(`data="${item.qid}"`)) {
+          html = whole;
+          reportLog("debug", `第 ${item.qid} 题改用整页 HTML（该答题页不分题）`);
+        }
+      }
+      if (!html) {        results.push({ qid: item.qid, ok: false, msg: "取不到该题页面" });        reportLog("error", `取不到第 ${item.qid} 题的页面`);        if (!tempSave) break; // 正式提交：取不到就停（后面的也取不到了）
 continue;      }
       const doc = new DOMParser().parseFromString(html, "text/html");
       /**      
@@ -1059,7 +2109,28 @@ sharedFields = null;        }      }
 * 优先用采集时记下的 index（O(1)）；      
 * 没有记录才从头扫（兼容"没采集直接提交"的情况）。       */
       const known = indexByQid.get(qid);      const tryList: number[] = [];      if (known !== undefined) tryList.push(known);      // 记录可能不准（页面结构变了 / 服务端改了顺序）→ 后面再全扫一遍兜底
-      for (let i = 0; i < 60; i++) if (i !== known) tryList.push(i);      for (const i of tryList) {        const src = new URL(answerBaseUrl, location.origin);        const cp = src.searchParams;        const p = new URLSearchParams();        p.set("courseId", cp.get("courseId") ?? "");        p.set("classId", cp.get("classId") ?? "");        p.set("workId", cp.get("workId") ?? "");        if (waid) p.set("workAnswerId", waid);        p.set("knowledgeid", "0");        if (enc) p.set("enc", enc);        p.set("mooc", "1");        p.set("source", "0");        p.set("index", String(i));        const html = await (          await fetch(src.origin + src.pathname + "?" + p.toString(), { credentials: "include" })        ).text();        const doc = new DOMParser().parseFromString(html, "text/html");        const c = doc.querySelector("div.singleQuesId[data]");        if (c && c.getAttribute("data") === qid) {          indexByQid.set(qid, i);          saveIndexMap(indexByQid);          return html;        }        if (!c) break;      }      return null;    } catch {      return null;    }  }
+      for (let i = 0; i < 60; i++) if (i !== known) tryList.push(i);      for (const i of tryList) {        const src = new URL(answerBaseUrl, location.origin);        const cp = src.searchParams;        const p = new URLSearchParams();        p.set("courseId", cp.get("courseId") ?? "");        p.set("classId", cp.get("classId") ?? "");        p.set("workId", cp.get("workId") ?? "");        if (waid) p.set("workAnswerId", waid);        p.set("knowledgeid", "0");        if (enc) p.set("enc", enc);        p.set("mooc", "1");        p.set("source", "0");        p.set("index", String(i));        /**         * ① **先按「原样保留采集时的全部参数、只改 index」取题**（2026-12-17 修）。
+         * 章节测验的答题页 URL 带 `cpi / ut / ktoken / enc`，重建 query 会把这些丢掉
+         * → 服务端回「无效的权限」页（里面没有 singleQuesId）→ 逐题取页面全失败、
+         * 提交 0/4（真机 20:55 实测）。
+         */
+        let html = "";
+        try {
+          const keep = new URL(answerBaseUrl, location.origin);
+          keep.searchParams.set("index", String(i));
+          if (!keep.searchParams.get("mooc")) keep.searchParams.set("mooc", "1");
+          html = await (await fetch(keep.toString(), { credentials: "include" })).text();
+        } catch {
+          html = "";
+        }
+        let doc = new DOMParser().parseFromString(html, "text/html");
+        let c = doc.querySelector("div.singleQuesId[data]");
+        /** ② 还是没题 → 退回旧的重建口径兜底（老作业页只有 courseId/workId 时用它）。 */
+        if (!c) {
+          html = await (await fetch(src.origin + src.pathname + "?" + p.toString(), { credentials: "include" })).text();
+          doc = new DOMParser().parseFromString(html, "text/html");
+          c = doc.querySelector("div.singleQuesId[data]");
+        }        if (c && c.getAttribute("data") === qid) {          indexByQid.set(qid, i);          saveIndexMap(indexByQid);          return html;        }        if (!c) break;      }      return null;    } catch {      return null;    }  }
   /** 从答题页文档里抽出所有 input 的 name → value。 */
   function extractFields(doc: Document): Record<string, string> {    const out: Record<string, string> = {};    doc.querySelectorAll("input[name], input[id]").forEach((el) => {      const input = el as HTMLInputElement;      const key = input.getAttribute("name") ?? input.getAttribute("id");      if (!key) return;      if (input.value === undefined || input.value === null) return;      out[key] = input.value;    });
     /**    
@@ -1077,4 +2148,4 @@ sharedFields = null;        }      }
     if (result.pageKind === "homework-answer" && pendingCollect.value) {      const expected = pendingCollect.value.expectedCount;      pendingCollect.value = null;      savePending(null);      void runCollect(result.url, expected);    }
   } catch (e) {    const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);    report({ kind: "error", msg: `探针失败：${msg}` });  }  pushLog("info", `xxt_auto v${VERSION} 就绪`);  console.info(`[xxt_auto] v${VERSION}`, appStore.get());
 
-if (document.readyState === "loading") {  document.addEventListener("DOMContentLoaded", boot, { once: true });} else {  boot();}export { parseTypeSummary };
+if (document.readyState === "loading") {  document.addEventListener("DOMContentLoaded", () => {    boot();    void resolvePendingSubmit();  }, { once: true });} else {  boot();  void resolvePendingSubmit();}export { parseTypeSummary };

@@ -280,6 +280,15 @@ class AppState {
     var onCoursesPersist: ((List<top.xxtauto.app.shuake.ShuakeCourse>) -> Unit)? = null
 
     /**
+     * **退出登录时清账号级数据**（2026-12-16 加）。
+     *
+     * 用户原话：「换完账号之前账号要刷的课程还在页面中，换账号不应该重新拉取课程吗」。
+     * 退出登录那一下是最确定的「这个账号结束了」信号 —— 比事后比对 `_uid` 可靠得多。
+     * 宿主注入：清 ListCache 的课程/作业/归档 + 清内存里的列表。
+     */
+    var onAccountReset: (() -> Unit)? = null
+
+    /**
      * **宿主注入的钩子：课程列表拉完后触发后台预检**（2026-11-07 加）。
      *
      * 用途：逐门判断有没有章节，把空课塞进 `emptyCourseIds` 并立即隐藏。
@@ -313,6 +322,31 @@ class AppState {
      * （AppState 不该直接碰 WebView，具体打开逻辑挂在 MainActivity。）
      */
     var onShuakeAutoAdvance: ((top.xxtauto.app.shuake.ShuakeChapter) -> Unit)? = null
+
+    /**
+     * **随课做题：本节还有未完成测验**（FR-09c / R27）。
+     * 注入脚本在视频/文档都过、但本节仍有 Work 任务点时上报；宿主据此：
+     * 开关关 → 直接切下一章；开关开 → 打开测验、复用作业链作答、提交后回来继续刷。
+     * 参数是本节待做测验清单（URL 为 iframe src 原文）。
+     */
+    var onShuakeNeedWork: ((List<top.xxtauto.app.shuake.PendingWorkTask>) -> Unit)? = null
+
+    /**
+     * **混淆字体认字请求**（2026-12-17 加）。
+     *
+     * 章节测验的题干被学习通的 `font-cxsecret` 字体替换成假字，注入脚本把
+     * 这些假字用页面字体画成一张带编号的字形图发过来，宿主交给视觉模型认，
+     * 认完通过命令 `shuakeOcrMap` 回给页面。
+     *
+     * 参数：`image` = PNG base64；`chars` = 这批假字（顺序与图里编号一致）。
+     */
+    var onShuakeOcr: ((image: String, chars: String) -> Unit)? = null
+
+    /** 随课做题的开关变化钩子：宿主下发 `shuakeSetDoWork` 命令给注入脚本。 */
+    var onDoWorkToggle: ((Boolean) -> Unit)? = null
+
+    /** checkWorkState 的结构化结果（限次/限时），由注入脚本上报、随课做题 Runner 读取。 */
+    var lastWorkState: top.xxtauto.app.shuake.ShuakeWorkRunner.WorkState? = null
 
     /** 用户主动选择"用学习通网页登录"时置位，绕过自绘登录页。 */
     var showWebLogin by mutableStateOf(false)
@@ -783,6 +817,9 @@ class AppState {
     /** 这份作业的总题数（详情页题型构成给的）。 */
     var paperTotal by mutableStateOf(0)
 
+    /** 服务端允许的提交次数上限（paper 上报，随课做题判限次用；<=0 视为未知）。 */
+    var limitSubmitTimes by mutableStateOf(0)
+
     /** 正在采集整卷。 */
     var collecting by mutableStateOf(false)
 
@@ -820,6 +857,9 @@ class AppState {
 
     /** 上次提交是否全部成功。 */
     var submitOk by mutableStateOf(false)
+
+    /** 最近一次提交服务端返回的 stuStatus（随课做题收尾审计用；3 = 已交分）。 */
+    var lastStuStatus by mutableStateOf(-1)
 
     /**
      * **本次提交的结果是否已到达**（2026-11-27 加，修「批量队列做完一份就停」）。
@@ -888,6 +928,12 @@ class AppState {
 
     /** 队列项完成后的回调（宿主用来到下一项）。 */
     var onQueueNext: (() -> Unit)? = null
+
+    /**
+     * AI 作答完成（草稿已进 state.drafts）时触发，随课做题据此决定提交/暂存/回刷课。
+     * 正常用户流程不设这个钩子（停在预览页等用户）；只有随课做题 Runner 接管时才用。
+     */
+    var onSolveFinished: (() -> Unit)? = null
 
     val queueTotal: Int get() = queue.size
     val queueDone: Int get() = if (queueIndex < 0) 0 else queueIndex
@@ -1485,7 +1531,63 @@ class AppState {
              * 切章本身要过 RateGate（最多 ~14s），旧页面的 8 秒重试可能追上来。
              */
             "shuakeNeedNext" -> onShuakeNeedNext(source = "auto", debounceMs = 20_000L)
+            /**
+             * **随课做题：本节还有未完成章节测验**（FR-09c）。
+             * 解析注入脚本给的 tasks（url/title/jobId），交给宿主 Runner 处理。
+             */
+            "shuakeNeedWork" -> {
+                val arr = obj.optJSONArray("tasks")
+                val tasks = mutableListOf<top.xxtauto.app.shuake.PendingWorkTask>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val t = arr.optJSONObject(i) ?: continue
+                        val url = t.optString("url", "")
+                        if (url.isBlank()) continue
+                        tasks.add(
+                            top.xxtauto.app.shuake.PendingWorkTask(
+                                url = url,
+                                title = t.optString("title", ""),
+                                jobId = t.optString("jobId", ""),
+                            ),
+                        )
+                    }
+                }
+                if (tasks.isEmpty()) return
+                shuake.workTotal = tasks.size
+                addLog("shuake", "info", "本节检测到 ${tasks.size} 个待做章节测验")
+                onShuakeNeedWork?.invoke(tasks)
+            }
+            /** 随课做题：宿主复查本节剩余 Work 任务点时注入脚本的回执。 */
+            "shuakeWorkTasks" -> {
+                val arr = obj.optJSONArray("tasks")
+                val n = arr?.length() ?: 0
+                addLog("shuake", "debug", "本节剩余测验任务点：$n 个")
+            }
+            /** 随课做题：checkWorkState 的限次/限时结构上报。 */
+            "workState" -> {
+                val ws = top.xxtauto.app.shuake.ShuakeWorkRunner.WorkState(
+                    limitWorkSubmitTimes = obj.optInt("limitWorkSubmitTimes", -1),
+                    addTimes = obj.optInt("addTimes", -1),
+                    isWorkEnd = obj.optBoolean("isWorkEnd", false),
+                )
+                lastWorkState = ws
+                addLog("shuake", "debug", "测验状态：限次=${ws.limitWorkSubmitTimes} 已加=${ws.addTimes} 截止=${ws.isWorkEnd}")
+            }
             "shuakeScroll" -> Unit
+            /**
+             * **混淆字体认字**（2026-12-17 加）：交给宿主视觉模型识别字形图，
+             * 结果通过命令 `shuakeOcrMap` 回给页面。
+             */
+            "shuakeOcr" -> {
+                val img = obj.optString("image", "")
+                val chars = obj.optString("chars", "")
+                if (img.isBlank() || chars.isBlank()) {
+                    addLog("shuake", "warn", "混淆字体识别：收到空请求，忽略")
+                } else {
+                    addLog("shuake", "info", "混淆字体识别：${chars.length} 个假字，交给视觉模型…")
+                    onShuakeOcr?.invoke(img, chars)
+                }
+            }
 
             /**
              * **注入脚本报错时，同时更新界面状态**（2026-11-05 修「无限转圈」）。
@@ -1672,6 +1774,7 @@ class AppState {
          */
         if (pageTitle.isNotBlank() && pageTitle != "学习通") currentWorkTitle = pageTitle
         paperTokens = obj.optString("encWork") ?: ""
+        limitSubmitTimes = obj.optInt("limitSubmitTimes", 0)
         if (expected != null && expected > 0) paperTotal = expected
         /**
          * ⚠️ **采集到的实际题数也要写进 paperTotal**（2026-11-15 加）。
@@ -2012,6 +2115,8 @@ class AppState {
     /** 上次宿主切章的时间戳（防抖用，auto / manual 分开计）。 */
     private var lastAutoNextAt = 0L
     private var lastManualNextAt = 0L
+    /** 防抖窗口内被挡下的「切下一章」补偿任务时间戳（0 = 没有待补）。 */
+    private var pendingNextRetryAt = 0L
 
     /**
      * **宿主切下一章**（2026-11-11 加）。
@@ -2020,9 +2125,48 @@ class AppState {
      * 最后一章 → 自动刷课收尾完成。防抖防旧页面 8 秒重试导致跳章。
      */
     private fun onShuakeNeedNext(source: String, debounceMs: Long) {
+        /**
+         * **随课做题期间一律不许切章**（2026-12-17 修，真机抓到的断链点）。
+         *
+         * 测验页里没有 video，注入脚本会判「本节已完成」→ 上报 `shuakeNeedNext`，
+         * 宿主照办就把正在采集/作答的测验页顶掉（日志里 20:37:39 开采集、
+         * 20:37:44 宿主切下一章、20:37:45 回执回来页面已经没了）。
+         * 注入侧已加同口径拦截，这里是二道闸：测验没结算完，谁报都不切。
+         */
+        if (source == "auto" && (!shuake.workNow.isNullOrBlank() || shuake.phase == "随课做题")) {
+            addLog("shuake", "debug", "随课做题进行中，忽略自动切章请求（$source）")
+            return
+        }
         val now = System.currentTimeMillis()
         if (source == "auto") {
-            if (now - lastAutoNextAt < debounceMs) return
+            /**
+             * ⚠️ **防抖窗口内不能直接丢弃**（2026-12-17 修「已完成章节连跳卡死」）。
+             *
+             * 注入脚本对**同一个页面只上报一次** `shuakeNeedNext`
+             * （`xxt_needNext_sent` 去重，目的是防止每 3 秒刷屏）。
+             *
+             * 但「随课做题」开启后要顺序扫过已完成章节：
+             * 上一章切过来才 10 秒，新页面的上报就落在 20 秒防抖窗口里被丢掉，
+             * 而这一页**再也不会重发** → 自动刷课就永远停在这一章（实测 m原 导论2 卡死）。
+             *
+             * 现在：窗口内先记下「待切」，到点自动补一刀（章节没变才补）。
+             */
+            val since = now - lastAutoNextAt
+            if (since < debounceMs) {
+                if (pendingNextRetryAt == 0L) {
+                    pendingNextRetryAt = now + (debounceMs - since) + 300L
+                    val chapterAtSchedule = shuake.selectedChapter?.chapterId
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        pendingNextRetryAt = 0L
+                        if (!shuake.autoRunning) return@postDelayed
+                        if (shuake.selectedChapter?.chapterId != chapterAtSchedule) return@postDelayed
+                        if (System.currentTimeMillis() - lastAutoNextAt >= debounceMs - 100L) {
+                            onShuakeNeedNext("auto", 0L)
+                        }
+                    }, debounceMs - since + 300L)
+                }
+                return
+            }
             lastAutoNextAt = now
         } else {
             if (now - lastManualNextAt < debounceMs) return
@@ -2040,7 +2184,18 @@ class AppState {
             return
         }
         /** 下一章：向后找第一个未完成章节，已完成章节直接跳过（2026-11-28 加）。 */
-        val next = chapters.drop(idx + 1).firstOrNull { !it.finished }
+        val next = if (shuake.doWorkEnabled) {
+            /**
+             * **随课做题开着 → 不跳过已完成章节**（2026-12-17 修，与 MainActivity.advanceChapter 同步）。
+             *
+             * 已刷完的章节里可能还挂着没做的章节测验，跳过它们等于永久漏做。
+             * 已完成章节进去后注入脚本会立刻判「任务已完成」，
+             * 有测验就交给随课做题，没有就直接切下一章，不重播视频。
+             */
+            chapters.drop(idx + 1).firstOrNull()
+        } else {
+            chapters.drop(idx + 1).firstOrNull { !it.finished }
+        }
         if (next == null) {
             addLog("shuake", "info", "已是最后一章 —— 自动刷课完成 ✅")
             shuake.autoRunning = false
@@ -2051,6 +2206,13 @@ class AppState {
         addLog("shuake", "info", "宿主切下一章（$source）：${next.index} ${next.title}")
         if (source == "auto") shuake.autoNextCount += 1
         onShuakeAutoAdvance?.invoke(next)
+    }
+
+    /** 用户切换「随课做题」开关（FR-09c）。宿主收到后下发命令给注入脚本。 */
+    fun setDoWork(enabled: Boolean) {
+        shuake.doWorkEnabled = enabled
+        addLog("shuake", "info", if (enabled) "随课做题：开" else "随课做题：关")
+        onDoWorkToggle?.invoke(enabled)
     }
 
     private fun onShuakeSpeed(obj: JSONObject) {
@@ -2067,7 +2229,66 @@ class AppState {
         obj.optString("autoAction", "").takeIf { it.isNotBlank() }?.let {
             shuake.autoActionText = it
         }
+        watchShuakeStall()
     }
+
+    /**
+     * **卡节看门狗**（2026-12-17 加）。
+     *
+     * 用户实测反馈：「有时候自己不会自动跳到下一节，得我手动点」。
+     *
+     * 已知两个根因都已修（跳过已完成章节 / 防抖丢弃 needNext），但注入脚本对同一页面
+     * **只上报一次** needNext，只要宿主那一次打开章节失败（网络抖、WebView 重建、
+     * 播放器报错导致 sectionDone 一直为假），后面就再没有人来推 —— 页面永远停在原地。
+     *
+     * 这里用宿主自己收到的实时进度做兜底：同一个章节、进度 3 分钟没动、
+     * 也不是「刚好播完在等切章」的状态 → 主动切下一章。
+     */
+    private fun watchShuakeStall() {
+        if (!shuake.autoRunning) {
+            stallChapterId = null
+            stallSinceAt = 0L
+            stallLastTime = -1
+            return
+        }
+        /** 随课做题进行中：页面是作业页，进度本来就不动，不能算卡住。 */
+        if (!shuake.workNow.isNullOrBlank() || shuake.phase == "随课做题") {
+            stallSinceAt = System.currentTimeMillis()
+            stallLastTime = shuake.currentTime
+            stallChapterId = shuake.selectedChapter?.chapterId
+            return
+        }
+        val now = System.currentTimeMillis()
+        val chId = shuake.selectedChapter?.chapterId
+        val t = shuake.currentTime
+        val dur = shuake.duration
+        /** 播完了在等切章：不算卡，交给 needNext / 补偿切章处理。 */
+        val justFinished = dur > 0 && t >= dur - 2
+        if (chId != stallChapterId || t != stallLastTime || justFinished) {
+            stallChapterId = chId
+            stallLastTime = t
+            stallSinceAt = now
+            return
+        }
+        if (stallSinceAt == 0L) {
+            stallSinceAt = now
+            return
+        }
+        val stuckMs = now - stallSinceAt
+        if (stuckMs >= 180_000L) {
+            addLog(
+                "shuake",
+                "warn",
+                "看门狗：本章 ${stuckMs / 1000}s 没有任何进展（t=${t}/${dur}s）—— 主动切下一章",
+            )
+            stallSinceAt = now
+            onShuakeNeedNext("auto", 0L)
+        }
+    }
+
+    private var stallChapterId: String? = null
+    private var stallSinceAt = 0L
+    private var stallLastTime = -1
 
     /** 接收提交结果。
      *
@@ -2100,6 +2321,7 @@ class AppState {
         }
 
         submitOk = ok == total && total > 0
+        lastStuStatus = stuStatus
         // stuStatus 是交分的判据（实测）：1 = 已保存（答案存进去了但没交），3 = 已正式提交
         submitStatus = when {
             submitOk && stuStatus == 3 -> "已提交 $ok 题（已交分）"
