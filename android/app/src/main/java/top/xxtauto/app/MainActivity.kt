@@ -513,7 +513,17 @@ eadChaptersFromDom 读活的 DOM。
             top.xxtauto.app.shuake.ShuakeKeepAliveService.start(this)
             shuakeTickHandler.removeCallbacks(shuakeTickRunnable)
             shuakeTickHandler.postDelayed(shuakeTickRunnable, 3000L)
+            /**
+             * **屏幕常亮**（4.3.13 加，修「放着不动就暂停」）。
+             *
+             * `ShuakeKeepAliveService` 只持 `PARTIAL_WAKE_LOCK`（保 CPU），屏幕照旧会息。
+             * 真机现场（2026-12-18 21:34）：无人值守几分钟后 UI 变成「这一节暂停中」，
+             * 视频进度不再走 —— WebView 在息屏 / 页面不可见时被 Chromium 暂停渲染与播放。
+             * 用户明确要求「24 小时不关手机也要刷完」，所以开自动刷课时把屏点亮住。
+             */
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             shuakeTickHandler.removeCallbacks(shuakeTickRunnable)
             top.xxtauto.app.shuake.ShuakeKeepAliveService.stop(this)
         }
