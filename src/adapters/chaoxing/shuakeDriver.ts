@@ -398,6 +398,118 @@ export function docFinished(doc: Document): boolean {
 }
 
 /**
+ * **超星思政图书阅读任务点**（`type=read`，2026-12-18 加）。
+ *
+ * ## 为什么单列
+ *
+ * 马原最后一章唯一剩下的任务点是：
+ * ```json
+ * {"jobid":"read-234909587","type":"read","job":true}
+ * ```
+ * 它渲染成 `ananas/modules/read/indexV2.html` → 里面再套一层
+ * `/mooc-ans/readv2job/preview?jobid=read-…`，预览页只有一句话：
+ *
+ * > 您的阅读总时长:0.0分钟(当天阅读时长，次日更新)，点击去阅读，可完成阅读任务点
+ * > 资本论 · 超星思政图书　[去阅读]
+ *
+ * 点「去阅读」走的是 `window.open`（`/mooc-ans/course/<bookId>.html?_from_=…`，
+ * 会 302 到 `/mooc-ans/zt/<bookId>.html` 专题阅读器）。**WebView 没开多窗口，
+ * `window.open` 直接被丢弃** —— 真机实测点了「去阅读」页面毫无变化，
+ * 所以这条路必须由宿主 `loadUrl` 打开。
+ *
+ * 同时它**没有可滚动内容**（正文 318px），旧逻辑 `docBottomReached()` 在
+ * 找不到滚动容器时返回 true → 误判「本节已刷完 100%」→ 卡在这一章不动。
+ * 因此 read 任务点未完成时，**不允许**任何"滚到底/读完"的判据成立。
+ */
+export interface ReadJobInfo {
+  /** 本章是否挂着图书阅读任务点。 */
+  present: boolean;
+  /** 父容器是否已带 `.ans-job-finished`（服务端认为读完）。 */
+  finished: boolean;
+  /** 图书 id（预览页 `parent.data.id`），拼阅读器 URL 用。 */
+  bookId: string;
+  /** 预览页的 `_from_` 参数（`courseId_clazzId_uid_enc`）。 */
+  from: string;
+}
+
+/** 从 read 预览页里取 bookId 与 `_from_`（同源，可穿两层 iframe）。 */
+function readBookParams(container: Element): { bookId: string; from: string } {
+  try {
+    const outer = container.querySelector("iframe") as HTMLIFrameElement | null;
+    const d1 = outer?.contentDocument;
+    if (!d1) return { bookId: "", from: "" };
+    const inner = d1.querySelector("iframe") as HTMLIFrameElement | null;
+    const w = inner?.contentDocument?.defaultView as
+      | (Window & { parent?: { data?: { id?: unknown } }; from?: unknown })
+      | null;
+    if (!w) return { bookId: "", from: "" };
+    const data = w.parent?.data;
+    const bookId = data && data.id !== undefined && data.id !== null ? String(data.id) : "";
+    const from = typeof w.from === "string" ? w.from : "";
+    return { bookId, from };
+  } catch {
+    return { bookId: "", from: "" };
+  }
+}
+
+export function readJobInfo(doc: Document): ReadJobInfo {
+  const out: ReadJobInfo = { present: false, finished: false, bookId: "", from: "" };
+  for (const c of queryAllDeep(doc, ".ans-attach-ct")) {
+    let srcs: string[] = [];
+    try {
+      srcs = Array.from(c.querySelectorAll("iframe")).map((f) => f.getAttribute("src") ?? "");
+    } catch {
+      continue;
+    }
+    if (!srcs.some((s) => /\/ananas\/modules\/read\//i.test(s))) continue;
+    out.present = true;
+    if (c.classList.contains("ans-job-finished")) out.finished = true;
+    const p = readBookParams(c);
+    if (p.bookId) {
+      out.bookId = p.bookId;
+      out.from = p.from;
+    }
+  }
+  return out;
+}
+
+/**
+ * 专题阅读器页（`/mooc-ans/zt/…`）里的「往下读」：滚动一屏或点目录里的下一节。
+ *
+ * 阅读器自己统计阅读时长（服务端按真实时长核算，和视频同理，不可能伪造），
+ * 我们只做**人工等价的翻阅动作**并保持停留。
+ */
+export function ztReaderAdvance(doc: Document): boolean {
+  const sc = docScroller(doc);
+  if (sc) {
+    const before = sc.scrollTop;
+    const max = sc.scrollHeight - sc.clientHeight;
+    if (before < max - 2) {
+      sc.scrollTop = Math.min(before + Math.max(200, Math.round(sc.clientHeight * 0.8)), max);
+      try {
+        sc.dispatchEvent(new Event("scroll", { bubbles: true }));
+      } catch {
+        /* ignore */
+      }
+      return sc.scrollTop !== before;
+    }
+  }
+  /** 到底了就顺着目录点下一节（真实导航，等价人工点目录）。 */
+  if (clickDocNextPage(doc)) return true;
+  try {
+    const links = Array.from(doc.querySelectorAll("a")) as HTMLAnchorElement[];
+    const next = links.find((a) => /^\s*(下一节|下一章|下一页)\s*$/.test(a.innerText ?? ""));
+    if (next) {
+      next.click();
+      return true;
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+
+/**
  * 本节里还没完成的 **Work 任务点（章节测验 / 弹题）**（FR-09c / R27 随课做题）。
  *
  * ⚠️ **关键原则（R27 §0）：不碰 iframe 内部、不自己拼 URL。**

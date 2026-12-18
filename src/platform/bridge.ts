@@ -49,6 +49,10 @@ export interface BridgeMessage {
      * （2026-11-13 补类型：宿主 AppState 早就在处理，只是 TS 联合类型漏了）。
      */
     | "shuakeNeedNext"
+    /** 图书阅读任务点（type=read）：请求宿主打开 `/mooc-ans/course/<bookId>.html`。 */
+    | "shuakeOpenRead"
+    /** 阅读器本轮翻阅满 10 分钟 → 宿主回刷课页核对任务点。 */
+    | "shuakeReadRoundDone"
     /** FR-09c：本节还有未完成的章节测验，交给宿主随课做题（2026-12-16）。 */
     | "shuakeNeedWork"
     /** FR-09c：宿主复查本节 Work 任务点的返回结果。 */

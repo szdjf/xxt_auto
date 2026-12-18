@@ -1,0 +1,91 @@
+<html xmlns="http://www.w3.org/1999/xhtml"><head><script>
+    _HOST_ = "//mooc1.chaoxing.com";
+    _CP_ = "/mooc-ans";
+    _HOST_CP1_ = "//mooc1.chaoxing.com/mooc-ans";
+    // _HOST_CP2_ = _HOST_ + _CP_;
+    _HOST_CP2_ = _CP_;
+</script>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<meta name="viewport" content="initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width">
+<title>专题阅读任务点</title>
+<link href="//mooc1.chaoxing.com/mooc-ans/css/readLiveStyle-new.css?v=2024-0111-1600" rel="stylesheet" type="text/css">
+<style>
+    .readInfo{
+        margin-top:12px;
+        font-size:15px;
+        overflow: hidden;
+        padding-bottom: 20px;
+    }
+    .readInfo img{ 
+        border-radius: 6px;
+    }
+    .readContent p{ 
+        line-height: 37px;
+    }
+    
+    .readInfo:hover{
+        cursor:pointer;
+    }
+    /*.readScanList {width:98%;background: #fdfdfe;border:1px solid #eee;border-radius:4px;}*/
+    .ztTitle{display: inline-block;width:400px;height:20px;overflow: hidden;white-space: nowrap;text-overflow: ellipsis;}
+
+</style>
+    <script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc-ans/js/common/jquery.min.js"></script>
+<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc-ans/js/common/jquery-migrate.min.js"></script><script src="//mooc1.chaoxing.com/mooc-ans/static/js/domain.js"></script>
+</head>
+<body style="zoom: 1;">
+    <div class="content ">
+        <div class="main">      
+            <div class="readScanList clearfix">         
+                <h3 class="readDivTitle" tabindex="0" role="option">
+                    <a target="_blank" class="fl readTitleText">
+                        <span>阅读</span>
+                    </a>
+                </h3>
+                <div class="readContent">
+                                            <div class="readTips" style="font-size:14px;" tabindex="0" role="option">
+                                                            <p class="readTipText">您的阅读总时长:<span>0.0</span>分钟<span style="font-size:12px;color:#4a4a4a">(当天阅读时长，次日更新), 点击去阅读，可完成阅读任务点</span>
+                                </p>
+                                                    </div>
+                                      <div class="readInfo"><div class="readZT"><span class="fl"><img src="http://p.ananas.chaoxing.com/star3/258_153c/c0a44088554ea98c84b8ec5ea646a8a7.jpg?rw=679&amp;rh=1000" width="70px" height="70px"></span><div class="fl" style="margin-left:15px;padding-top:8px;" tabindex="0" role="option"><span style="color:#333;font-size:15px;" class="ztTitle" title="资本论">资本论</span><p style="font-size:12px;color:grey;position:relative;top:-5px">超星思政图书</p></div><span style="display:inline-block;color: #0099FF;width:74px;height:28px;border: 1px solid #0099FF;border-radius: 20px;text-align:center;line-height:26px;font-size:14px;box-sizing: border-box;position:absolute;right:20px;margin-top:15px;" tabindex="0" role="option">去阅读</span></div></div>
+                </div>
+            </div>
+        </div>
+    </div>
+<script>
+var setting = parent.setting;
+var data = parent.data;
+var from = "265974101_151632589_403963934_e1f328376076dc17a713aaf0f825ff37";
+var _fromV2_ = "";
+var learnMode = "true";
+var rtag = "";
+// 学生的观看时长
+var secondReadTime = "";
+var isCourseSquare = "0";
+
+function renderZT() {
+    var author = data.author || '&nbsp;&nbsp;';
+    var coverUrl = data.coverurl;
+    var name = data.title;
+    var content =
+            ['<div class="readZT">',
+                '<span class="fl"><img src="', coverUrl, '" width="70px" height="70px"></span>',
+                '<div class="fl" style="margin-left:15px;padding-top:8px;" tabindex="0" role="option" >',
+                '<span  style="color:#333;font-size:15px;" class="ztTitle" title="' + name + '">', name, '</span>',
+                '<p style="font-size:12px;color:grey;position:relative;top:-5px">', author, '</p>',
+                '</div>',
+                '<span style="display:inline-block;color: #0099FF;width:74px;height:28px;border: 1px solid #0099FF;border-radius: 20px;' +
+                'text-align:center;line-height:26px;font-size:14px;box-sizing: border-box;position:absolute;right:20px;margin-top:15px;" tabindex="0" role="option" >去阅读</span>',
+                '</div>'
+            ];
+    var contentStr = content.join('');
+    $(".readInfo").html(contentStr);
+}
+
+var lookUrlTabindex = "";
+
+function bindClick() {
+    var id = data.id;
+    var lookUrl = _HOST_CP2_ + "/course/" + id + ".html?_from_=" + from + "&rtag=" + rtag + "&_fromV2_=" + _fromV2_;
+     

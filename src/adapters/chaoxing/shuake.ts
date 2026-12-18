@@ -710,13 +710,28 @@ export function parseTasksFromCardsPage(html: string): ShuakeTask[] {
     if (!jobId || seen.has(jobId)) continue;
     seen.add(jobId);
 
-    /** `type` 字段就是任务类型：video / document / work / audio … */
+    /**
+     * `type` 字段就是任务类型：video / document / work / audio / **read** …
+     *
+     * ⚠️ **`read` 必须单独认出来**（2026-12-18 加，修「马原最后一章不动了」）：
+     * 马原最后一章唯一剩下的任务点是超星思政图书阅读：
+     * ```json
+     * {"jobid":"read-234909587","type":"read","job":true}
+     * ```
+     * 旧代码只认 video/document/work/audio → 落到 `OTHER` → UI 显示「其它 · 要人工处理」，
+     * 刷课里也没有对应分支，于是这一章永远 0%。
+     */
     const t = String(a["type"] ?? "").toLowerCase();
     let type = "OTHER";
     if (t.includes("video")) type = "VIDEO";
     else if (t.includes("document")) type = "Document";
     else if (t.includes("work")) type = "Work";
     else if (t.includes("audio")) type = "Audio";
+    else if (t.includes("read")) type = "Read";
+    /** `type` 缺省时按 jobid 前缀兜底：`read-<id>` = 图书阅读，`video-` = 视频。 */
+    else if (/^read-/i.test(jobId)) type = "Read";
+    else if (/^video-/i.test(jobId)) type = "VIDEO";
+    else if (/^doc/i.test(jobId)) type = "Document";
 
     /** 标题优先 `property.name`，其次 `otherInfo` 里的文件名线索。 */
     const name =
@@ -796,8 +811,11 @@ export function parseTaskCards(html: string): ShuakeTask[] {
     else if (cls.includes("document")) type = "Document";
     else if (cls.includes("work")) type = "Work";
     else if (cls.includes("audio")) type = "Audio";
+    else if (cls.includes("read")) type = "Read";
     else if (/video/i.test(raw)) type = "VIDEO";
     else if (/document/i.test(raw)) type = "Document";
+    else if (/readv2job|"type":"read"/i.test(raw)) type = "Read";
+    else if (/^read-/i.test(jobId)) type = "Read";
 
     const finished = cls.includes("ans-job-finished") || /已完成|finished/i.test(cls);
 
@@ -824,6 +842,7 @@ export function parseTaskCards(html: string): ShuakeTask[] {
  * |---|---|---|
  * | VIDEO / Audio | ✅ | 设倍速 + 保持播放，页面自己上报进度 |
  * | Document | ✅ | 页面级翻页/停留即可（等价于人工读完） |
+ * | Read（图书阅读） | ✅ | 点「去阅读」进阅读器 + 保持翻阅，阅读时长由服务端按真实时长累计 |
  * | Work | ❌ | 是作业题，要走 AI 作答流程（不在刷课范围） |
  * | 其它 | ❌ | 认不出来就交给人 |
  */
@@ -831,6 +850,8 @@ export function isAutoable(task: ShuakeTask): { ok: boolean; reason?: string } {
   if (task.finished) return { ok: false, reason: "已完成" };
   if (task.type === "VIDEO" || task.type === "Audio") return { ok: true };
   if (task.type === "Document") return { ok: true };
+  /** 图书阅读：能自动打开并翻阅，但是**按真实阅读时长**记任务点，急不来。 */
+  if (task.type === "Read") return { ok: true };
   if (task.type === "Work") return { ok: false, reason: "是作业题，不在刷课范围" };
   return { ok: false, reason: "认不出的任务类型" };
 }

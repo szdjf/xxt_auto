@@ -1750,6 +1750,41 @@ eadChaptersFromDom 读活的 DOM。
         }
 
         /**
+         * **图书阅读任务点（`type=read`）→ 宿主打开阅读器**（4.3.10，2026-12-18 加）。
+         *
+         * 页面里的「去阅读」是 `window.open`，WebView 没开多窗口 → 点了没反应
+         * （真机 CDP 实测：URL、正文、窗口数全无变化）。注入脚本已经拼好
+         * `/mooc-ans/course/<bookId>.html?_from_=…`（302 到 `/mooc-ans/zt/<bookId>.html`），
+         * 这里直接导航过去 —— 和用户亲手点「去阅读」等价。
+         */
+        state.onOpenRead = { url ->
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                shell.openReadPage(url)
+            }, 300L)
+        }
+
+        /**
+         * **阅读器本轮翻阅结束 → 回刷课页核对任务点**（满 10 分钟触发一次）。
+         *
+         * 复用「跳下一节」那条返回路径：先重置注入标记再打开当前章节任务卡，
+         * 这样 `.ans-job-finished` 会被重新解析，任务点是否变绿一眼能看到。
+         */
+        state.onBackToShuake = back@{
+            val c = state.shuake.selectedCourse ?: return@back
+            val ch = state.shuake.selectedChapter ?: return@back
+            state.addLog("shuake", "info", "图书阅读：回到本章任务卡核对进度")
+            shell.resetTaskCardsInjected()
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                shell.openTaskCards(
+                    courseId = c.courseId,
+                    clazzId = c.clazzId,
+                    cpi = c.cpi,
+                    chapterId = ch.chapterId,
+                )
+            }, 300L)
+        }
+
+        /**
          * **课程列表拉完 → 后台预检空课**（2026-11-07 加，问题①）。
          *
          * 用户原话：「没有课程的给个判断给踢掉，有的留下」。

@@ -889,6 +889,20 @@ class WebShell(
     }
 
     /**
+     * **打开超星思政图书阅读器**（2026-12-18 加，图书阅读任务点 `type=read`）。
+     *
+     * 页面里的「去阅读」是 `window.open(...)`，WebView 没开多窗口 → 点了没反应
+     * （真机实测：URL、正文、窗口数全无变化）。所以由注入脚本拼好
+     * `/mooc-ans/course/<bookId>.html?_from_=…`（会 302 到 `/mooc-ans/zt/<bookId>.html`
+     * 专题阅读器）交给宿主 `loadUrl` —— 和用户亲手点「去阅读」等价。
+     */
+    fun openReadPage(url: String) {
+        if (url.isBlank()) return
+        state.addLog("shell", "info", "打开图书阅读器：${url.take(90)}…")
+        onUi { webView.loadUrl(url) }
+    }
+
+    /**
      * **用原生请求抓页面，再塞进 WebView 渲染**（2026-11-08 加，绕开反爬）。
      *
      * ## 为什么需要这个

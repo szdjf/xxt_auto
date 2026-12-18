@@ -62,6 +62,7 @@ data class ShuakeTask(
             "VIDEO" -> "视频"
             "Audio" -> "音频"
             "Document" -> "文档"
+            "Read" -> "图书阅读"
             "Work" -> "作业"
             else -> "其它"
         }

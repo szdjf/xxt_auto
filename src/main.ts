@@ -33,6 +33,8 @@ import {
   docFinished,
   hasCrossOriginFrame,
   clickDocNextPage,
+  readJobInfo,
+  ztReaderAdvance,
   workTasksPending,
   cardParams,
   cardsUrl,
@@ -103,7 +105,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.9";
+export const VERSION = "4.3.10";
 /** 是否自动从详情页跳到答题页（宿主可关）。 */
 let autoAdvance = true;
 /** 启动时从 sessionStorage 恢复（页面导航后不丢）。 */
@@ -1532,6 +1534,60 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
       (window as unknown as Record<string, unknown>)["xxt_needNext_sent"] = false;
       /** FR-09c：换页也重置「本节测验已上报」去重标记。 */
       (window as unknown as Record<string, unknown>)["xxt_needWork_sent"] = false;    }    const inGrace = nowTs - lastDocUrlChangedAt < 10_000;
+    /**
+     * **图书阅读任务点（`type=read`）优先拦截**（2026-12-18 加）。
+     *
+     * ## 现场（马原最后一章，真机 CDP 实测）
+     *
+     * ```text
+     * ATT jobid=read-234909587 type=read job=true name=
+     * ans-attach-ct 数量: 1 → iframe=/ananas/modules/read/indexV2.html
+     *   内层 iframe=/mooc-ans/readv2job/preview?jobid=read-234909587…
+     *   正文：您的阅读总时长:0.0分钟(当天阅读时长，次日更新)，点击去阅读…资本论 超星思政图书 [去阅读]
+     * .ans-job-finished 命中: 0
+     * ```
+     *
+     * ## 旧行为为什么卡死
+     *
+     * 1. 预览页没有可滚动内容（正文 318px）→ `docScroller()` 返回 null
+     *    → `docBottomReached()` **无容器时返回 true** → `sectionDone=true`
+     *    → 「本节已刷完 100%」，而任务点其实 0%（截图就是这么来的）。
+     * 2. 点「去阅读」走的是 `window.open`，WebView 没开多窗口 → **被直接丢弃**
+     *    （实测点完 URL、正文、窗口数全无变化）。
+     *
+     * ## 现在
+     *
+     * - 认出 read 任务点且未完成 → **本节一律不算完成**，不走"滚到底"的判据；
+     * - 首次用 `parent.data.id` 拼出 `/mooc-ans/course/<bookId>.html?_from_=…`
+     *   （会 302 到专题阅读器 `/mooc-ans/zt/<bookId>.html`），交宿主 `loadUrl` 打开
+     *   —— 等价于用户亲手点「去阅读」；
+     * - 阅读器里由 `ztReaderAdvance()` 每轮翻一屏保持阅读，时长由服务端按真实时长累计，
+     *   **不伪造任何上报**（铁律 5）。
+     */
+    const readInfo = readJobInfo(document);
+    if (readInfo.present && !readInfo.finished) {
+      const rw = window as unknown as Record<string, unknown>;
+      if (!rw["xxt_readOpened"] && readInfo.bookId) {
+        rw["xxt_readOpened"] = true;
+        const from = readInfo.from ?? "";
+        const url =
+          `https://mooc1.chaoxing.com/mooc-ans/course/${readInfo.bookId}.html` +
+          `?_from_=${from}&rtag=&_fromV2_=`;
+        report({ kind: "shuakeOpenRead", url });
+        reportLog("info", `图书阅读任务点：点「去阅读」→ 交宿主打开图书 ${readInfo.bookId}`);
+      }
+      sectionDone = false;
+      action = "图书阅读：等阅读器累计阅读时长";
+      report({
+        kind: "shuakeSpeed",
+        ...st,
+        auto: autoTimer !== null,
+        autoAction: action,
+        docBlocked: false,
+      });
+      stateLastAutoAction = action;
+      return;
+    }
     /**    
 * **已完成模块直接跳过**（2026-11-28 加）。    
 *    
@@ -1651,7 +1707,18 @@ sectionDone = true;        action = "文档已完成";
 *            
 * ## 现在            
 * 同一个页面（URL 未变）只上报一次；页面切换后自动重置。             */
-            const needNextKey = "xxt_needNext_sent";            if (!(window as unknown as Record<string, unknown>)[needNextKey]) {              (window as unknown as Record<string, unknown>)[needNextKey] = true;              report({ kind: "shuakeNeedNext" });              reportLog("warn", "这一节完成了，页面上没有「下一节」按钮 —— 交由宿主切下一章");            }        }      }    }    report({      kind: "shuakeSpeed",      ...st,      auto: autoTimer !== null,      autoAction: action || undefined,      docBlocked,    });
+            const needNextKey = "xxt_needNext_sent";            /**
+            * **卡死兜底：90 秒还停在同一页就再上报一次**（2026-12-18 加）。
+            *
+            * 真机现场：马原最后一章的图书阅读点让 `sectionDone` 误判为真，
+            * `shuakeNeedNext` 只报了一次，宿主那边没切走（已是最后一章），
+            * 于是 `xxt_needNext_sent` 永久为 true，autoTick 空转到第二天 ——
+            * 日志只剩 `[noVideo] 检测不到 video`，用户看到的就是「不会自动刷课了」。
+            *
+            * 现在同一页 **90 秒**没有任何推进就重置标记再报一次（宿主侧有 20s 防抖，
+            * 不会把章节切乱），并把原因写进日志。
+            */
+            const retryKey = "xxt_needNextRetryAt";            const ww = window as unknown as Record<string, unknown>;            const lastSent = Number(ww[retryKey] ?? 0);            if (!ww[needNextKey]) {              ww[needNextKey] = true;              ww[retryKey] = Date.now();              report({ kind: "shuakeNeedNext" });              reportLog("warn", "这一节完成了，页面上没有「下一节」按钮 —— 交由宿主切下一章");            } else if (Date.now() - lastSent > 90_000) {              ww[retryKey] = Date.now();              report({ kind: "shuakeNeedNext" });              reportLog("warn", "本节 90 秒没有推进，重新上报切章（宿主侧有防抖）");            }        }      }    }    report({      kind: "shuakeSpeed",      ...st,      auto: autoTimer !== null,      autoAction: action || undefined,      docBlocked,    });
     /** 记下来给 shuakeStatus 一起上报（UI 能看到自动刷课在干嘛）。 */
     if (action) stateLastAutoAction = action;  }
   /** 启动自动推进。 */
@@ -1753,6 +1820,37 @@ sectionDone = true;        action = "文档已完成";
         startAuto(restoreRate);
       } else {        saveAuto(null);      }    }  }
   /** 真正的采集逻辑。 */
+  /**
+   * **专题阅读器页（`/mooc-ans/zt/<bookId>.html`）自动翻阅**（2026-12-18 加）。
+   *
+   * 图书阅读任务点（`type=read`）由宿主 `loadUrl` 打开后落在这一页：
+   * 目录 + 正文，服务端按**真实阅读时长**记任务点（页面自己写着"当天阅读时长，次日更新"），
+   * 和视频一样没法伪造，只能真停留 + 真翻页。
+   *
+   * 这里每 3 秒往下推一屏（`ztReaderAdvance`：先滚容器，到底再点目录下一节），
+   * 满 10 分钟上报 `shuakeReadRoundDone`，由宿主回刷课页核对任务点是否变绿。
+   */
+  function startZtReaderLoop(): void {
+    if (!/\/mooc-ans\/zt\//i.test(location.pathname)) return;
+    const w = window as unknown as Record<string, unknown>;
+    const KEY = "xxt_ztStarted";
+    if (w[KEY]) return;
+    w[KEY] = true;
+    const startedAt = Date.now();
+    const KEEP_MS = 10 * 60 * 1000;
+    reportLog("info", "图书阅读器已打开：开始自动翻阅（真实阅读时长由服务端累计）");
+    const timer = window.setInterval(() => {
+      const moved = ztReaderAdvance(document);
+      reportLog("debug", moved ? "阅读器：往下翻一屏" : "阅读器：本屏已到底，保持停留");
+      if (Date.now() - startedAt > KEEP_MS) {
+        window.clearInterval(timer);
+        reportLog("info", "图书阅读：本轮翻阅满 10 分钟，回刷课页核对任务点");
+        report({ kind: "shuakeReadRoundDone" });
+      }
+    }, 3000);
+    ztReaderAdvance(document);
+  }
+
   /** 采集去重：上一次采集的 workId 与时间戳（防同一份卷子被并发采两遍）。 */
   let lastCollectKey = "";
   let lastCollectAt = 0;
@@ -2274,7 +2372,7 @@ sharedFields = null;        }      }
   function hiddenFromHtml(html: string, id: string): string | null {    const m = new RegExp(`id="${id}"[^>]*value="([^"]*)"`).exec(html);    return m?.[1]?.trim() ? m[1].trim() : null;  }  if (canCall()) {    reportLog("info", "命令通道已就绪（宿主可下发 collectPaper）");  }  // 从详情页跳到答题页：详情页上的「开始答题」按钮调用 jump()，它带着页面级 enc。
 // 我们在详情页里复用它 —— 不自己拼 URL（enc 只有页面自己知道）。
   registerCommand("jumpToAnswer", () => {    const jump = (window as unknown as { jump?: () => void }).jump;    if (typeof jump !== "function") {      report({ kind: "error", msg: "当前页没有 jump()，不是作业详情页" });      return;    }    try {      jump();      reportLog("info", "已触发 jump()，进入答题页");    } catch (e) {      report({        kind: "error",        msg: `jump() 失败：${e instanceof Error ? e.message : String(e)}`,      });    }  });  // 只读探测：把"这一页是哪一页、用了哪套骨架"报出去。
-  try {    const result = probeDocument();    report({ kind: "probe", version: VERSION, ...result });    reportLog(      "info",      `探测完成：${result.pageKind} / 骨架=${result.skeleton} / 题目数=${result.itemCount}` +        ` / 混淆字体=${result.flags.cxsecretFont ? "有" : "无"}`,    );    // 详情页 → 答题页 自动推进（每份作业只跳一次）
+  try {    startZtReaderLoop();    const result = probeDocument();    report({ kind: "probe", version: VERSION, ...result });    reportLog(      "info",      `探测完成：${result.pageKind} / 骨架=${result.skeleton} / 题目数=${result.itemCount}` +        ` / 混淆字体=${result.flags.cxsecretFont ? "有" : "无"}`,    );    // 详情页 → 答题页 自动推进（每份作业只跳一次）
     if (autoAdvance && result.pageKind === "homework-detail") {      const key = result.url.split("?")[0] + (result.url.match(/taskrefId=(\d+)/)?.[1] ?? "");      if (!jumped.has(key)) {        jumped.add(key);        setTimeout(() => jumpToAnswerPage(), 400);      }    }    // 答题页：若宿主已请求采集，就地执行
     if (result.pageKind === "homework-answer" && pendingCollect.value) {      const expected = pendingCollect.value.expectedCount;      pendingCollect.value = null;      savePending(null);      void runCollect(result.url, expected);    }
   } catch (e) {    const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);    report({ kind: "error", msg: `探针失败：${msg}` });  }  pushLog("info", `xxt_auto v${VERSION} 就绪`);  console.info(`[xxt_auto] v${VERSION}`, appStore.get());
