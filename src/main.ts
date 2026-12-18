@@ -105,7 +105,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.10";
+export const VERSION = "4.3.12";
 /** 是否自动从详情页跳到答题页（宿主可关）。 */
 let autoAdvance = true;
 /** 启动时从 sessionStorage 恢复（页面导航后不丢）。 */
@@ -1831,7 +1831,7 @@ sectionDone = true;        action = "文档已完成";
    * 满 10 分钟上报 `shuakeReadRoundDone`，由宿主回刷课页核对任务点是否变绿。
    */
   function startZtReaderLoop(): void {
-    if (!/\/mooc-ans\/zt\//i.test(location.pathname)) return;
+    if (!/\/mooc-ans\/zt\/|\/mooc-ans\/ztnodedetailcontroller\//i.test(location.pathname)) return;
     const w = window as unknown as Record<string, unknown>;
     const KEY = "xxt_ztStarted";
     if (w[KEY]) return;

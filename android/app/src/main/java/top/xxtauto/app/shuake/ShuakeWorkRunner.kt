@@ -93,6 +93,13 @@ class ShuakeWorkRunner(
     private var collectIssuedFor: String? = null
 
     /**
+     * 打开测验的时刻（`checkStale` 用）。0 表示没在等测验页。
+     * 4.3.12 加：修「测验页打不开 → busy 永远不清 → 整条刷课链停死」。
+     */
+    @Volatile
+    private var openedAt: Long = 0L
+
+    /**
      * 取「同一份测验」的稳定 key（2026-12-17 加，修「交完又重做一遍」）。
      *
      * ## 真机症状
@@ -140,6 +147,7 @@ class ShuakeWorkRunner(
                 return false
             }
             currentKey = first.url
+            openedAt = System.currentTimeMillis()
             attemptedOnce.add(workKey(first.url))
             actions.log("shuake", "info", "随课做题：打开测验「${first.title}」")
             actions.openWork(first.url, first.title)
@@ -227,6 +235,7 @@ class ShuakeWorkRunner(
             actions.audit(title, count, stuStatus, real)
         }
         currentKey = null
+        openedAt = 0L
         busy.set(false)
         actions.backToShuake(key, skipped)
     }
@@ -235,9 +244,55 @@ class ShuakeWorkRunner(
     fun reset() {
         currentKey = null
         collectIssuedFor = null
+        openedAt = 0L
         attemptedOnce.clear()
         busy.set(false)
     }
 
     val isBusy: Boolean get() = busy.get()
+
+    /**
+     * **打开测验超时兜底**（4.3.12 加，修「刷课停了、UI 永远停在『打开测验中…』」）。
+     *
+     * ## 真机现场（2026-12-18 21:22）
+     *
+     * UI：`正在做：4.10 工资与剩余价值的分配 / 打开测验中…`、`测验 0 / 1 已交`，
+     * 宿主每 3 秒照常下发 `shuakeTick`，但页面一直是
+     * `探测完成：other / 骨架=none / 题目数=0`（firstQuestionHtml=null）——
+     * 测验 URL 打开后根本没渲染成答题页，`onWorkPageReady()` 永不触发。
+     *
+     * ## 为什么这一停就是十小时
+     *
+     * `busy` 在 `onNeedWork()` 里置 true，只在 `settle()` / `reset()` 里清。
+     * 测验页永远不就绪 → `busy` 永远 true → 之后每一次 `shuakeNeedWork`
+     * 都走「随课做题忙，忽略本次 needWork」直接丢掉，整条刷课链停在原地。
+     *
+     * ## 修法
+     *
+     * 宿主每 3 秒 tick 调一次本方法：打开测验超过 [timeoutMs] 还没就绪，
+     * 判卡死 → `settle(skipped = true)` → `backToShuake` 切下一章继续刷。
+     * 一份测验被判定卡死只发生一次（`attemptedOnce` 已记 workId，不会回头重试）。
+     */
+    fun checkStale(timeoutMs: Long = DEFAULT_OPEN_TIMEOUT_MS): Boolean {
+        if (!busy.get()) {
+            openedAt = 0L
+            return false
+        }
+        if (openedAt == 0L) {
+            // 兼容：非 onNeedWork 路径进来的忙态（例如作业链复用），从发现时开始计时
+            openedAt = System.currentTimeMillis()
+            return false
+        }
+        val waited = System.currentTimeMillis() - openedAt
+        if (waited < timeoutMs) return false
+        actions.log("shuake", "warn", "测验打开 ${waited / 1000}s 仍未就绪（页面没渲染成答题页）→ 判卡死，跳过本节测验回去刷课")
+        openedAt = 0L
+        settle(skipped = true)
+        return true
+    }
+
+    private companion object {
+        /** 40 秒仍未就绪就判卡死：正常测验页 3~8 秒就能渲染出题目骨架。 */
+        const val DEFAULT_OPEN_TIMEOUT_MS = 40_000L
+    }
 }

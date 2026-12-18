@@ -480,6 +480,28 @@ export function readJobInfo(doc: Document): ReadJobInfo {
  * 我们只做**人工等价的翻阅动作**并保持停留。
  */
 export function ztReaderAdvance(doc: Document): boolean {
+  /**
+   * **① 专题目录页 → 点第一个章节节点进正文**（2026-12-18 实测后加）。
+   *
+   * 实测：`/mooc-ans/zt/<bookId>.html` 只是**目录**（正文 1720px、无滚动），
+   * 在目录页停留 4 分钟，「您的阅读总时长」仍然是 **0.0 分钟** —— 目录页不计数。
+   * 真正的内容页是点目录后的：
+   * `/mooc-ans/ztnodedetailcontroller/visitnodedetail?courseId=…&knowledgeId=…`
+   * （实测 `scrollHeight=4029 / clientHeight=1973`，可滚，且带「下一页」按钮）。
+   */
+  if (!/visitnodedetail/i.test(location.pathname)) {
+    const firstNode = Array.from(doc.querySelectorAll("a")).find((a) =>
+      /visitnodedetail/i.test(a.getAttribute("href") ?? ""),
+    );
+    if (firstNode) {
+      try {
+        firstNode.click();
+        return true;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
   const sc = docScroller(doc);
   if (sc) {
     const before = sc.scrollTop;
