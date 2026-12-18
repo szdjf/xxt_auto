@@ -306,6 +306,17 @@ class AppState {
     var onOpenTaskCards: (() -> Unit)? = null
 
     /**
+     * **宿主注入的钩子：打开超星思政图书阅读器**（2026-12-18 加）。
+     *
+     * 图书阅读任务点（`type=read`）的「去阅读」是 `window.open`，WebView 没开
+     * 多窗口 → 页面内点击无效。注入脚本拼好阅读器 URL 交这里导航。
+     */
+    var onOpenRead: ((String) -> Unit)? = null
+
+    /** 阅读器本轮翻阅结束 → 回刷课页核对任务点（与「跳下一节」同一条返回路径）。 */
+    var onBackToShuake: (() -> Unit)? = null
+
+    /**
      * **宿主注入的钩子：发现空章节后自动跳下一节**（2026-11-08 加）。
      *
      * 空章节已从 `chapters` 里移除，这里让宿主点一次「下一节」，
@@ -1532,6 +1543,26 @@ class AppState {
              */
             "shuakeNeedNext" -> onShuakeNeedNext(source = "auto", debounceMs = 20_000L)
             /**
+             * **图书阅读任务点：打开阅读器**（2026-12-18 加）。
+             *
+             * 页面里的「去阅读」是 `window.open`，WebView 没开多窗口 → 点了没反应。
+             * 注入脚本拼好 `/mooc-ans/course/<bookId>.html?_from_=…` 交宿主导航，
+             * 等价于用户亲手点「去阅读」；阅读器页里脚本自己往下翻（真实阅读时长）。
+             */
+            "shuakeOpenRead" -> {
+                val url = obj.optString("url", "")
+                if (url.isBlank()) return
+                addLog("shuake", "info", "图书阅读：打开阅读器")
+                onOpenRead?.invoke(url)
+            }
+            /**
+             * **阅读器本轮翻阅结束**（满 10 分钟）→ 回刷课页核对任务点。
+             */
+            "shuakeReadRoundDone" -> {
+                addLog("shuake", "info", "图书阅读：本轮结束，回刷课页核对任务点")
+                onBackToShuake?.invoke()
+            }
+            /**
              * **随课做题：本节还有未完成章节测验**（FR-09c）。
              * 解析注入脚本给的 tasks（url/title/jobId），交给宿主 Runner 处理。
              */
@@ -2008,7 +2039,7 @@ class AppState {
                 val finished = t.optBoolean("finished", false)
                 val autoable = when {
                     finished -> false
-                    type == "VIDEO" || type == "Audio" || type == "Document" -> true
+                    type == "VIDEO" || type == "Audio" || type == "Document" || type == "Read" -> true
                     else -> false
                 }
                 list.add(
