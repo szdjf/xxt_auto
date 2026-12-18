@@ -35,6 +35,7 @@ import {
   clickDocNextPage,
   readJobInfo,
   ztReaderAdvance,
+  ztReaderPush,
   workTasksPending,
   cardParams,
   cardsUrl,
@@ -105,7 +106,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.13";
+export const VERSION = "4.3.16";
 /** 是否自动从详情页跳到答题页（宿主可关）。 */
 let autoAdvance = true;
 /** 启动时从 sessionStorage 恢复（页面导航后不丢）。 */
@@ -1561,32 +1562,53 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
      * - 首次用 `parent.data.id` 拼出 `/mooc-ans/course/<bookId>.html?_from_=…`
      *   （会 302 到专题阅读器 `/mooc-ans/zt/<bookId>.html`），交宿主 `loadUrl` 打开
      *   —— 等价于用户亲手点「去阅读」；
-     * - 阅读器里由 `ztReaderAdvance()` 每轮翻一屏保持阅读，时长由服务端按真实时长累计，
-     *   **不伪造任何上报**（铁律 5）。
+     * - 阅读器里由 `startZtReaderLoop()` 高速通读（`ztReaderPush` 连环滚 + 到节点末尾翻页），
+     *   每进入一节页面自己就发 `readlog`，**我们不伪造任何上报**（铁律 5）；
+     * - 最多自动通读 2 轮：一轮正常就点亮，没亮再补一轮，两轮还不亮就跳过，
+     *   绝不把整条刷课链卡死在一个任务点上。
      */
     const readInfo = readJobInfo(document);
     if (readInfo.present && !readInfo.finished) {
       const rw = window as unknown as Record<string, unknown>;
-      if (!rw["xxt_readOpened"] && readInfo.bookId) {
-        rw["xxt_readOpened"] = true;
-        const from = readInfo.from ?? "";
-        const url =
-          `https://mooc1.chaoxing.com/mooc-ans/course/${readInfo.bookId}.html` +
-          `?_from_=${from}&rtag=&_fromV2_=`;
-        report({ kind: "shuakeOpenRead", url });
-        reportLog("info", `图书阅读任务点：点「去阅读」→ 交宿主打开图书 ${readInfo.bookId}`);
+      const roundsKey = `xxt_readRounds_${readInfo.bookId ?? "0"}`;
+      let readRounds = 0;
+      try {
+        readRounds = Number(sessionStorage.getItem(roundsKey) ?? "0") || 0;
+      } catch {
+        readRounds = 0;
       }
-      sectionDone = false;
-      action = "图书阅读：等阅读器累计阅读时长";
-      report({
-        kind: "shuakeSpeed",
-        ...st,
-        auto: autoTimer !== null,
-        autoAction: action,
-        docBlocked: false,
-      });
-      stateLastAutoAction = action;
-      return;
+      if (readRounds >= 2) {
+        reportLog(
+          "warn",
+          `图书阅读：已自动通读 ${readRounds} 轮仍未点亮任务点，先跳过这个任务点继续刷课`,
+        );
+      } else {
+        if (!rw["xxt_readOpened"] && readInfo.bookId) {
+          rw["xxt_readOpened"] = true;
+          try {
+            sessionStorage.setItem(roundsKey, String(readRounds + 1));
+          } catch {
+            /* ignore */
+          }
+          const from = readInfo.from ?? "";
+          const url =
+            `https://mooc1.chaoxing.com/mooc-ans/course/${readInfo.bookId}.html` +
+            `?_from_=${from}&rtag=&_fromV2_=`;
+          report({ kind: "shuakeOpenRead", url });
+          reportLog("info", `图书阅读任务点：点「去阅读」→ 交宿主打开图书 ${readInfo.bookId}`);
+        }
+        sectionDone = false;
+        action = "图书阅读：正在自动通读全书";
+        report({
+          kind: "shuakeSpeed",
+          ...st,
+          auto: autoTimer !== null,
+          autoAction: action,
+          docBlocked: false,
+        });
+        stateLastAutoAction = action;
+        return;
+      }
     }
     /**    
 * **已完成模块直接跳过**（2026-11-28 加）。    
@@ -1821,33 +1843,143 @@ sectionDone = true;        action = "文档已完成";
       } else {        saveAuto(null);      }    }  }
   /** 真正的采集逻辑。 */
   /**
-   * **专题阅读器页（`/mooc-ans/zt/<bookId>.html`）自动翻阅**（2026-12-18 加）。
+   * **专题阅读器自动通读**（2026-12-18 加，4.3.14 提速重写）。
    *
-   * 图书阅读任务点（`type=read`）由宿主 `loadUrl` 打开后落在这一页：
-   * 目录 + 正文，服务端按**真实阅读时长**记任务点（页面自己写着"当天阅读时长，次日更新"），
-   * 和视频一样没法伪造，只能真停留 + 真翻页。
+   * 图书阅读任务点（`type=read`）由宿主 `loadUrl` 打开后落在专题页。
+   * 4.3.10/4.3.11 以为「按真实阅读时长核算，只能老实待着」，所以每 3 秒滚一屏、满 10 分钟就回。
    *
-   * 这里每 3 秒往下推一屏（`ztReaderAdvance`：先滚容器，到底再点目录下一节），
-   * 满 10 分钟上报 `shuakeReadRoundDone`，由宿主回刷课页核对任务点是否变绿。
+   * 实测推翻了这个判断（`tools/_readtest3.py` / `_readtest4.py`，抓 CDP Network）：
+   * 正文页 `visitnodedetail` **每进入一个节点就自己发** `GET /multimedia/readlog?…&chapterid=…`（200），
+   * 滚到章节末尾会自动加载下一节再上报 —— 判的是「读到哪一节」，不是「读了几分钟」。
+   * 手工每秒 2200px 滚，45 章 165 秒。所以这里改成：每 1.2 秒连滚 3 屏，
+   * 连续 90 秒完全没前进（既没滚动也没翻页）就判整本读完，报 `shuakeReadRoundDone` 回任务卡核对。
    */
   function startZtReaderLoop(): void {
-    if (!/\/mooc-ans\/zt\/|\/mooc-ans\/ztnodedetailcontroller\//i.test(location.pathname)) return;
+    const SS = "xxt_ztStartedAt";
+    const SS_LAST = "xxt_ztLastAt";
+    /** 上一次在阅读器里活动的时间（用于「从书末掉回任务卡后自动回目录续读」）。 */
+    const lastZtAt = (() => {
+      try {
+        return Number(sessionStorage.getItem(SS_LAST) ?? "0") || 0;
+      } catch {
+        return 0;
+      }
+    })();
+    if (!/\/mooc-ans\/zt\/|\/mooc-ans\/ztnodedetailcontroller\//i.test(location.pathname)) {
+      /**
+       * **读完一节串到书末、被「下一页」甩到任务卡页时，自动回目录续读**（4.3.15 加）。
+       *
+       * 只会发生在"刚刚还在阅读器里"的场景（10 秒内），
+       * 正常刷课路过任务卡页不会被劫持去读书。
+       */
+      if (lastZtAt && Date.now() - lastZtAt < 10_000) {
+        const bid = /courseId=(\d+)/.exec(location.href)?.[1] ?? "";
+        const b2 = bid || readJobInfo(document).bookId || "";
+        if (b2) {
+          reportLog("info", `图书阅读：刚才读到书末被甩到任务卡，自动回目录续读（书 ${b2}）`);
+          try {
+            sessionStorage.setItem(SS_LAST, String(Date.now()));
+          } catch {
+            /* ignore */
+          }
+          location.href = `https://mooc1.chaoxing.com/mooc-ans/zt/${b2}.html`;
+        }
+      }
+      return;
+    }
     const w = window as unknown as Record<string, unknown>;
     const KEY = "xxt_ztStarted";
     if (w[KEY]) return;
     w[KEY] = true;
-    const startedAt = Date.now();
-    const KEEP_MS = 10 * 60 * 1000;
-    reportLog("info", "图书阅读器已打开：开始自动翻阅（真实阅读时长由服务端累计）");
+    try {
+      sessionStorage.setItem(SS_LAST, String(Date.now()));
+    } catch {
+      /* ignore */
+    }
+    /**
+     * **计时跨页面导航累计**（4.3.14 加）。
+     *
+     * 一轮"读到书末"会 `location.href` 回目录重读（下面 stuck 分支），
+     * 导航后本脚本重新注入，若用 `const startedAt = Date.now()` 就会无限续命。
+     * 所以开始时间放 sessionStorage（同源同会话一直保留）。
+     */
+    let startedAt = 0;
+    try {
+      startedAt = Number(sessionStorage.getItem(SS) ?? "0") || 0;
+    } catch {      startedAt = 0;
+    }
+    if (!startedAt) {
+      startedAt = Date.now();
+      try {
+        sessionStorage.setItem(SS, String(startedAt));
+      } catch {
+        /* ignore */
+      }
+    }
+    /**
+     * **一轮读满 40 分钟**（而不是"读完一遍就回"）。
+     *
+     * 实测结论（2026-12-18）：`readlog` 只带 `chapterid` / `height`，**没有时长参数**，
+     * 服务端拿两次上报的**时间差**当阅读时长。所以 48 章只用 264 秒 → 只记了 4 分多钟，
+     * 「已完成 5 / 共 109」纹丝不动。也就是说速度再快也换不来时长，
+     * 唯一能省的是"人盯着翻页"这件事 —— 让脚本自己老实读够时间。
+     * 常规阅读任务点在 20~45 分钟区间，这里按 40 分钟打满，再回任务卡核对。
+     */
+    const KEEP_MS = 40 * 60 * 1000;
+    let stuck = 0;
+    let pushed = 0;
+    reportLog("info", "图书阅读器已打开：自动通读并累计阅读时长（本轮到 40 分钟回任务卡核对）");
     const timer = window.setInterval(() => {
-      const moved = ztReaderAdvance(document);
-      reportLog("debug", moved ? "阅读器：往下翻一屏" : "阅读器：本屏已到底，保持停留");
+      /** 目录页先点第一个正文节点（目录页不上报阅读进度，实测 4 分钟仍 0.0 分钟）。 */
+      if (!/visitnodedetail/i.test(location.pathname)) {
+        if (ztReaderAdvance(document)) return;
+      }
+      const r = ztReaderPush(document, 3);
+      pushed += r.moved;
+      try {
+        sessionStorage.setItem(SS_LAST, String(Date.now()));
+      } catch {
+        /* ignore */
+      }
+      if (r.advanced) {
+        stuck = 0;
+      } else {
+        stuck += 1;
+        /**
+         * 连续 15 轮（约 18 秒）一点都推不动 → 这本书已经读到最后了。
+         *
+         * 阈值不能太小：4.3.14 用 3 轮，结果正常翻节时的短暂停顿也被判成"到底"，
+         * 页面在「正文 ↔ 目录」之间反复跳，日志里同一句"阅读器已打开"每 3 秒刷一次。
+         * **回目录从头再读一遍**把时长继续累加，而不是结束（时长是按上报间隔算的）。
+         */
+        if (stuck >= 15) {
+          stuck = 0;
+          const bid = /courseId=(\d+)/.exec(location.href)?.[1] ?? "";
+          if (bid) {
+            reportLog("info", `图书阅读：已读到书末，回目录重读继续累计时长（书 ${bid}）`);
+            location.href = `https://mooc1.chaoxing.com/mooc-ans/zt/${bid}.html`;
+            return;
+          }
+        }
+      }
+      if (pushed > 40000) {
+        pushed = 0;
+        reportLog(
+          "debug",
+          `阅读器：累计下滚 4 万像素，已读 ${Math.round((Date.now() - startedAt) / 1000)}s / ${Math.round(KEEP_MS / 1000)}s`,
+        );
+      }
       if (Date.now() - startedAt > KEEP_MS) {
         window.clearInterval(timer);
-        reportLog("info", "图书阅读：本轮翻阅满 10 分钟，回刷课页核对任务点");
+        try {
+          sessionStorage.removeItem(SS);
+        } catch {
+          /* ignore */
+        }
+        reportLog("info", "图书阅读：本轮已读满 40 分钟，回刷课页核对任务点是否点亮");
         report({ kind: "shuakeReadRoundDone" });
       }
-    }, 3000);
+    }, 1200);
     ztReaderAdvance(document);
   }
 

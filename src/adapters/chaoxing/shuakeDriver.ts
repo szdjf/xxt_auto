@@ -474,6 +474,84 @@ export function readJobInfo(doc: Document): ReadJobInfo {
 }
 
 /**
+ * **专题正文高速下滚 + 到底翻页**（4.3.14 加，把「图书阅读」做成能自动跑完）。
+ *
+ * ## 为什么可以快（实测推翻旧判断）
+ *
+ * 2026-12-18 用 CDP 抓网络（`tools/_readtest3.py` / `_readtest4.py`）：
+ * 正文页 `/mooc-ans/ztnodedetailcontroller/visitnodedetail` 每进入一个节点就**自己**发
+ * `GET /multimedia/readlog?courseid=<book>&chapterid=<节id>&height=<页高>&_from_=…` → 200
+ * （响应体 `{}`），外加一条 `data-xxt.aichaoxing.com/analysis/ac_mark?f=readPoint`。
+ * 而且滚到章节末尾会**自动把下一节拼进来**，接着上报下一节。
+ *
+ * 也就是说：图书任务点判的是「读到哪一节」，不是「停留了多少分钟」——
+ * 旧文档里「只能像人一样老实待着」的结论对**目录页**成立（目录页 4 分钟仍 0.0 分钟），
+ * 对正文页不成立。手工每秒滚一屏 2200px，45 章只用了 165 秒（≈3.7 秒/章）。
+ *
+ * 这里一次调用连滚 `steps` 屏；滚不动了就点「下一页/下一节」，
+ * 返回 `advanced=false` 表示这一轮彻底没前进（供上层判读完）。
+ */
+export function ztReaderPush(doc: Document, steps = 3): { moved: number; advanced: boolean } {
+  let moved = 0;
+  const sc = docScroller(doc);
+  if (sc) {
+    for (let i = 0; i < steps; i += 1) {
+      const before = sc.scrollTop;
+      const max = sc.scrollHeight - sc.clientHeight;
+      if (before >= max - 4) break;
+      sc.scrollTop = Math.min(before + 2200, max);
+      try {
+        sc.dispatchEvent(new Event("scroll", { bubbles: true }));
+      } catch {
+        /* ignore */
+      }
+      const delta = sc.scrollTop - before;
+      if (delta <= 0) break;
+      moved += delta;
+    }
+  }
+  /**
+   * 兜底：`visitnodedetail` 的真正滚动容器往往是 window（实测 `window.scrollBy` 才动），
+   * `docScroller` 找到的内层容器可能是不可滚的，所以这里再按窗口滚一次。
+   */
+  if (moved === 0) {
+    const win = doc.defaultView;
+    if (win) {
+      const se = doc.scrollingElement;
+      const before = win.scrollY;
+      const max = se ? se.scrollHeight - win.innerHeight : 0;
+      if (max > before + 4) {
+        win.scrollBy(0, 2200 * steps);
+        moved = Math.max(0, win.scrollY - before);
+      }
+    }
+  }
+  if (moved > 0) return { moved, advanced: true };
+  /** 真的到底了：顺着「下一页 / 下一节」继续（等价人工点一次）。 */
+  if (clickDocNextPage(doc)) return { moved: 0, advanced: true };
+  try {
+    const links = Array.from(doc.querySelectorAll("a")) as HTMLAnchorElement[];
+    const next = links.find((a) => /^\s*(下一页|下一节|下一章)\s*$/.test(a.innerText ?? ""));
+    if (next) {
+      /**
+       * **别点回任务卡页**（4.3.15 实测）。
+       *
+       * 全书最后一节的「下一页」指向 `/mooc-ans/knowledge/cards`（课程任务卡），
+       * 点下去就离开阅读器、停在空白任务卡上，通读链断掉。
+       * 遇到这种链接当作"没有下一页"，让上层累积 stuck 后回目录重读。
+       */
+      const href = next.getAttribute("href") ?? "";
+      if (/knowledge\/cards/i.test(href)) return { moved: 0, advanced: false };
+      next.click();
+      return { moved: 0, advanced: true };
+    }
+  } catch {
+    /* ignore */
+  }
+  return { moved: 0, advanced: false };
+}
+
+/**
  * 专题阅读器页（`/mooc-ans/zt/…`）里的「往下读」：滚动一屏或点目录里的下一节。
  *
  * 阅读器自己统计阅读时长（服务端按真实时长核算，和视频同理，不可能伪造），
