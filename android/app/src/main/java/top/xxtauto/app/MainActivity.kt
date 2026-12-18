@@ -213,6 +213,16 @@ eadChaptersFromDom 读活的 DOM。
                 return
             }
             shell.sendCommand("shuakeTick", "{}")
+            /**
+             * **随课做题卡死兜底**（4.3.12 加）。
+             *
+             * 真机踩到（2026-12-18 21:22）：4.10 章的测验 URL 打开后页面一直是
+             * `other / 骨架=none / 题目数=0`，答题页永不就绪 → `busy` 永不清 →
+             * 之后所有 `shuakeNeedWork` 都被「随课做题忙」丢掉，UI 钉死在
+             * 「打开测验中…」，刷课链整体停摆（用户以为「刷课又停了」）。
+             * 这里每 tick 检查一次，超 40 秒未就绪就判卡死、跳过该测验继续刷。
+             */
+            if (::workRunner.isInitialized) workRunner.checkStale()
             // 图片 PDF 内容在跨域隔离帧，注入 JS 滚不动 → 宿主补一次人工等价上滑
             if (state.shuake.docBlocked) {
                 shell.swipeReaderUp()
@@ -468,8 +478,32 @@ eadChaptersFromDom 读活的 DOM。
     }
 
     /** 自动刷课开/关时同步前台保活服务与后台驱动。 */
-    private fun syncShuakeKeepAlive(on: Boolean) {
-        if (on) {
+    /**
+     * **启动时恢复刷课开关**（4.3.12 加）。
+     *
+     * 真机事故：16:18 开自动刷课推进 3 节 → 16:26 进程被系统回收重建 →
+     * 两个开关回到 `false` → 之后十小时零 tick，界面上却还停着旧文案，
+     * 用户看到的就是「怎么刷课又停了」。
+     *
+     * 开关现在落盘在 `xxt_auto` 这个 SharedPreferences（`shuake.auto` / `shuake.dowork`），
+     * 这里读回：自动刷课为开 → 直接续上 tick 循环 + 前台上传保活服务；
+     * 随课做题为开 → 直接恢复勾选态（做题链由注入脚本按 state 判断，不用额外启动）。
+     */
+    private fun restoreShuakeSwitches() {
+        val sp = getSharedPreferences("xxt_auto", MODE_PRIVATE)
+        val auto = sp.getBoolean("shuake.auto", false)
+        val work = sp.getBoolean("shuake.dowork", false)
+        if (work) state.shuake.doWorkEnabled = true
+        if (auto) {
+            state.shuake.autoStartedOnce = true
+            state.shuake.autoRunning = true
+            state.addLog("shuake", "info", "已恢复上次的自动刷课开关（重启前是开启状态），继续每 3 秒驱动")
+            syncShuakeKeepAlive(true)
+        }
+        if (work) state.addLog("shuake", "info", "已恢复上次的随课做题开关（开启）")
+    }
+
+    private fun syncShuakeKeepAlive(on: Boolean) {        if (on) {
             if (android.os.Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -839,6 +873,8 @@ eadChaptersFromDom 读活的 DOM。
         state.showDisclaimer = !settings.agreedDisclaimer
         shell = WebShell(this, state)
         loginClient = LoginClient()
+        // 4.3.12：把上次的刷课开关读回来（进程被杀 / 重装后不再静默停摆）
+        restoreShuakeSwitches()
 
         state.addLog("shell", "info", "启动：WebView 外壳就绪（v4.0.0）")
         if (restoredKeys > 0) {
@@ -2846,9 +2882,25 @@ eadChaptersFromDom 读活的 DOM。
                      * 开了之后注入脚本每 3 秒跑一轮：保持播放 → 播完自动点下一节 → 文档自动下滚。
                      * ⚠️ 状态同时存进 sessionStorage，跨页面导航也能继续。
                      */
-                    onShuakeToggleDoWork = { on -> state.setDoWork(on) },
+                    onShuakeToggleDoWork = { on ->
+                        state.setDoWork(on)
+                        // 4.3.12：开关落盘（见 shuake.auto 同一处的说明）
+                        getSharedPreferences("xxt_auto", MODE_PRIVATE)
+                            .edit().putBoolean("shuake.dowork", on).apply()
+                    },
                     onShuakeToggleAuto = { on ->
                         state.shuake.autoRunning = on
+                        /**
+                         * **开关落盘**（4.3.12 加，修「刷课又停了」的结构性原因）。
+                         *
+                         * 真机现场：16:18 开了自动刷课、推进 3 节，16:26 进程被系统回收重建，
+                         * 两个开关 `mutableStateOf(false)` 回到关，之后十小时一次 tick 都没有，
+                         * UI 却还挂着「已自动推进 3 节」。只要进程重建、重装、被 MIUI 杀，
+                         * 无人值守就静默停摆。
+                         * 现在写进 SharedPreferences，启动时读回来自动续上（见 restoreShuakeSwitches）。
+                         */
+                        getSharedPreferences("xxt_auto", MODE_PRIVATE)
+                            .edit().putBoolean("shuake.auto", on).putBoolean("shuake.dowork", state.shuake.doWorkEnabled).apply()
                         /** 打开过就记下来 —— 关掉之后标题写「自动刷课已暂停」而不是「开始自动刷课」。 */
                         if (on) state.shuake.autoStartedOnce = true
                         state.shuake.autoAction = null
