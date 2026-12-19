@@ -474,9 +474,60 @@ export function readJobInfo(doc: Document): ReadJobInfo {
 }
 
 /**
+ * **点亮图书阅读阅读任务点**（4.3.17 加，2026-12-19 CDP 实测查到的真相）。
+ *
+ * ## 关键发现：点亮靠「点去阅读」，不是「刷阅读时长」
+ *
+ * 抓 `readv2job/preview` 页源码（`readv2job/show`，见 `tools/_preview_full.html`）：
+ * ```js
+ * // preview iframe 里
+ * $(".readInfo").on('click', function () {
+ *   if (learnMode && data.jobid) parent.finishJob(data.jobid);  // ← 点亮就是这一步
+ *   top.window.open(lookUrl);                                   // ← 然后才打开阅读器
+ * });
+ * // indexV2（preview 的父 iframe）里
+ * function finishJob(jobid) {
+ *   if (isFiled == 1 || state == 1) return;                     // 已完成则跳过
+ *   var url = "/mooc-ans/job/readv2?jobid=...&knowledgeid=...&jtoken=...";
+ *   Ext.Ajax.request({ url, success: function (r) {
+ *     if (r.status) greenligth();                               // 给父容器加 ans-job-finished
+ *   }});
+ * }
+ * ```
+ * 服务端实测：调 `finishJob('read-234909587')` → `{"msg":"考核点已经完成","status":true}`，
+ * 任务卡页随即出现 `.ans-job-finished`。
+ *
+ * 之前 4.3.10~4.3.16 一直误以为「进阅读器滚够时长就点亮」，只做了 `shuakeOpenRead`
+ * 打开阅读器、从没触发 `finishJob` —— 所以刷 40 分钟、累计 19.2 分钟都不点亮。
+ *
+ * 这里直接调 preview 父窗口（indexV2）的 `finishJob(jobid)`：
+ * - 用页面自己的官方函数、带它自己算的 jtoken，**不伪造任何上报**（铁律 5）；
+ * - 不模拟点击 `.readInfo`，避免连带 `window.open` 被 WebView 丢弃时抛异常。
+ *
+ * @returns 是否找到并调用了 finishJob（真正完成与否由服务端 status 决定）。
+ */
+export function finishReadJob(doc: Document, jobid: string): boolean {
+  for (const d of allDocs(doc)) {
+    try {
+      const w = d.defaultView as unknown as Record<string, unknown> | null;
+      if (!w || typeof w["finishJob"] !== "function") continue;
+      const data = w["data"] as Record<string, unknown> | undefined;
+      const thisJob = data?.["jobid"] ?? data?.["_jobid"];
+      // 只认挂着我们目标 jobid 的那一层（preview 的父 iframe = indexV2）
+      if (thisJob && thisJob !== jobid) continue;
+      (w["finishJob"] as (id: string) => void)(jobid);
+      return true;
+    } catch {
+      /* 单个 iframe 访问失败不影响其它层 */
+    }
+  }
+  return false;
+}
+
+/**
  * **专题正文高速下滚 + 到底翻页**（4.3.14 加，把「图书阅读」做成能自动跑完）。
  *
- * ## 为什么可以快（实测推翻旧判断）
+ * ## 为什么要维持滚动 + 长时间停留
  *
  * 2026-12-18 用 CDP 抓网络（`tools/_readtest3.py` / `_readtest4.py`）：
  * 正文页 `/mooc-ans/ztnodedetailcontroller/visitnodedetail` 每进入一个节点就**自己**发
@@ -484,12 +535,14 @@ export function readJobInfo(doc: Document): ReadJobInfo {
  * （响应体 `{}`），外加一条 `data-xxt.aichaoxing.com/analysis/ac_mark?f=readPoint`。
  * 而且滚到章节末尾会**自动把下一节拼进来**，接着上报下一节。
  *
- * 也就是说：图书任务点判的是「读到哪一节」，不是「停留了多少分钟」——
- * 旧文档里「只能像人一样老实待着」的结论对**目录页**成立（目录页 4 分钟仍 0.0 分钟），
- * 对正文页不成立。手工每秒滚一屏 2200px，45 章只用了 165 秒（≈3.7 秒/章）。
+ * ⚠️ 口径修正（4.3.17，2026-12-18 二次实测）：`readlog` **没有时长字段**，
+ * 服务端是拿**相邻两次上报的时间差**累计阅读时长的。所以"判的是读到哪一节、不是几分钟"
+ * 是错误结论（4.3.14 注释写错过）——`_readfull.py` 48 章 264 秒滚完，课程头部仍
+ * 「已完成 5 / 共 109」，只因累计 4 分多钟；"滚得快"只省掉人工翻页、省不掉时间本身。
+ * 目录页 `/mooc-ans/zt/<id>.html` 4 分钟仍 0.0 分钟（不上报、不计数）。
  *
- * 这里一次调用连滚 `steps` 屏；滚不动了就点「下一页/下一节」，
- * 返回 `advanced=false` 表示这一轮彻底没前进（供上层判读完）。
+ * 因此这里负责"维持上报"（自动翻页/串节），真正决定点亮的是上层 `startZtReaderLoop()`
+ * 的 `KEEP_MS` 停留时长。返回 `advanced=false` 表示一轮彻底没前进（供上层判书末回目录续读）。
  */
 export function ztReaderPush(doc: Document, steps = 3): { moved: number; advanced: boolean } {
   let moved = 0;
