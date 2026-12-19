@@ -23,11 +23,13 @@ import { submitQuestion, submitPaper, encodeAnswer, callRedo } from "./adapters/
 import { readOptions } from "./adapters/chaoxing/answer";
 import { parseCourseList, parseChapterTree, parseTaskCards, parseTasksFromCardsPage, parseChaptersFromDom, DEFAULT_SPEED,} from "./adapters/chaoxing/shuake";
 import {
+  fastSeekStepNow,
   installMediaLogRecorder,
   installVideoProgressBoost,
   lastMediaLog,
   MAX_MEDIA_SPEED,
   seekJumps,
+  setFastSeekStep,
 } from "./adapters/chaoxing/shuakeDriver";
 import {
   setSpeed,
@@ -114,7 +116,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.24";
+export const VERSION = "4.3.26";
 
 /**
  * **图书阅读：兜底的"真读时长"参数**（4.3.18，2026-12-19）。
@@ -154,7 +156,22 @@ function toPlainQuestion(q: AnswerPageQuestion) {  return {    qid: q.qid,    ty
 }
 
 // 命令通道：宿主下发 → 这里处理
-installCommandBridge();
+/**
+ * **单例守卫**（4.3.25 加，修「2x 被拉回 1x」）。
+ *
+ * 真机日志：同一秒出现 8 条 `[autoTick] want=2 rate=1` / `want=1`，倍速在 1↔2 之间拉锯。
+ * 根因是宿主在 `onPageStarted` + `onPageFinished` 各注入一次，页面里跑了两份注入脚本：
+ * 两个 `autoTick` 各有自己的 `autoRate`，一个要 2x、一个要 1x，
+ * 再叠上 `installRateGuard` 的守卫目标，最终把 playbackRate 摁在 1。
+ *
+ * 这里让第二份注入直接不再注册命令、不再 boot —— 一份脚本管一个 window（iframe 各自独立，不受影响）。
+ */
+const __xxtWin = window as unknown as Record<string, unknown>;
+const __xxtFirst = !__xxtWin["__xxtBooted"];
+if (__xxtFirst) {
+  __xxtWin["__xxtBooted"] = true;
+  installCommandBridge();
+}
   /**   * 详情页 → 答题页 的跳转。   *   * ⚠️ **不能用页面自己的 `jump()`**：它调 `processOpenUrl(url, "", 1)`，   *    那是**学习通 App 客户端**的桥，WebView 里没有 → 点了没反应（实测踩过）。   *   * ⚠️ **也不能读 DOM 拿参数**：详情页的隐藏字段**只有 `vx` 和 `courseId` 两个**，   *    `enc` / `workId` / `classId` / `cpi` / `workAnswerId` 全都**写在 `jump()` 的源码里**   *    （服务端渲染进 JS 的）。所以只能**解析 jump() 的源码文本**。   *   * 实测 jump() 原文：   *   function jump(){     var url = location.origin + _CP_ + '/work/phone/doHomeWork?courseId=266056900     &workId=57277457&cpi=414308353&workAnswerId=56873372&classId=151850451     &oldWorkId=&mooc=1&msgId=0&source=0&checkIntegrity=true&enc=96da47a0e7d6124eb25ea00282e42b0e'     + '&' + ios_focus_problem;     processOpenUrl(url, "", 1);   }   */  function jumpToAnswerPage(): boolean {    const w = window as unknown as {      jump?: () => void;      _CP_?: string;      ios_focus_problem?: string;    };    if (typeof w.jump !== "function") {      report({ kind: "error", msg: "当前页没有 jump()，不是作业详情页" });      return false;    }    // 从 jump() 源码里抠出完整的 doHomeWork 路径
   const src = w.jump.toString();    const m = /\/work\/phone\/doHomeWork\?[^'"]+/.exec(src);    if (!m) {      report({ kind: "error", msg: "jump() 里找不到 doHomeWork 路径" });      return false;    }    const path = m[0];    const tail = w.ios_focus_problem ?? "";    const url = location.origin + (w._CP_ ?? "/mooc-ans") + path + "&" + tail;    reportLog("info", "详情页 → 答题页（从 jump() 源码取参数）");    location.href = url;    return true;  }  registerCommand("jumpToAnswer", () => {    jumpToAnswerPage();  });
   /**   * 探测每份作业「交完还能不能改」（2026-11-04 新增）。   *   * 用户需求：「这个可不可以修改答案能不能也显示到每个作业上面，到时候我能知道要不要让ai全权负责，   * 他写得不好就算我交了也有挽回的余地」。   *   * ⚠️ **列表页拿不到这个信息**（实测整页 HTML 没有「修改答案」字样）→ 必须逐份请求详情页。   * 38 份作业 = 38 个请求，所以：   *  - **并发 4**（不能更高，学习通会限流）   *  - **逐个上报**（不等全部完成，界面上能一件件亮起来）   *   * 参数：`{ refs: [{taskrefId, courseId, clazzId, userId, encTask, vx}], cpi }`   */  /**   * **诊断：把详情页里 redo / 提交相关的 JS 打印出来**（2026-11-15 加，临时排障用）。   *   * ## 为什么需要   *   * 正式提交报「作业已完成，无法提交」—— 因为这份作业服务端状态是「已完成」。   * 想重做必须先点页面上的「重做」按钮，但**代码里从来没实现过这条路径**，   * 也不知道 `redo()` 内部调了什么接口。   *   * 这里把详情页 HTML 里所有 redo / submit / workid 相关片段打出来，   * 定位出真实的「重做」请求。   */  registerCommand("diagRedo", async (arg) => {
@@ -2071,6 +2088,25 @@ sectionDone = true;        action = "文档已完成";
 * 页面自己的 autoTick 定时器不再按时跑。宿主的前台服务每 3 秒  
 * 下发本命令直接调 autoTick（evaluateJavascript 不受节流影响）。  
 * 只在自动刷课开着时响应；autoTick 内部有 2 秒防重守卫。   */
+  /**
+   * **设置"上报加速"每轮跳多少秒**（4.3.25 加，隐藏旋钮）。
+   *
+   * 用途：找服务端能容忍的最大单步增量。步长越大一节越快，但超量会被服务端无视
+   * （4.3.24 实测：直接报 99.9% → 200 但 isPassed=false）。
+   * 默认 60（≈20x）；试过 120/180 才知道边界在哪。
+   */
+  registerCommand("shuakeSetStep", (arg) => {
+    const a = (arg ?? {}) as { seconds?: number };
+    const v = setFastSeekStep(a.seconds ?? 0);
+    reportLog("info", `上报加速步长 → ${v}s（3 秒一轮，等效约 ${Math.round((v / 3) * 10) / 10}x）`);
+    report({ kind: "shuakeStep", seconds: v });
+  });
+
+  /** 读当前步长（Diagnostics 用）。 */
+  registerCommand("shuakeGetStep", () => {
+    report({ kind: "shuakeStep", seconds: fastSeekStepNow() });
+  });
+
   registerCommand("shuakeTick", () => {
     if (autoOn || autoTimer !== null) {
       autoTick();
@@ -2852,4 +2888,16 @@ sharedFields = null;        }      }
     if (result.pageKind === "homework-answer" && pendingCollect.value) {      const expected = pendingCollect.value.expectedCount;      pendingCollect.value = null;      savePending(null);      void runCollect(result.url, expected);    }
   } catch (e) {    const msg = e instanceof Error ? `${e.name}: ${e.message}` : String(e);    report({ kind: "error", msg: `探针失败：${msg}` });  }  pushLog("info", `xxt_auto v${VERSION} 就绪`);  console.info(`[xxt_auto] v${VERSION}`, appStore.get());
 
-if (document.readyState === "loading") {  document.addEventListener("DOMContentLoaded", () => {    boot();    void resolvePendingSubmit();  }, { once: true });} else {  boot();  void resolvePendingSubmit();}export { parseTypeSummary };
+if (__xxtFirst) {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      boot();
+      void resolvePendingSubmit();
+    }, { once: true });
+  } else {
+    boot();
+    void resolvePendingSubmit();
+  }
+} else {
+  console.info("[xxt_auto] 检测到重复注入，已跳过第二份实例");
+}export { parseTypeSummary };
