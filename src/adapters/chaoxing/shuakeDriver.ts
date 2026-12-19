@@ -1264,8 +1264,8 @@ export function installVideoProgressBoost(doc: Document, factor: number): boolea
         if (typeof t === "number") return origBound(t);
         const real = origBound();
         const self = p as Record<string, unknown>;
-        const f = Number(self["__xxtBoost"] ?? 1) || 1;
-        if (!(f > 1)) return real;
+        const extra = Number(self["__xxtBoostExtra"] ?? 0) || 0;
+        if (!(extra > 0)) return real;
         let dur = 0;
         try {
           dur = Number((self["duration"] as () => number)());
@@ -1273,14 +1273,27 @@ export function installVideoProgressBoost(doc: Document, factor: number): boolea
           dur = 0;
         }
         if (!(dur > 2)) return real;
+        /**
+         * **4.3.30：从「乘法一步到顶」改成「按墙钟线性爬升」。**
+         *
+         * 乘法版本（`real * f`）在刚开始播时就把读取值推到 `duration`，
+         * videojs 当场 `ended` → 页面立刻切下一节 → 那一跳 100% 的心跳还没落地，
+         * 真机表现就是「章节飞快地换、页头一动不动」。
+         *
+         * 现在：读取值 = 真实进度 + 已过去秒数 × 额外速度。
+         * 每跳增量小（60 秒心跳 ≈ +60~180 秒），落在服务端认的"正常加速"范围里，
+         * 同时每轮都在往上爬，爬到 `duration` 才 ended。
+         */
+        const t0 = Number(self["__xxtBoostT0"] ?? 0) || Date.now();
+        const elapsed = Math.max(0, (Date.now() - t0) / 1000);
         /** 留 0.2 秒余量：正好等于 duration 有些播放器会算出 NaN/不触发 ended。 */
-        return Math.min(real * f, dur - 0.2);
+        return Math.min(real + elapsed * extra, dur - 0.2);
       };
       p["__xxtBoostWrapped"] = true;
     }
 
     if (!(factor > 1)) {
-      p["__xxtBoost"] = 1;
+      p["__xxtBoostExtra"] = 0;
       return true;
     }
 
@@ -1305,22 +1318,13 @@ export function installVideoProgressBoost(doc: Document, factor: number): boolea
       durNow = 0;
     }
     if (!(durNow > 2)) return true;
-    const real0 = Number(p["__xxtBoostReal0"] ?? 0) || 0;
-    const advance = Math.max(30, MAX_MEDIA_SPEED * 60); // 默认 60 秒墙钟 × 2x = 120 秒进度
-    /** 让 `real = real0 + advance` 那一刻正好报 `dur - 1`：f = (dur-1) / (real0+advance)。 */
-    const span = Math.max(30, real0 + advance);
     /**
-     * ⚠️ **倍率必须有上限**（4.3.19 真机踩到）。
-     *
-     * 线性公式在"刚开始播"时会算出很大的 f：`dur=1201, real0=183` ⇒ `f≈10`，
-     * 于是第一次心跳就把 `playingTime` 从 183 跳到 1199（一次跳 1000 秒）。
-     * 服务端对这种跳跃是**不认的**（页头不动），而小幅推进（1010 → 1192）就认。
-     *
-     * 所以夹在 `[1.5, 3]`：最坏也只报 3 倍，等效 6x；一节约 1/3 时间刷完，
-     * 且每跳幅度都在"看起来像正常加速播放"的范围里。
+     * 额外爬升速度（秒/秒）：真实播放已经是 2x，再加 `BOOST_EXTRA` 就是等效 2+BOOST_EXTRA 倍。
+     * 取 1.0 ⇒ 等效 3x，一节 20 分钟约 6.5 分钟；每跳增量约 +180 秒，
+     * 仍在"像正常加速播放"的范围里（4.3.19 实测 ±200 秒会被认）。
      */
-    const f = Math.min(3, Math.max(1.5, (durNow - 1) / span));
-    p["__xxtBoost"] = f;
+    const BOOST_EXTRA = 1.0;
+    p["__xxtBoostExtra"] = BOOST_EXTRA;
     return true;
   }
   return false;

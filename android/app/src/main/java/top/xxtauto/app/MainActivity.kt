@@ -513,6 +513,7 @@ eadChaptersFromDom 读活的 DOM。
          * 「开关亮着但一题也做不出来、还把刷课拖住」。这里按当前是否配好模型再决定；
          * 盘里的值不擦，等配好模型下次启动自会恢复。
          */
+
         if (work && state.apiKeyConfigured) state.shuake.doWorkEnabled = true
         if (auto) {
             state.shuake.autoStartedOnce = true
@@ -522,6 +523,53 @@ eadChaptersFromDom 读活的 DOM。
         }
         if (work) state.addLog("shuake", "info", "已恢复上次的随课做题开关（开启）")
     }
+
+    /**
+     * **验证码要人工了 → 发一条系统通知**（2026-12-19 用户要求）。
+     *
+     * 用户原话：「提交两三次过不去发手机通知让用户手动过，这时候再让用户点提交，
+     * 程序自己能过就尽量无感」。
+     *
+     * 所以现在的策略是：识别到就自动交（最多 3 轮，每轮服务端会换新图）；
+     * 3 轮还不过就停自动、弹系统通知，等用户点开 App 手动输一次。
+     * 通知失败（没授权/渠道被关）只吞掉，不影响刷课主流程。
+     */
+    private fun notifyCaptchaNeeded() {
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
+            val title = "刷课被验证码拦住了"
+            val text = "自动识别 3 次没通过，点开 App 手动输一次就能继续刷"
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    android.app.NotificationChannel(
+                        "xxt_captcha",
+                        "刷课提醒",
+                        android.app.NotificationManager.IMPORTANCE_HIGH,
+                    ).apply { description = "验证码需要人工确认时提醒" },
+                )
+                val n = android.app.Notification.Builder(this, "xxt_captcha")
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setAutoCancel(true)
+                    .build()
+                nm.notify(0x1C0DE, n)
+            } else {
+                @Suppress("DEPRECATION")
+                val n = android.app.Notification.Builder(this)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setAutoCancel(true)
+                    .build()
+                nm.notify(0x1C0DE, n)
+            }
+            state.addLog("shuake", "info", "已发通知：验证码需要人工确认")
+        } catch (e: Throwable) {
+            state.addLog("shuake", "debug", "验证码通知没发出去：${e.message}")
+        }
+    }
+
 
     private fun syncShuakeKeepAlive(on: Boolean) {        if (on) {
             if (android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -3485,7 +3533,7 @@ eadChaptersFromDom 读活的 DOM。
                         if (nowAuto - autoCaptchaLastAt > 180_000L) autoCaptchaTries = 0
                         autoCaptchaLastAt = nowAuto
                         autoCaptchaTries += 1
-                        if (autoCaptchaTries <= 6) {
+                        if (autoCaptchaTries <= 3) {
                             state.shuake.captchaInput = winner
                             state.addLog(
                                 "shuake", "info",
@@ -3494,9 +3542,10 @@ eadChaptersFromDom 读活的 DOM。
                             autoSubmitVerifyCode(winner)
                             return@runOnUiThread
                         }
-                        state.addLog("shuake", "warn", "验证码连续 6 次没通过 → 停止自动，转人工")
+                        state.addLog("shuake", "warn", "验证码连续 3 次没通过 → 停止自动，转人工（并发通知提醒）")
                         state.showShuakeWeb = true
-                        state.shuake.statusText = "验证码连续 6 次没通过，请手动输一次"
+                        state.shuake.statusText = "验证码自动识别 3 次没通过，请手动输一次"
+                        notifyCaptchaNeeded()
                         /**
                          * ⚠️⚠️ **只填值，不自动提交**（2026-11-10 改，修「提交后循环弹窗」）。
                          *
