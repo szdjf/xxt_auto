@@ -55,8 +55,8 @@ android {
          *
          * `versionCode` 蹇呴』**鍗曡皟閫掑**锛?4 鈫?40锛夛紝鍚﹀垯瑕嗙洊瀹夎浼氳鎷掋€?
          */
-        versionCode = 101
-        versionName = "4.3.29"
+        versionCode = 103
+        versionName = "4.3.31"
         resourceConfigurations += listOf("zh", "en")
 
         /**
