@@ -34,6 +34,7 @@ import {
   hasCrossOriginFrame,
   clickDocNextPage,
   readJobInfo,
+  finishReadJob,
   ztReaderAdvance,
   ztReaderPush,
   workTasksPending,
@@ -106,7 +107,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.16";
+export const VERSION = "4.3.17";
 /** 是否自动从详情页跳到答题页（宿主可关）。 */
 let autoAdvance = true;
 /** 启动时从 sessionStorage 恢复（页面导航后不丢）。 */
@@ -1583,19 +1584,45 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
           `图书阅读：已自动通读 ${readRounds} 轮仍未点亮任务点，先跳过这个任务点继续刷课`,
         );
       } else {
-        if (!rw["xxt_readOpened"] && readInfo.bookId) {
-          rw["xxt_readOpened"] = true;
+        /**
+         * 4.3.17（2026-12-19）：点亮 read 任务点的**真正动作**是调 preview 父窗口的
+         * `finishJob(jobid)`（等价真人点「去阅读」，服务端 readv2 返回 status:true 即点亮），
+         * 不是打开阅读器滚时长。CDP 实测：读 40 分钟只累计 19.2 分钟且任务点不亮；
+         * 调一次 finishJob 立刻 `.ans-job-finished` 命中。
+         *
+         * 用 `xxt_readFinishTried` 控制每章只尝试一次（跨 tick 保留），
+         * 下一 tick 复查 `.ans-job-finished`；若仍未亮再走"打开阅读器"兜底读一轮。
+         */
+        const jobid = `read-${readInfo.bookId}`;
+        if (!rw["xxt_readFinishTried"]) {
+          rw["xxt_readFinishTried"] = true;
           try {
             sessionStorage.setItem(roundsKey, String(readRounds + 1));
           } catch {
             /* ignore */
           }
+          const fired = finishReadJob(document, jobid);
+          reportLog(
+            "info",
+            `图书阅读任务点：调用 finishJob(${jobid}) ${fired ? "已触发" : "未找到入口"}，等待服务端确认`,
+          );
+          if (fired) {
+            // finishJob 是异步 Ext.Ajax，给它一点时间返回，下一 tick 复查完成态。
+            sectionDone = false;
+            action = "图书阅读：已提交完成请求，等待点亮";
+            report({ kind: "shuakeSpeed", ...st, auto: autoTimer !== null, autoAction: action, docBlocked: false });
+            stateLastAutoAction = action;
+            return;
+          }
+        }
+        if (!rw["xxt_readOpened"] && readInfo.bookId) {
+          rw["xxt_readOpened"] = true;
           const from = readInfo.from ?? "";
           const url =
             `https://mooc1.chaoxing.com/mooc-ans/course/${readInfo.bookId}.html` +
             `?_from_=${from}&rtag=&_fromV2_=`;
           report({ kind: "shuakeOpenRead", url });
-          reportLog("info", `图书阅读任务点：点「去阅读」→ 交宿主打开图书 ${readInfo.bookId}`);
+          reportLog("info", `图书阅读任务点：finishJob 未生效，兜底打开图书 ${readInfo.bookId} 通读`);
         }
         sectionDone = false;
         action = "图书阅读：正在自动通读全书";
@@ -1848,10 +1875,14 @@ sectionDone = true;        action = "文档已完成";
    * 图书阅读任务点（`type=read`）由宿主 `loadUrl` 打开后落在专题页。
    * 4.3.10/4.3.11 以为「按真实阅读时长核算，只能老实待着」，所以每 3 秒滚一屏、满 10 分钟就回。
    *
-   * 实测推翻了这个判断（`tools/_readtest3.py` / `_readtest4.py`，抓 CDP Network）：
+   * CDP 抓 Network（`tools/_readtest3.py` / `_readtest4.py`）证实：
    * 正文页 `visitnodedetail` **每进入一个节点就自己发** `GET /multimedia/readlog?…&chapterid=…`（200），
-   * 滚到章节末尾会自动加载下一节再上报 —— 判的是「读到哪一节」，不是「读了几分钟」。
-   * 手工每秒 2200px 滚，45 章 165 秒。所以这里改成：每 1.2 秒连滚 3 屏，
+   * 滚到章节末尾会自动加载下一节再上报。
+   *
+   * ⚠️ 口径修正（4.3.17）：readlog 参数里**没有时长字段**，服务端按**相邻两次上报的时间差**
+   * 累计阅读时长。"判读到哪一节、不是几分钟"是 4.3.14 写错的结论：48 章 264 秒滚完，
+   * 课程头部仍「已完成 5 / 共 109」。所以"滚得快"只省人工翻页、省不掉时间；
+   * 这里每 1.2 秒连滚 3 屏，
    * 连续 90 秒完全没前进（既没滚动也没翻页）就判整本读完，报 `shuakeReadRoundDone` 回任务卡核对。
    */
   function startZtReaderLoop(): void {
