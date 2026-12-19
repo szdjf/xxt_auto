@@ -1348,6 +1348,40 @@ export function installVideoProgressBoost(doc: Document, factor: number): boolea
  * 只影响这一个 `<video>` 元素，不动页面的任何上报值 —— 页面心跳读到的
  * `currentTime`/`playingTime` 仍是**真实到达的位置**，`enc` 也是它自己算的，天然合法。
  */
+/**
+ * **拦住 `<video>` 的 `ended`**（4.3.23 加）。
+ *
+ * ## 为什么必须拦
+ *
+ * 4.3.21 在 `autoTick` 里加了"等上报落地再切节"，真机却没生效 ——
+ * 因为切节根本不是 `autoTick` 干的：页面自己的 `ended` 处理器直接点「下一节」，
+ * 把最后那跳 `playingTime=duration` 的心跳连同页面一起带走了。
+ *
+ * 拦掉 `ended`（捕获阶段 `stopImmediatePropagation`）之后：
+ * - 视频停在片尾，`currentTime` 就是 `duration`；
+ * - 页面自己的心跳照常按这个值上报（`enc` 由它算，合法）；
+ * - `autoTick` 拿到 `isPassed` / `playingTime≈duration` 再主动切节。
+ *
+ * 保守档（1x/2x 真播到结尾）同样需要 —— 否则一样漏最后一跳。
+ */
+function installEndedGuard(v: HTMLVideoElement): void {
+  const anyV = v as unknown as Record<string, unknown>;
+  if (anyV["__xxtEndedGuard"]) return;
+  anyV["__xxtEndedGuard"] = true;
+  const stop = (ev: Event): void => {
+    try {
+      ev.stopImmediatePropagation();
+    } catch {
+      /* ignore */
+    }
+  };
+  try {
+    v.addEventListener("ended", stop, true);
+  } catch {
+    /* ignore */
+  }
+}
+
 function installSeekGuard(v: HTMLVideoElement): void {
   const anyV = v as unknown as Record<string, unknown>;
   if (anyV["__xxtSeekGuard"]) return;
@@ -1463,6 +1497,14 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
   /** >2x 钳到 2x（见 MAX_MEDIA_SPEED 注释的实测证据）。 */
   const target = Math.min(wanted, MAX_MEDIA_SPEED);
   const vs = videos(doc);
+  /** 4.3.23：挂 ended 守卫，避免页面自己"播完就切"把最后一跳上报带走。 */
+  for (const v of vs) {
+    try {
+      installEndedGuard(v);
+    } catch {
+      /* ignore */
+    }
+  }
 
   /**
    * ⚠️ **只在真的需要时才点控件 / 设 playbackRate**（2026-11-04 修）。

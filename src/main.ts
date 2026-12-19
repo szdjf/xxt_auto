@@ -114,7 +114,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.21";
+export const VERSION = "4.3.23";
 
 /**
  * **图书阅读：兜底的"真读时长"参数**（4.3.18，2026-12-19）。
@@ -1882,7 +1882,13 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
       const mlog = lastMediaLog(document);
       const reported =
         (!!mlog && mlog.passed) || (!!mlog && mlog.dur > 0 && mlog.pt >= mlog.dur - 2);
-      if (st.videoCount > 0 && !reported && logWaitTicks < 4) {
+      /**
+       * ⚠️ **等待窗口要够长**（4.3.22）：极速档每 3 秒 +60 秒进度，
+       * 一节 20 分钟的视频要 ~20 轮才到顶。原来只等 4 轮（12 秒）就切，
+       * 等于"跳了 4 下就换台"，服务端当然没记。现在等 30 轮（90 秒），
+       * 覆盖 1800 秒以内的一节；到顶后页面自己会发 pt=duration 的心跳。
+       */
+      if (st.videoCount > 0 && !reported && logWaitTicks < 30) {
         logWaitTicks += 1;
         sectionDone = false;
         action =
