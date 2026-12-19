@@ -506,7 +506,14 @@ eadChaptersFromDom 读活的 DOM。
         val sp = getSharedPreferences("xxt_auto", MODE_PRIVATE)
         val auto = sp.getBoolean("shuake.auto", false)
         val work = sp.getBoolean("shuake.dowork", false)
-        if (work) state.shuake.doWorkEnabled = true
+        /**
+         * **没配模型就不恢复「随课做题」**（2026-12-19）。
+         *
+         * 以前只要盘里是 true 就直接恢复，用户换机/清过 Key 之后会出现
+         * 「开关亮着但一题也做不出来、还把刷课拖住」。这里按当前是否配好模型再决定；
+         * 盘里的值不擦，等配好模型下次启动自会恢复。
+         */
+        if (work && state.apiKeyConfigured) state.shuake.doWorkEnabled = true
         if (auto) {
             state.shuake.autoStartedOnce = true
             state.shuake.autoRunning = true
@@ -2906,10 +2913,22 @@ eadChaptersFromDom 读活的 DOM。
                      * ⚠️ 状态同时存进 sessionStorage，跨页面导航也能继续。
                      */
                     onShuakeToggleDoWork = { on ->
-                        state.setDoWork(on)
-                        // 4.3.12：开关落盘（见 shuake.auto 同一处的说明）
-                        getSharedPreferences("xxt_auto", MODE_PRIVATE)
-                            .edit().putBoolean("shuake.dowork", on).apply()
+                        /**
+                         * **没配模型就别打开**（2026-12-19）。
+                         *
+                         * UI 已经把开关置灰，这里再兜一层：`state.setDoWork(true)` 会把
+                         * `shuakeSetDoWork{on:true}` 下发给注入脚本，让它去抓题/答題 ——
+                         * 没有模型就是空转，还会把刷课链拖住。所以只允许"关"，不允许"开"。
+                         * 刷课本身（autoTick）不依赖这个开关，照常推进。
+                         */
+                        if (on && !state.apiKeyConfigured) {
+                            state.addLog("shuake", "info", "没配置模型，随课做题用不了；刷课照常跑")
+                        } else {
+                            state.setDoWork(on)
+                            // 4.3.12：开关落盘（见 shuake.auto 同一处的说明）
+                            getSharedPreferences("xxt_auto", MODE_PRIVATE)
+                                .edit().putBoolean("shuake.dowork", on).apply()
+                        }
                     },
                     onShuakeToggleAuto = { on ->
                         state.shuake.autoRunning = on

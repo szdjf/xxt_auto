@@ -94,6 +94,8 @@ fun ShuakeScreen(
     onToggleAuto: (Boolean) -> Unit,
     /** 隐藏说明小字（2026-12-19）：档位解释等帮助文案跟随设置页总开关一起收起。 */
     hideHints: Boolean = false,
+    /** 是否已配置模型（2026-12-19）：决定「随课做题」能不能开。 */
+    apiKeyConfigured: Boolean = true,
     /** 随课做题开关（FR-09c）。 */
     onToggleDoWork: (Boolean) -> Unit,
     /** 打开网页让用户自己点课程（抓 enc 用）。 */
@@ -815,7 +817,7 @@ fun ShuakeScreen(
 
             else -> {
                 // 刷课中
-                SpeedPanel(state, onSetSpeed, onPlay, onPause, onNext, onToggleAuto, onToggleDoWork, hideHints)
+                SpeedPanel(state, onSetSpeed, onPlay, onPause, onNext, onToggleAuto, onToggleDoWork, hideHints, apiKeyConfigured)
                 Spacer(Modifier.height(XxtDimens.spaceSm))
                 LazyColumn(
                     modifier = Modifier.weight(1f),
@@ -986,6 +988,7 @@ fun ShuakeScreen(
                         onToggleAuto = onToggleAuto,
                         onToggleDoWork = onToggleDoWork,
                         hideHints = hideHints,
+                        apiKeyConfigured = apiKeyConfigured,
                     )
                     if (state.consoleLastAction != null) {
                         Spacer(Modifier.height(XxtDimens.spaceXs))
@@ -1730,6 +1733,8 @@ private fun SpeedPanel(
     onToggleDoWork: (Boolean) -> Unit,
     /** 2026-12-19：「上报加速」的解释小字跟随「隐藏说明小字」总开关。 */
     hideHints: Boolean = false,
+    /** 2026-12-19：是否已配置模型 —— 没配就把「随课做题」置灰并给开法说明。 */
+    apiKeyConfigured: Boolean = true,
 ) {
     Column(Modifier.padding(horizontal = XxtDimens.spaceMd)) {
         /**
@@ -1843,7 +1848,11 @@ private fun SpeedPanel(
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                         Text(
-                            "有章节测验就顺手做完，没有就只刷课",
+                            if (apiKeyConfigured) {
+                                "有章节测验就顺手做完，没有就只刷课"
+                            } else {
+                                "未配置模型，这档暂时用不了；刷课不受影响"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.xxt.containerMuted,
                         )
@@ -1862,6 +1871,19 @@ private fun SpeedPanel(
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                             )
                         }
+                        /**
+                         * **怎么才能打开这个开关**（2026-12-19 加）。
+                         *
+                         * 用户要求：开关置灰的同时，旁边要写清楚开法；
+                         * 这段说明同样跟随「隐藏说明小字」总开关（hideHints）一起收起。
+                         */
+                        if (!apiKeyConfigured && !hideHints) {
+                            Text(
+                                "打开方式：设置 → 模型 → 填一个模型 API Key，回来这里就会亮",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.xxt.pendingFg,
+                            )
+                        }
                         // R27 §4.3.4：跳过的测验提示（限时/限次留给人工）。用品牌"需注意"色，不改粉嫩基调。
                         if (state.workSkipped.isNotEmpty()) {
                             Text(
@@ -1871,9 +1893,17 @@ private fun SpeedPanel(
                             )
                         }
                     }
+                    /**
+                     * **没配模型 → 置灰**（2026-12-19 用户要求）。
+                     *
+                     * 随课做题要靠模型识别题目/生成答案，没配 API Key 开了也是空转，
+                     * 还会把刷课链拖住。所以直接禁用，并在下面写清楚怎么才能打开。
+                     * 注意：禁用只影响做题，`autoTick` 照常推进视频，刷课不受影响。
+                     */
                     Switch(
-                        checked = state.doWorkEnabled,
+                        checked = state.doWorkEnabled && apiKeyConfigured,
                         onCheckedChange = { onToggleDoWork(it) },
+                        enabled = apiKeyConfigured,
                     )
                 }
 

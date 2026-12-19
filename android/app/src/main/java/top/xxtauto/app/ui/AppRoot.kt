@@ -472,6 +472,8 @@ fun AppRoot(
                             onToggleDoWork = onShuakeToggleDoWork,
                             /** 2026-12-19：档位解释小字跟随「隐藏说明小字」总开关。 */
                             hideHints = state.hideHints,
+                            /** 2026-12-19：没配模型时「随课做题」置灰。 */
+                            apiKeyConfigured = state.apiKeyConfigured,
                             onOpenWebToLearn = onShuakeOpenWeb,
                             onArchiveCourse = onShuakeArchiveCourse,
                             onDismissLongPressHint = onShuakeHintDismissed,
