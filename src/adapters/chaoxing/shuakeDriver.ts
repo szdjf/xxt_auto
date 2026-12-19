@@ -1368,6 +1368,90 @@ function installSeekGuard(v: HTMLVideoElement): void {
   }
 }
 
+/** 最近一次视频进度上报（从 `/multimedia/log` 的请求 + 响应里拆出来）。 */
+export interface MediaLog {
+  /** 已播放到第几秒（URL 里的 playingTime）。 */
+  pt: number;
+  /** 视频总时长（URL 里的 duration）。 */
+  dur: number;
+  /** 服务端判定：这节过没过。 */
+  passed: boolean;
+  at: number;
+}
+
+/**
+ * **记录每一次 `/multimedia/log` 的上报结果**（4.3.20 加）。
+ *
+ * ## 为什么要
+ *
+ * `docFinished()` 看的是任务卡上的 `.ans-job-finished` 类。但真机上遇到：
+ * 页面自己 `ended` 之后立刻切下一节，**那一节的最后一次心跳还没落地**，
+ * 于是"跑了三节、服务端只 +1"。用户看到的就是"刷了不认账"。
+ *
+ * 这里把每次上报的 `(playingTime, duration, isPassed)` 记在顶层 window 上，
+ * `autoTick` 切节前核一次：进度没到 100% 就先等，别切。
+ *
+ * 注意：只**旁观**，不改 URL、不改响应（改 URL 的 enc 会失效，见
+ * `installVideoProgressBoost` 的注释）。
+ */
+export function installMediaLogRecorder(doc: Document): void {
+  const w = doc.defaultView as unknown as Record<string, unknown> | null;
+  if (!w || w["__xxtLogHooked"]) return;
+  const P = w["XMLHttpRequest"] as { prototype: Record<string, unknown> } | undefined;
+  const proto = P?.prototype;
+  if (!proto) return;
+  const origOpen = proto["open"] as ((m: string, u: string) => void) | undefined;
+  const origSend = proto["send"] as (() => void) | undefined;
+  if (typeof origOpen !== "function" || typeof origSend !== "function") return;
+  w["__xxtLogHooked"] = true;
+  proto["open"] = function (this: Record<string, unknown>, m: string, u: string): void {
+    void m;
+    try {
+      this["__xxtUrl"] = String(u ?? "");
+    } catch {
+      /* ignore */
+    }
+    return origOpen.apply(this, arguments as unknown as [string, string]);
+  };
+  proto["send"] = function (this: Record<string, unknown>): void {
+    const self = this;
+    try {
+      const u = String(self["__xxtUrl"] ?? "");
+      if (/multimedia\/log/.test(u)) {
+        self["addEventListener"] instanceof Function &&
+          (self["addEventListener"] as (ev: string, fn: () => void) => void)("load", () => {
+            try {
+              const pt = Number(/playingTime=(\d+)/.exec(u)?.[1] ?? 0);
+              const dur = Number(/duration=(\d+)/.exec(u)?.[1] ?? 0);
+              let passed = false;
+              try {
+                const body = JSON.parse(String(self["responseText"] ?? ""));
+                passed = (body as { isPassed?: unknown }).isPassed === true;
+              } catch {
+                passed = false;
+              }
+              const rec: MediaLog = { pt, dur, passed, at: Date.now() };
+              w["__xxtMediaLog"] = rec;
+            } catch {
+              /* ignore */
+            }
+          });
+      }
+    } catch {
+      /* ignore */
+    }
+    return origSend.apply(this, arguments as unknown as []);
+  };
+}
+
+/** 读最近一次上报记录（没有就返回 null）。 */
+export function lastMediaLog(doc: Document): MediaLog | null {
+  const w = doc.defaultView as unknown as Record<string, unknown> | null;
+  const v = w?.["__xxtMediaLog"];
+  if (!v || typeof v !== "object") return null;
+  return v as MediaLog;
+}
+
 export function setSpeed(doc: Document, rate: number): SpeedState {
   const wanted = SPEED_OPTIONS.includes(rate) ? rate : DEFAULT_SPEED;
   /**
