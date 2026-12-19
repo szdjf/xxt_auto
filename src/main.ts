@@ -35,6 +35,7 @@ import {
   clickDocNextPage,
   readJobInfo,
   finishReadJob,
+  readFinishReceipt,
   ztReaderAdvance,
   ztReaderPush,
   workTasksPending,
@@ -107,7 +108,25 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.17";
+export const VERSION = "4.3.18";
+
+/**
+ * **图书阅读：兜底的"真读时长"参数**（4.3.18，2026-12-19）。
+ *
+ * 4.3.17 已实测：任务点是否点亮只看 `finishJob → /mooc-ans/job/readv2` 的 `status`，
+ * 与读多久无关（本课无时长门槛，调一次就 true）。所以默认路径秒级完成、不再读书。
+ *
+ * 只有**服务端明确拒绝**（`status:false`，如「阅读时间不足」）或一直拿不到回执时，
+ * 才真去读。这两档就是"读多久"：
+ * - `READ_SHORT_KEEP_MS`：拿不到回执 / 拒因不明 → 读 3 分钟就回任务卡核对；
+ * - `READ_LONG_KEEP_MS`：服务端明说要时长 → 才按旧的 40 分钟打满。
+ *
+ * 想更激进就调小这两个数，或在 `autoTick` 的 `READ_FINISH_TRIES` 上加重试次数。
+ */
+const READ_SHORT_KEEP_MS = 3 * 60 * 1000;
+const READ_LONG_KEEP_MS = 40 * 60 * 1000;
+/** 宿主打开阅读器时把期望时长写这里，阅读器注入后按它跑（跨导航保留）。 */
+const READ_KEEP_SS_KEY = "xxt_ztKeepMs";
 /** 是否自动从详情页跳到答题页（宿主可关）。 */
 let autoAdvance = true;
 /** 启动时从 sessionStorage 恢复（页面导航后不丢）。 */
@@ -1505,6 +1524,16 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
     let docBlocked = false;
     /** 这一节是否已完成（视频播完 / 文档读完），统一走下面的切节逻辑。 */
     let sectionDone = false;
+    /**
+     * 4.3.18：本节任务点**已被服务端回执确认为完成**（readv2 `status:true`）。
+     *
+     * 作用：拿到回执后 DOM 上的 `.ans-job-finished` 可能还没刷出来，
+     * 后面那串 `docFinished()` 判据会把 `sectionDone` 又覆盖回 false，
+     * 于是又空转、又去真读。这里给一个短路：回执说完成，就不再用 DOM 猜。
+     *
+     * 只对「服务端明确答复 status:true」生效 —— 拿不到回执时一切照旧走 DOM/时长。
+     */
+    let readConfirmed = false;
     /**    
 * ⚠️⚠️ **切任务后的宽限期**（2026-11-15 修「明明有视频却判成文档类」）。    
 *    
@@ -1568,6 +1597,23 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
      * - 最多自动通读 2 轮：一轮正常就点亮，没亮再补一轮，两轮还不亮就跳过，
      *   绝不把整条刷课链卡死在一个任务点上。
      */
+    /**
+     * ## 图书阅读任务点的四档参数（4.3.18，2026-12-19）
+     *
+     * 服务端口径（4.3.17 CDP 抓包实测，别再猜）：
+     * - `readlog` **没有时长字段**，阅读时长是服务端拿**相邻两次上报的时间差**累计的；
+     * - 任务点是否点亮只看 `finishJob → /mooc-ans/job/readv2` 的 `status`；
+     * - 老师没设时长门槛时（本课 `data.readtime=undefined`），**调一次就 `status:true`**，
+     *   跟读 40 分钟还是 40 秒毫无关系 —— 所以旧逻辑白等了 40 分钟。
+     *
+     * 于是把「等时长」从默认路径删掉，改成**回执驱动**：
+     * 提交 → 读回执 → 完成 / 才去读。参数都在这里，可单独调：
+     */
+    /** L1：每 tick 补一次 finishJob，最多提交几次（幂等，重复调用无害）。 */
+    const READ_FINISH_TRIES = 4;
+    /** L3：回执说"时长不够"时，最多真读几轮。 */
+    const READ_FALLBACK_ROUNDS = 2;
+
     const readInfo = readJobInfo(document);
     if (readInfo.present && !readInfo.finished) {
       const rw = window as unknown as Record<string, unknown>;
@@ -1578,54 +1624,109 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
       } catch {
         readRounds = 0;
       }
-      if (readRounds >= 2) {
+      const jobid = `read-${readInfo.bookId ?? ""}`;
+      /** 本节「服务端已确认完成」的标记（跨 tick，避免每 1.2 秒重复刷同一条日志）。 */
+      const doneKey = `xxt_readDone_${jobid}`;
+      const tries = Number(rw["xxt_readFinishTries"] ?? 0) || 0;
+      const receipt = readFinishReceipt(document, jobid);
+      const justConfirmed = receipt?.status === true && rw[doneKey] !== true;
+
+      if (receipt?.status === true) {
+        /**
+         * ① 服务端已确认完成：**立即切下一节**，一秒都不用再读。
+         *
+         * `doneKey` 是为了压日志：`.ans-job-finished` 从服务端渲染到 DOM 之间有一小段窗口，
+         * 这段窗口里每个 tick 都会重新进这个分支（真机实测会 1.2 秒刷一条同样的日志）。
+         * 记下标记后只认一次，后续 tick 静默保持"已完成"。
+         */
+        rw[doneKey] = true;
+        rw["xxt_readFinishTries"] = 0;
+        try {
+          sessionStorage.removeItem(roundsKey);
+        } catch {
+          /* ignore */
+        }
+        readConfirmed = true;
+        sectionDone = true;
+        action = "图书阅读任务点已完成（服务端确认）";
+        if (justConfirmed) {
+          reportLog(
+            "info",
+            `图书阅读任务点：readv2 回执 status=true「${receipt.msg || "已完成"}」→ 当节直接切下一节`,
+          );
+        }
+      } else if (rw[doneKey] === true) {
+        /**
+         * ①' 之前已确认过完成，但回执盒子被页面重载清掉了。
+         * 不再重复提交、不再打印，静默保持完成态（否则会退回去刷时长）。
+         */
+        rw["xxt_readFinishTries"] = 0;
+        readConfirmed = true;
+        sectionDone = true;
+        action = "图书阅读任务点已完成";
+      } else if (tries < READ_FINISH_TRIES) {
+        /** ② 提交完成请求（幂等），下一 tick 读回执。 */
+        rw["xxt_readFinishTries"] = tries + 1;
+        const r = finishReadJob(document, jobid);
+        reportLog(
+          "info",
+          `图书阅读任务点：提交 finishJob(${jobid}) 第 ${tries + 1}/${READ_FINISH_TRIES} 次` +
+            `${r.fired ? "已触发" : "（未找到入口，稍后重试）"}`,
+        );
+        sectionDone = false;
+        action = "图书阅读：已提交完成请求，等回执";
+        report({
+          kind: "shuakeSpeed",
+          ...st,
+          auto: autoTimer !== null,
+          autoAction: action,
+          docBlocked: false,
+        });
+        stateLastAutoAction = action;
+        return;
+      } else if (readRounds >= READ_FALLBACK_ROUNDS) {
+        /** ④ 提交到底 + 真读满轮次还不亮 → 放过这个点，不许卡死整条刷课链。 */
+        rw["xxt_readFinishTries"] = 0;
         reportLog(
           "warn",
-          `图书阅读：已自动通读 ${readRounds} 轮仍未点亮任务点，先跳过这个任务点继续刷课`,
+          `图书阅读：finishJob 已试 ${tries} 次、真读 ${readRounds} 轮仍未点亮，先跳过该任务点继续刷课`,
         );
       } else {
+        /** ③ 回执没给 status=true（被拒/拿不到）→ 这才真的去读，且只读短时长。 */
+        rw["xxt_readFinishTries"] = 0;
+        try {
+          sessionStorage.setItem(roundsKey, String(readRounds + 1));
+        } catch {
+          /* ignore */
+        }
         /**
-         * 4.3.17（2026-12-19）：点亮 read 任务点的**真正动作**是调 preview 父窗口的
-         * `finishJob(jobid)`（等价真人点「去阅读」，服务端 readv2 返回 status:true 即点亮），
-         * 不是打开阅读器滚时长。CDP 实测：读 40 分钟只累计 19.2 分钟且任务点不亮；
-         * 调一次 finishJob 立刻 `.ans-job-finished` 命中。
-         *
-         * 用 `xxt_readFinishTried` 控制每章只尝试一次（跨 tick 保留），
-         * 下一 tick 复查 `.ans-job-finished`；若仍未亮再走"打开阅读器"兜底读一轮。
+         * 先判"服务端到底要不要时长"：只有它自己说时间不够，才按 40 分钟打满；
+         * 拿不到回执 / 拒因不明 → 只读 3 分钟就回任务卡核对，绝不无脑等。
          */
-        const jobid = `read-${readInfo.bookId}`;
-        if (!rw["xxt_readFinishTried"]) {
-          rw["xxt_readFinishTried"] = true;
+        const needLongRead =
+          receipt?.status === false && /时长|时间|分钟|不足|未读|时长不够/.test(receipt.msg ?? "");
+        const keepMs = needLongRead ? READ_LONG_KEEP_MS : READ_SHORT_KEEP_MS;
+        if (!rw["xxt_readOpened"] && readInfo.bookId) {
+          rw["xxt_readOpened"] = true;
           try {
-            sessionStorage.setItem(roundsKey, String(readRounds + 1));
+            sessionStorage.setItem(READ_KEEP_SS_KEY, String(keepMs));
           } catch {
             /* ignore */
           }
-          const fired = finishReadJob(document, jobid);
-          reportLog(
-            "info",
-            `图书阅读任务点：调用 finishJob(${jobid}) ${fired ? "已触发" : "未找到入口"}，等待服务端确认`,
-          );
-          if (fired) {
-            // finishJob 是异步 Ext.Ajax，给它一点时间返回，下一 tick 复查完成态。
-            sectionDone = false;
-            action = "图书阅读：已提交完成请求，等待点亮";
-            report({ kind: "shuakeSpeed", ...st, auto: autoTimer !== null, autoAction: action, docBlocked: false });
-            stateLastAutoAction = action;
-            return;
-          }
-        }
-        if (!rw["xxt_readOpened"] && readInfo.bookId) {
-          rw["xxt_readOpened"] = true;
           const from = readInfo.from ?? "";
           const url =
             `https://mooc1.chaoxing.com/mooc-ans/course/${readInfo.bookId}.html` +
             `?_from_=${from}&rtag=&_fromV2_=`;
           report({ kind: "shuakeOpenRead", url });
-          reportLog("info", `图书阅读任务点：finishJob 未生效，兜底打开图书 ${readInfo.bookId} 通读`);
+          reportLog(
+            "info",
+            `图书阅读任务点：回执未给 status=true（${receipt?.msg || "无回执"}），` +
+              `兜底真读 ${Math.round(keepMs / 60000)} 分钟后回任务卡核对` +
+              `${needLongRead ? "（服务端明确要时长）" : "（拒因不明，只读短时长）"}`,
+          );
         }
         sectionDone = false;
-        action = "图书阅读：正在自动通读全书";
+        action = "图书阅读：兜底真读（短时长）";
         report({
           kind: "shuakeSpeed",
           ...st,
@@ -1642,7 +1743,13 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 *    
 * 任务点走完阅读/播放流程后，模块容器会带 `.ans-job-finished` 类。    
 * 检测到就当本节完成、走切节逻辑，不再重复播放/下滚（对齐「完成的不要动」）。     */
-    if (docFinished(document)) {      sectionDone = true;      action = "任务已完成，跳过";    } else if (st.isDocument && inGrace) {      /** 宽限期内：不动，等 iframe 把 video 生出来。 */
+    if (docFinished(document)) {      sectionDone = true;      action = "任务已完成，跳过";    } else if (readConfirmed) {      /**
+* **4.3.18：服务端回执已确认完成 → 不再用 DOM 猜**。
+*
+* 拿回执到 DOM 刷出 `.ans-job-finished` 之间可能差一个 tick，
+* 这段时间 `docFinished()` 还是 false，旧逻辑会去滚文档/等时长，
+* 把刚点亮的任务点又拖成"正在读"。这里直接短路成已完成，立即切下一节。
+*/      sectionDone = true;      action = "阅读任务点已完成（回执确认）";    } else if (st.isDocument && inGrace) {      /** 宽限期内：不动，等 iframe 把 video 生出来。 */
       action = "等视频加载";    } else if (st.isDocument) {      /**      
 * ⚠️ **videoCount=0 时要说清"为什么没有视频"**（2026-11-13 加）。      
 *      
@@ -1948,18 +2055,31 @@ sectionDone = true;        action = "文档已完成";
       }
     }
     /**
-     * **一轮读满 40 分钟**（而不是"读完一遍就回"）。
+     * **一轮读多久，由任务卡侧写进来的期望时长决定**（4.3.18，2026-12-19 改）。
      *
-     * 实测结论（2026-12-18）：`readlog` 只带 `chapterid` / `height`，**没有时长参数**，
-     * 服务端拿两次上报的**时间差**当阅读时长。所以 48 章只用 264 秒 → 只记了 4 分多钟，
-     * 「已完成 5 / 共 109」纹丝不动。也就是说速度再快也换不来时长，
-     * 唯一能省的是"人盯着翻页"这件事 —— 让脚本自己老实读够时间。
-     * 常规阅读任务点在 20~45 分钟区间，这里按 40 分钟打满，再回任务卡核对。
+     * 老实说：硬编码 40 分钟是 4.3.14 的猜测，实测证明它跟点亮毫无关系
+     * （`readlog` 无时长字段 → 服务端按相邻上报时间差累计；点亮只看 `finishJob` 的 status）。
+     * 所以默认路径根本走不到这里 —— **只有服务端明确拒绝（要时长）才会打开阅读器**。
+     *
+     * 期望时长由 `autoTick` 写进 `sessionStorage["xxt_ztKeepMs"]`：
+     * - 服务端明说时间不够 → 40 分钟（`READ_LONG_KEEP_MS`）；
+     * - 无回执 / 拒因不明 → 3 分钟（`READ_SHORT_KEEP_MS`）。
+     * 上下限夹一下：最短 1 分钟，最长不超过 40 分钟。
      */
-    const KEEP_MS = 40 * 60 * 1000;
+    let keepMsRaw = READ_SHORT_KEEP_MS;
+    try {
+      keepMsRaw = Number(sessionStorage.getItem(READ_KEEP_SS_KEY) ?? "") || READ_SHORT_KEEP_MS;
+    } catch {
+      keepMsRaw = READ_SHORT_KEEP_MS;
+    }
+    const KEEP_MS = Math.max(60_000, Math.min(keepMsRaw, READ_LONG_KEEP_MS));
     let stuck = 0;
     let pushed = 0;
-    reportLog("info", "图书阅读器已打开：自动通读并累计阅读时长（本轮到 40 分钟回任务卡核对）");
+    reportLog(
+      "info",
+      `图书阅读器已打开：自动通读 ${Math.round(KEEP_MS / 60000)} 分钟后回任务卡核对` +
+        `（只有上游回执拒绝/超时才走到这里，正常课程几秒就 finishJob 完成）`,
+    );
     const timer = window.setInterval(() => {
       /** 目录页先点第一个正文节点（目录页不上报阅读进度，实测 4 分钟仍 0.0 分钟）。 */
       if (!/visitnodedetail/i.test(location.pathname)) {
@@ -2007,7 +2127,10 @@ sectionDone = true;        action = "文档已完成";
         } catch {
           /* ignore */
         }
-        reportLog("info", "图书阅读：本轮已读满 40 分钟，回刷课页核对任务点是否点亮");
+        reportLog(
+          "info",
+          `图书阅读：本轮已读满 ${Math.round(KEEP_MS / 60000)} 分钟，回刷课页核对任务点是否点亮`,
+        );
         report({ kind: "shuakeReadRoundDone" });
       }
     }, 1200);
