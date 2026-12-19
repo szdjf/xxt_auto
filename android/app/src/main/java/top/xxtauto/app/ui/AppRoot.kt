@@ -470,6 +470,8 @@ fun AppRoot(
                             onNext = onShuakeNext,
                             onToggleAuto = onShuakeToggleAuto,
                             onToggleDoWork = onShuakeToggleDoWork,
+                            /** 2026-12-19：档位解释小字跟随「隐藏说明小字」总开关。 */
+                            hideHints = state.hideHints,
                             onOpenWebToLearn = onShuakeOpenWeb,
                             onArchiveCourse = onShuakeArchiveCourse,
                             onDismissLongPressHint = onShuakeHintDismissed,
