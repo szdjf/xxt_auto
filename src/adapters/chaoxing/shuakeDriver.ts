@@ -124,8 +124,25 @@ let seekReverts = 0;
 let seekVidEl: HTMLVideoElement | null = null;
 
 /** 当前这一跳该跳多少秒（被防拖拽拦过就改小，再拦就归零）。 */
+/**
+ * 当前跳段步长（秒）。默认 `FAST_SEEK_JUMP`，可通过 `setFastSeekStep()` 调大。
+ *
+ * 上限受服务端"单次增量合理性"限制：一次跳太多，上报照样 200 但 `isPassed` 不会变
+ * （4.3.24 实测：直接报 99.9% 被无视）。所以这个值是用来找"服务端能吃多大步长"的旋钮。
+ */
+let fastSeekStep = 60; /* 与 FAST_SEEK_JUMP 同值（常量声明在后面，避免 TDZ） */
+
+export function setFastSeekStep(sec: number): number {
+  fastSeekStep = Math.max(15, Math.min(300, Math.round(sec || 0) || FAST_SEEK_JUMP));
+  return fastSeekStep;
+}
+
+export function fastSeekStepNow(): number {
+  return fastSeekStep;
+}
+
 function currentJump(): number {
-  return seekMode === 0 ? FAST_SEEK_JUMP : seekMode === 1 ? 15 : 0;
+  return seekMode === 0 ? fastSeekStep : seekMode === 1 ? 15 : 0;
 }
 
 export function seekBlocked(): boolean {

@@ -43,6 +43,8 @@ export interface BridgeMessage {
     | "shuakeChapters"
     | "shuakeTasks"
     | "shuakeSpeed"
+    /** 上报加速的步长回执（4.3.25，隐藏旋钮）。 */
+    | "shuakeStep"
     | "shuakeNext"
     /**
      * NATIVE 注入页没有「下一节」按钮时，请求宿主切章
