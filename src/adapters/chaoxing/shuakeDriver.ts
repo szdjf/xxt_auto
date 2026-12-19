@@ -1386,6 +1386,18 @@ function installEndedGuard(v: HTMLVideoElement): void {
   if (anyV["__xxtEndedGuard"]) return;
   anyV["__xxtEndedGuard"] = true;
   const stop = (ev: Event): void => {
+    /**
+     * **到顶后要放行**（4.3.29 修「一节之后 25 分钟不动」）。
+     *
+     * 4.3.23 把 `ended` 全拦了，结果是页面**再也不发最后一跳**
+     * （`playingTime=duration`），服务端不判完成、`.ans-job-finished` 不出现，
+     * `autoTick` 就永远卡在 `t=896/897s` 不切节。
+     *
+     * 现在只有"还没播到顶"时才拦（防页面提前切走、把最后一跳带走）；
+     * 一到 `duration-2` 就由 `setSpeed` 打上 `__xxtAllowEnded`，让它正常结束。
+     */
+    const w = v.ownerDocument?.defaultView as unknown as Record<string, unknown> | null;
+    if (w && w["__xxtAllowEnded"]) return;
     try {
       ev.stopImmediatePropagation();
     } catch {
@@ -1670,6 +1682,14 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
   for (const v of vs) {
     try {
       installEndedGuard(v);
+      /**
+       * 4.3.29：播到 `duration-2` 以内就放行 `ended`，
+       * 让页面把"最后一跳 100%"发出去（否则会卡死在片尾）。
+       */
+      if (v.duration > 2 && v.currentTime >= v.duration - 2) {
+        const w2 = v.ownerDocument?.defaultView as unknown as Record<string, unknown> | null;
+        if (w2) w2["__xxtAllowEnded"] = true;
+      }
     } catch {
       /* ignore */
     }
