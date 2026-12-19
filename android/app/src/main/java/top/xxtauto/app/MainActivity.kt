@@ -212,6 +212,19 @@ eadChaptersFromDom 读活的 DOM。
                 top.xxtauto.app.shuake.ShuakeKeepAliveService.stop(this@MainActivity)
                 return
             }
+            /**
+             * **4.3.19：每轮把「激进档」重新下发一遍。**
+             *
+             * 学习通切章会重建任务卡页面，而注入脚本里的 `sessionStorage` / `localStorage`
+             * 在每次重建后都读回 `null`（真机 probe 证实：设完 `ls=3`，十几秒后读回 `null`），
+             * 于是"用户选了极速档"活不过一次切章 —— 上报放大失效、退回纯 2x。
+             *
+             * 宿主是唯一可靠的持久层（SharedPreferences 的 speed），所以每轮补发；
+             * 注入侧 `setSpeed` 有 alreadyOk 判断，不会重复点倍速控件。
+             */
+            if (state.shuake.speed >= 3) {
+                shell.sendCommand("shuakeSetSpeed", "{\"rate\":${state.shuake.speed}}")
+            }
             shell.sendCommand("shuakeTick", "{}")
             /**
              * **随课做题卡死兜底**（4.3.12 加）。

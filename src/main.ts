@@ -112,7 +112,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.19";
+export const VERSION = "4.3.20";
 
 /**
  * **图书阅读：兜底的"真读时长"参数**（4.3.18，2026-12-19）。
@@ -502,7 +502,7 @@ try {      const el = document.querySelector<HTMLInputElement>("#enc");      if 
     const wanted = a.rate ?? DEFAULT_SPEED;
     selectedRate = wanted;
     try {
-      sessionStorage.setItem(SPEED_SEL_KEY, String(wanted));
+      localStorage.setItem(SPEED_SEL_KEY, String(wanted));
     } catch {
       /* ignore */
     }
@@ -721,7 +721,14 @@ pendingCollect.value = loadPending();  // ── 自动刷课的推进循环（2
 const SPEED_SEL_KEY = "xxt_selected_rate";
 let selectedRate = (() => {
   try {
-    const v = Number(sessionStorage.getItem(SPEED_SEL_KEY) ?? "");
+    /**
+     * ⚠️ 用 **localStorage** 而不是 sessionStorage（4.3.19 真机踩到）。
+     *
+     * 这套 WebView（`loadDataWithBaseURL` + 频繁重建）里，sessionStorage 在页面重建后
+     * 直接变空（真机 probe：设完 `ss=3`，十几秒后读回来是 `null`）。
+     * localStorage 按同源保留，才能让"用户选了极速档"这件事活过切章。
+     */
+    const v = Number(localStorage.getItem(SPEED_SEL_KEY) ?? "");
     return v > 0 ? v : 2;
   } catch {
     return 2;
@@ -1518,17 +1525,24 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
          *
          * 保守档（1x / 2x）传 1 → 不装，完全按真实进度上报。
          */
-        installVideoProgressBoost(document, autoRate >= 3 ? 3 : 1);
+        /**
+         * ⚠️ 用 **`selectedRate`（用户选的、持久化的）** 判断，不能用 `autoRate`。
+         *
+         * `autoRate` 会被自适应/冷却期改回 2，于是一轮传 3、下一轮传 1，
+         * `installVideoProgressBoost(…, 1)` 会把算好的倍率又重置成 1 ——
+         * 真机表现就是 `wrapped=true` 但 `boost=1`、进度始终 +9/4s（纯 2x）。
+         */
+        installVideoProgressBoost(document, selectedRate >= 3 ? 3 : 1);
         const bw = window as unknown as Record<string, unknown>;
-        if (autoRate >= 3 && !bw["__xxtSeekModeLogged"]) {
+        if (selectedRate >= 3 && !bw["__xxtSeekModeLogged"]) {
           bw["__xxtSeekModeLogged"] = true;
           reportLog(
             "info",
-            `极速档（激进）：2x 播放 + 每轮跳 60 秒，已拦防拖拽；` +
-              `页面按真实到达位置上报，服务端认——想稳妥就切回 2x`,
+            `极速档（激进）：进度上报按自适应倍率放大（播放仍 ${MAX_MEDIA_SPEED}x，` +
+              `一节约 60 秒到顶）；服务端按上报进度记账 —— 想稳妥就切回 2x`,
           );
         }
-        if (autoRate < 3) bw["__xxtSeekModeLogged"] = false;
+        if (selectedRate < 3) bw["__xxtSeekModeLogged"] = false;
       } catch {
         /* 拿不到 videojs player 就跳过，绝不影响播放 */
       }
