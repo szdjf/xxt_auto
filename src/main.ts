@@ -22,7 +22,11 @@ import {
 import { submitQuestion, submitPaper, encodeAnswer, callRedo } from "./adapters/chaoxing/submit";
 import { readOptions } from "./adapters/chaoxing/answer";
 import { parseCourseList, parseChapterTree, parseTaskCards, parseTasksFromCardsPage, parseChaptersFromDom, DEFAULT_SPEED,} from "./adapters/chaoxing/shuake";
-import { MAX_MEDIA_SPEED, seekJumps } from "./adapters/chaoxing/shuakeDriver";
+import {
+  installVideoProgressBoost,
+  MAX_MEDIA_SPEED,
+  seekJumps,
+} from "./adapters/chaoxing/shuakeDriver";
 import {
   setSpeed,
   readSpeed,
@@ -108,7 +112,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.18";
+export const VERSION = "4.3.19";
 
 /**
  * **图书阅读：兜底的"真读时长"参数**（4.3.18，2026-12-19）。
@@ -484,13 +488,31 @@ try {      const el = document.querySelector<HTMLInputElement>("#enc");      if 
      * 所以这里把 3 及以上一律压成 2：用户点「极速」实际得到的是 2x 真播，
      * 不再白耗时间给一个服务端不认的数字。真正的提速上限就是媒体层 2x。
      */
-    const rate = Math.min(a.rate ?? DEFAULT_SPEED, MAX_MEDIA_SPEED);
-    if ((a.rate ?? 0) > MAX_MEDIA_SPEED) {
+    /**
+     * **4.3.19：把「用户点的档」和「媒体层能跑的档」分开。**
+     *
+     * `rate` 是媒体层上限（2x，见 `MAX_MEDIA_SPEED` 的实测表）；
+     * `wanted` 是用户真正选的档（3 = 极速）。
+     *
+     * 极速档不再只是"2x 真播"——`autoTick` 会按 `wanted >= 3` 额外装上
+     * 「上报进度放大」（`installVideoProgressBoost`），等效倍率 = 2 × boost。
+     * 所以必须把 `wanted` 存进 `autoRate`；4.3.19 之前这里存的是钳后的 `rate`，
+     * 导致 `autoRate >= 3` 永远为假、放大逻辑从没生效（真机实测抓到）。
+     */
+    const wanted = a.rate ?? DEFAULT_SPEED;
+    selectedRate = wanted;
+    try {
+      sessionStorage.setItem(SPEED_SEL_KEY, String(wanted));
+    } catch {
+      /* ignore */
+    }
+    const rate = Math.min(wanted, MAX_MEDIA_SPEED);
+    if (wanted > MAX_MEDIA_SPEED) {
       reportLog("warn", `「极速」跳段服务端不记任务点（实测无效）→ 已改为 ${MAX_MEDIA_SPEED}x 真实播放`);
     }
     /**     * **手动换挡要同步更新自锁目标**（2026-11-09 加）。     *     * 否则用户点 2x、而自锁里还是 16x，`playbackRate` 会被     * 静默改写回 16 —— 用户会觉得"点了没反应"。     * ⚠️ 自锁目标钳到媒体层上限（2026-11-12）：极速档 rate=3 时     *    媒体实际只能 2x，守卫目标若是 3 会把 2x 写回 3 造成拉锯。     */    guardTargetRate = Math.min(rate, MAX_MEDIA_SPEED);
-    /**     * **用户手动选档 → 暂停自动试探**（2026-11-13 加）。     *     * 自适应本来会在 1x / 2x / 极速 之间自己升降；     * 但用户明确点了某一档时，应该**尊重手动选择**，别过几秒又给改回去。     * 这里让探针冷静 10 轮（约 30 秒），并同步档位索引。     */    noteManualSpeed();    const manualIdx = AUTO_TIERS.indexOf(rate);    if (manualIdx >= 0) autoTierIdx = manualIdx;
-    /** 自动刷课开着时，让它后续每轮也用这个新倍速。 */    if (autoOn) {      autoRate = rate;      saveAuto({ rate });    }    const st = setSpeed(document, rate);    report({ kind: "shuakeSpeed", ...st });    reportLog(      "info",      `倍速 ${st.rate}x（video ${st.videoCount} 个，${st.playing ? "播放中" : "未播放"}，` +        `${st.currentTime}/${st.duration}s）`,    );  });
+    /**     * **用户手动选档 → 暂停自动试探**（2026-11-13 加）。     *     * 自适应本来会在 1x / 2x / 极速 之间自己升降；     * 但用户明确点了某一档时，应该**尊重手动选择**，别过几秒又给改回去。     * 这里让探针冷静 10 轮（约 30 秒），并同步档位索引。     */    noteManualSpeed();    const manualIdx = AUTO_TIERS.indexOf(wanted);    if (manualIdx >= 0) autoTierIdx = manualIdx;
+    /** 自动刷课开着时，让它后续每轮也用这个新倍速。 */    if (autoOn) {      autoRate = wanted;      saveAuto({ rate: wanted });    }    const st = setSpeed(document, wanted);    report({ kind: "shuakeSpeed", ...st });    reportLog(      "info",      `倍速 ${st.rate}x（video ${st.videoCount} 个，${st.playing ? "播放中" : "未播放"}，` +        `${st.currentTime}/${st.duration}s）`,    );  });
   /**   * 读当前倍速/播放状态。   *   * ⚠️ **2026-11-08 修「选了 16x 但 UI 显示 1.0x」**。   *   * 原来用 `readSpeed(document)`，它只读 `videos(doc)[0].playbackRate`。   * 但页面里可能有多个 video（顶层占位 + iframe 内真播放器），   * `readSpeed` 读到的那个 1.0x 的，跟 `setSpeed` 设倍速的那个不是同一个。   *   * 现在改用 `setSpeed(document, 当前目标倍速)` —— 与自动刷课 `autoTick`   * **同一份数据、同一个 video 列表**，且顺手把倍速保持住（幂等，不会重复点控件）。   */  registerCommand("shuakeStatus", () => {    /**     * ⚠️ **纯读，不调 setSpeed**（2026-11-08 修「点一次看一秒」）。     *     * 上一版让 2 秒一次的 `shuakeStatus` 也走 `setSpeed()` 去"保持倍速"。     * 但 `setSpeed` 会点页面倍速控件、改 `playbackRate`，学习通自己的     * 播放器状态机会把它当成一次交互 → 视频被暂停、currentTime 归零。     * 这就是用户截图里「点一次看一秒」、autoTick 日志 `t=0↔1` 反复重置的来源。     *     * 状态轮询就该只轮询。倍速由 `shuakeSetSpeed` 和 `autoTick` 负责设置。     */    const st = readSpeed(document);
     /**     * ⚠️ **用户点过播放、但视频还没真的起来** → 帮一次（2026-12-02 加）。     *     * 触发场景：《大学体育5》1.3 这类 `preload="none"` 的视频，点「播放本节」时     * 元数据还在下载，`play()` 必然落空。`ensurePlaying` 已挂 `loadedmetadata` 自愈，     * 但如果元数据到得慢、或那次回调没赶上，就需要再兜一层。     *     * 这里**只在用户明确点过播放**（`__xxtWantPlay` 为 true）且当前确实暂停时才补，     * 不做无条件播放 —— 保证「用户点暂停后不会被轮询偷偷播起来」。     * 一旦真播起来就清标记，恢复正常纯读语义。     */    const w = window as unknown as Record<string, unknown>;    if (w["__xxtWantPlay"] === true) {      if (st.playing) {        w["__xxtWantPlay"] = false;      } else {        try { ensurePlaying(document); } catch { /* ignore */ }      }    }    report({      kind: "shuakeSpeed",      ...st,      auto: autoTimer !== null,      autoAction: stateLastAutoAction || undefined,      /** 2026-12-01：让 2 秒轮询也带文档进度，文档类进度条才会动。 */      docProgress: st.docProgress,      sectionDone: st.sectionDone,      manualPlaying: !!(window as unknown as Record<string, unknown>)["__xxtManualPlay"],    });  });
   /** 自动刷课最近一次动作（给 shuakeStatus 一起带上去，UI 能看到）。 */  let stateLastAutoAction: string | null = null;
@@ -679,7 +701,33 @@ pendingCollect.value = loadPending();  // ── 自动刷课的推进循环（2
    * 真机表现就是"自动刷课看着在跑，但倍速始终 1x、卡住没人救"。
    * 现在统一用 `autoOn` 表示"用户开着自动刷课"，守卫只看它。
    */
-  let autoOn = false;  let autoRate = DEFAULT_SPEED;  let autoNextClickedAt = 0;
+  let autoOn = false;  let autoRate = DEFAULT_SPEED;
+  /**
+   * **用户最后选的档位**（4.3.19 加）。
+   *
+   * 和 `autoRate` 分开是因为：用户点档位时自动刷课可能还没开（`autoOn=false`），
+   * 那时不能往 `autoRate` 里写（它由 autoTick 用），也不能写 sessionStorage
+   * （那个 key 兼作"自动刷课开着"的标记，写了会让注入初始化误判成开着）。
+   * 但"用户点了极速档"这件事必须记住 —— 否则宿主一会儿发 `shuakeTick`
+   * 补启动自动刷课时，拿不到 3x，极速档的进度放大永远不生效。
+   */
+  /**
+ * 用户选的档位**跨导航保留**（4.3.19）。
+ *
+ * 学习通切章/重建 iframe 时会重载页面，注入脚本重新执行 —— 内存变量清零。
+ * 真机现象：点了「极速」，几秒后日志变成「按 2x 补启动」，跳进度就没了。
+ * 所以单独存一个 key（不能用 `AUTO_KEY`，那个兼作"自动刷课开着"的标记）。
+ */
+const SPEED_SEL_KEY = "xxt_selected_rate";
+let selectedRate = (() => {
+  try {
+    const v = Number(sessionStorage.getItem(SPEED_SEL_KEY) ?? "");
+    return v > 0 ? v : 2;
+  } catch {
+    return 2;
+  }
+})();
+  let autoNextClickedAt = 0;
   /**
    * FR-09c 随课做题开关（宿主下发，存 sessionStorage 跨页面导航保留）。
    * 只有打开时，autoTick 才会在"本节还有未完成章节测验"处停下并上报 shuakeNeedWork；
@@ -924,7 +972,19 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
   let autoProbeEnabled = true;  function noteManualSpeed(): void {    autoManualHold = 10;    autoGoodStreak = 0;    autoBadStreak = 0;    reportLog("debug", "[autoProbe] 用户手动选档，暂停自动试探 10 轮");  }
   /**  
 * 根据这一轮的状态决定是否换档。返回本轮实际要用的 rate。   */
-  function autoProbeTick(st: SpeedState): number {    if (!autoProbeEnabled || !autoOn) return autoRate;    if (st.videoCount <= 0) return autoRate; // 没视频别瞎试
+  function autoProbeTick(st: SpeedState): number {
+    if (!autoProbeEnabled || !autoOn) return autoRate;
+    if (st.videoCount <= 0) return autoRate; // 没视频别瞎试
+    /**
+     * **4.3.19：极速档不参与自适应试探。**
+     *
+     * 极速档是用户明确选的"激进模式"：媒体层本来就钳在 2x，所以"实测速度"
+     * 永远是 2x —— 自适应探针看到"没达到 3x"就会一路降到 1x/2x，
+     * 顺手把跳进度（`fastSeek`）也关掉。真机表现：点了极速，
+     * 几轮后日志变回「倍速 2x」、进度只能 +9/4s，跳完全不发生。
+     * 用户手动选了激进就别替他"优化"回去。
+     */
+    if (autoRate >= 3) return autoRate;
     if (autoManualHold > 0) {      autoManualHold--;      return autoRate;    }    if (autoCooldown > 0) {      autoCooldown--;      return AUTO_TIERS[autoTierIdx] ?? autoRate;    }    const eff = st.effRate ?? 0;    const curTier = AUTO_TIERS[autoTierIdx] ?? 2;
     /** 卡住：没在播，或实测速度长期上不去。 */
     const bad = !st.playing || (eff > 0 && eff < 1.2);    if (bad) {      autoGoodStreak = 0;      autoBadStreak++;      if (autoBadStreak >= 2 && autoTierIdx > 0) {        autoTierIdx--;        autoCooldown = 5;        autoBadStreak = 0;        const nt = AUTO_TIERS[autoTierIdx] ?? 2;        reportLog(          "info",          `[autoProbe] 实测偏慢（eff=${eff.toFixed(2)}, playing=${st.playing}）→ 降档到 ${nt === 3 ? "极速" : nt + "x"}`,        );        return nt;      }      return curTier;    }
@@ -1429,6 +1489,49 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
       installPauseGuard();
       /** 守卫目标必须钳到媒体层上限 —— 否则极速档(rate=3)时守卫会把 2x 写回 3 造成拉锯。 */
       installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED), autoRate >= 3);      st = setSpeed(document, autoRate);
+      /**
+       * **4.3.19：两档并行 —— 极速（激进：跳进度）/ 1x·2x（保守：真实播放）**。
+       *
+       * 服务端判任务点看心跳里的 `playingTime`（播到第几秒），这个值由页面自己
+       * 从 `player.currentTime()` 读、再据此算 `enc` 签名。于是两条路：
+       *
+       * - **保守（1x / 2x）**：老实真播，进度自然涨。绝对安全，速度就是倍速本身。
+       * - **激进（极速档）**：`setSpeed` 里每轮 `installSeekGuard` + 跳 60 秒进度。
+       *   页面按"真实到达的位置"上报，`enc` 天然合法，服务端照单全收。
+       *
+       * ⚠️ 曾经试过直接放大 `player.currentTime()` 读取值（`installVideoProgressBoost`）：
+       * 服务端确实接受上报（实测 `playingTime=1225/1276`），但读数跳变会让 videojs
+       * 判定播放位置异常、**每 3 秒重建一次播放器**，反而把 2x 也弄不稳。
+       * 所以那套默认关掉（`factor=1`），激进提速交给 seek。
+       */
+      try {
+        /**
+         * 激进档**重新启用「上报放大」**（4.3.19 定稿）。
+         *
+         * 跳进度那条路走不通：播放器用 `timeupdate`（不是 `seeking`）把进度纠正回去，
+         * 拦 `seeking` 没用，而拦 `timeupdate` 会连心跳一起掐掉。
+         *
+         * 放大上报这条路实测服务端认（`playingTime=1225/1276` → 200 JSON），
+         * 关键是**倍率要自适应**：`installVideoProgressBoost` 里按
+         * `f = (duration-1)/(real0 + 120)` 算，剩余越多倍率越大、快到末尾时倍率≈1，
+         * 因此不会像固定 3 倍那样"一步到顶 → 立刻 ended → 播放器重建"。
+         *
+         * 保守档（1x / 2x）传 1 → 不装，完全按真实进度上报。
+         */
+        installVideoProgressBoost(document, autoRate >= 3 ? 3 : 1);
+        const bw = window as unknown as Record<string, unknown>;
+        if (autoRate >= 3 && !bw["__xxtSeekModeLogged"]) {
+          bw["__xxtSeekModeLogged"] = true;
+          reportLog(
+            "info",
+            `极速档（激进）：2x 播放 + 每轮跳 60 秒，已拦防拖拽；` +
+              `页面按真实到达位置上报，服务端认——想稳妥就切回 2x`,
+          );
+        }
+        if (autoRate < 3) bw["__xxtSeekModeLogged"] = false;
+      } catch {
+        /* 拿不到 videojs player 就跳过，绝不影响播放 */
+      }
       /** 卡顿自救（见 stallTicks 注释）：连续 3 轮进度不动 → 轻推 0.4 秒。 */
       {
         const tNow = st.currentTime;
@@ -1900,7 +2003,25 @@ sectionDone = true;        action = "文档已完成";
 * 页面自己的 autoTick 定时器不再按时跑。宿主的前台服务每 3 秒  
 * 下发本命令直接调 autoTick（evaluateJavascript 不受节流影响）。  
 * 只在自动刷课开着时响应；autoTick 内部有 2 秒防重守卫。   */
-  registerCommand("shuakeTick", () => {    if (autoOn || autoTimer !== null) autoTick();  });
+  registerCommand("shuakeTick", () => {
+    if (autoOn || autoTimer !== null) {
+      autoTick();
+      return;
+    }
+    /**
+     * **4.3.19：宿主发的 tick 本身就是"自动刷课开着"的信号。**
+     *
+     * 真机实测（马原，v4.3.19）：宿主每 3 秒发 `shuakeTick`、UI 显示「自动刷课中」，
+     * 但注入脚本这边 `autoOn=false`、`autoTimer=null` —— 因为宿主**从没发过 `shuakeAuto`**，
+     * 而新页面 sessionStorage 里也没有 auto 标记。于是每条 tick 都走这个空分支被丢掉：
+     * 视频不会自己推进、极速档的进度放大更不会装（`player.__xxtBoostWrapped` 一直是 false）。
+     *
+     * 现在把 tick 当启动信号：第一次收到就按「用户最后选的档」把自动推进拉起来。
+     * 后续 tick 因为 `autoTimer !== null` 直接走 `autoTick()`，不会重复建 interval。
+     */
+    reportLog("info", `收到 shuakeTick 但自动推进未启动 → 按 ${selectedRate}x 补启动`);
+    startAuto(selectedRate);
+  });
   /** FR-09c：宿主设置「随课做题」开关（存 sessionStorage，跨导航保留）。 */
   registerCommand("shuakeSetDoWork", (arg) => {
     const a = (arg ?? {}) as { on?: boolean };

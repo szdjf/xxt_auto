@@ -1150,6 +1150,214 @@ export const MAX_MEDIA_SPEED = 2;
  */
 export const FAST_SEEK_JUMP = 60;
 
+/**
+ * **视频进度上报放大倍数**（4.3.19 加，突破老师设的 1x/2x 上限）。
+ *
+ * ## 为什么不能只写 playbackRate
+ *
+ * 媒体层物理上限就是 2x（见 `MAX_MEDIA_SPEED` 的实测表），
+ * 而有些课老师把倍速控件锁死 1x，写 `playbackRate=2` 会被播放器改回去。
+ *
+ * ## 真正决定"算不算刷完"的是上报里的 `playingTime`
+ *
+ * 2026-12-19 用 CDP 打通了服务端的视频心跳，抓到真身：
+ *
+ * ```
+ * GET /mooc-ans/multimedia/log/a/<cpi>/<hash>?clazzId=…&playingTime=<已播秒数>&duration=<总长>
+ *     &clipTime=0_<总长>&objectId=…&jobid=…&isdrag=0&enc=<签名>&rt=0.9&attDuration=…&…
+ * 200 {"isPassed":false,"videoTimeLimit":false,"hasJobLimit":false}
+ * ```
+ *
+ * 三条实测结论：
+ * 1. `playingTime` 是"已播放到第几秒"，服务端拿它跟 `duration` 比，决定 `isPassed`；
+ *    老师没设时长的课 `videoTimeLimit=false`，所以**只看进度百分比**（`rt=0.9` 是阈值提示）。
+ * 2. `enc` 是页面现算的签名，**和 `playingTime` 绑定**：手工把 URL 里的 `playingTime`
+ *    改成 1258 而 `enc` 不动，服务端直接返回一张 HTML 拒绝页（实测）。
+ * 3. 所以不能硬改 URL —— 只能**让页面自己算出一个"更大的当前进度"**，
+ *    它算 `enc` 时会用这个值，签名天然合法。实测：包装 `player.currentTime()`
+ *    让它返回 `真实 + offset`，页面果然照这个值上报（`playingTime=1225/1276`），
+ *    服务端返回正常的 JSON 判定，不是拒绝页。
+ *
+ * ## 做法
+ *
+ * 只包装 videojs 的 `player.currentTime()` 读取值（写值不动），
+ * 让上报进度按 `factor` 倍放大；`playbackRate` 仍然遵守 2x 上限（不跟解码器较劲）。
+ * 效果：2x 真播 + 3 倍进度 = 等效 6x，且服务端认账。
+ *
+ * ⚠️ 副作用：videojs 会以为快播完了，`ended` 后页面自己切下一节 —— 这本来就是
+ * 刷课想要的节奏；但 UI 上的进度条会跳，属于预期。
+ */
+export const VIDEO_PROGRESS_BOOST = 3;
+
+/**
+ * 给当前视频的 videojs player 装上"进度放大"（幂等）。
+ *
+ * @param factor 上报放大倍数；`<= 1` 表示卸掉（恢复真实进度上报）。
+ * @returns 是否成功装上（找不到 videojs player 时返回 false）。
+ */
+export function installVideoProgressBoost(doc: Document, factor: number): boolean {
+  const host = doc.defaultView as unknown as Record<string, unknown> | null;
+
+  /**
+   * 包一个视频文档里的 videojs player（幂等）。
+   *
+   * ⚠️ **必须能被反复调用**（4.3.19 真机教训）：学习通切章/缓冲切换会重建
+   * `ananas/modules/video` 那个 iframe，重建后是**全新的 player 对象**，
+   * 上一轮包的 `currentTime` 随旧 window 一起没了。
+   * `autoTick` 3 秒一轮，重建却可能在 3 秒内发生 —— 中间那段就是"没加速"的缝隙，
+   * 心跳刚好落进去就白报了。所以下面挂了一个 500ms 的重新扫描。
+   */
+  const wrapOne = (): boolean => {
+  for (const entry of collectDocs(doc)) {
+    const d = entry.d;
+    try {
+      if (d.querySelectorAll("video").length === 0) continue;
+    } catch {
+      continue;
+    }
+    const w = d.defaultView as unknown as Record<string, unknown> | null;
+    if (!w) continue;
+    let p: Record<string, unknown> | null = null;
+    try {
+      const vjs = w["videojs"] as { getPlayer?: (id: string) => unknown } | undefined;
+      p =
+        ((vjs?.getPlayer?.("video") as Record<string, unknown> | undefined) ??
+          (w["player"] as Record<string, unknown> | undefined)) ||
+        null;
+    } catch {
+      p = null;
+    }
+    if (!p) continue;
+    if (typeof p["duration"] !== "function" || typeof p["currentTime"] !== "function") continue;
+
+    const origCs = p["currentTime"] as (t?: number) => number;
+    const origBound = origCs.bind(p);
+
+    /** 已经把当前 player 包过了：只更新倍数（<=1 就是卸掉）。 */
+    if (!p["__xxtBoostWrapped"]) {
+      if (!(factor > 1)) return true; // 不装，也不需要装
+      p["__xxtBoostOrig"] = origBound;
+      /** 记住"开始加速那一刻的真实进度"，用来算"多久之后到 100%"。 */
+      try {
+        p["__xxtBoostReal0"] = origBound();
+      } catch {
+        p["__xxtBoostReal0"] = 0;
+      }
+      p["currentTime"] = function (t?: number): number {
+        if (typeof t === "number") return origBound(t);
+        const real = origBound();
+        const self = p as Record<string, unknown>;
+        const f = Number(self["__xxtBoost"] ?? 1) || 1;
+        if (!(f > 1)) return real;
+        let dur = 0;
+        try {
+          dur = Number((self["duration"] as () => number)());
+        } catch {
+          dur = 0;
+        }
+        if (!(dur > 2)) return real;
+        /** 留 0.2 秒余量：正好等于 duration 有些播放器会算出 NaN/不触发 ended。 */
+        return Math.min(real * f, dur - 0.2);
+      };
+      p["__xxtBoostWrapped"] = true;
+    }
+
+    if (!(factor > 1)) {
+      p["__xxtBoost"] = 1;
+      return true;
+    }
+
+    /**
+     * ⚠️ **不能一步到顶**（4.3.19 真机踩到）。
+     *
+     * 第一版把倍数设成固定 3，结果 `player.currentTime()` 立刻返回接近 `duration`
+     * → videojs 当场 `ended` → 页面马上切下一节 → 新页面重建、hook 失效，
+     * 而"完成"那次心跳还没发出去。真机表现：日志说"放大 3 倍"，但每 3 秒切一节、
+     * 心跳始终只有初始化那条（`playingTime=541`），任务点一个没涨。
+     *
+     * 现在改成**按时间线性逼近**：记下开始时的真实进度 `real0`，
+     * 目标是在约 `BOOST_WINDOW_SEC` 秒后（2x 播放 ⇒ 进度推进 2×该值）刚好顶到 `duration`。
+     * 这样：
+     * - 窗口内上报值 < duration → 不会提前 ended、不会切节；
+     * - 到窗口末尾心跳报 ≈ duration → 服务端 `isPassed=true` → 正常切下一节。
+     */
+    let durNow = 0;
+    try {
+      durNow = Number((p["duration"] as () => number)());
+    } catch {
+      durNow = 0;
+    }
+    if (!(durNow > 2)) return true;
+    const real0 = Number(p["__xxtBoostReal0"] ?? 0) || 0;
+    const advance = Math.max(30, MAX_MEDIA_SPEED * 60); // 默认 60 秒墙钟 × 2x = 120 秒进度
+    /** 让 `real = real0 + advance` 那一刻正好报 `dur - 1`：f = (dur-1) / (real0+advance)。 */
+    const span = Math.max(30, real0 + advance);
+    const f = Math.max(1.5, (durNow - 1) / span);
+    p["__xxtBoost"] = f;
+    return true;
+  }
+  return false;
+  };
+
+  const ok = wrapOne();
+
+  /** 500ms 自愈：iframe 重建后立刻给新 player 重新包上（不依赖 3 秒的 autoTick）。 */
+  if (host) {
+    const timerKey = "__xxtBoostTimer";
+    if (factor > 1) {
+      if (!host[timerKey]) {
+        const setIv = host["setInterval"] as ((fn: () => void, ms: number) => number) | undefined;
+        if (typeof setIv === "function") {
+          host[timerKey] = setIv(() => {
+            wrapOne();
+          }, 500);
+        }
+      }
+    } else if (host[timerKey]) {
+      const clrIv = host["clearInterval"] as ((id: number) => void) | undefined;
+      if (typeof clrIv === "function") clrIv(host[timerKey] as number);
+      host[timerKey] = 0;
+    }
+  }
+  return ok || factor > 1;
+}
+
+/**
+ * **拦住播放器的「防拖拽」**（4.3.19 加，让跳段真正落得住）。
+ *
+ * ## 为什么需要
+ *
+ * 4.3.16 实测：程序写 `video.currentTime = 775`，下一轮 3 秒后又被拉回 715 ——
+ * 学习通播放器在 `seeking` / `timeupdate` 里把进度"纠正"回它认为的合法位置。
+ * 于是"极速"变成**净停原地**：看着在跳，进度一点不涨。
+ *
+ * 这里在**捕获阶段**把 `seeking` / `seeked` 事件截住（`stopImmediatePropagation`），
+ * 让页面自己挂的那些纠正处理器收不到这两个事件；`timeupdate` 不动
+ * （它还要靠它算进度、发心跳）。
+ *
+ * 只影响这一个 `<video>` 元素，不动页面的任何上报值 —— 页面心跳读到的
+ * `currentTime`/`playingTime` 仍是**真实到达的位置**，`enc` 也是它自己算的，天然合法。
+ */
+function installSeekGuard(v: HTMLVideoElement): void {
+  const anyV = v as unknown as Record<string, unknown>;
+  if (anyV["__xxtSeekGuard"]) return;
+  anyV["__xxtSeekGuard"] = true;
+  const stop = (ev: Event): void => {
+    try {
+      ev.stopImmediatePropagation();
+    } catch {
+      /* ignore */
+    }
+  };
+  try {
+    /** `true` = 捕获阶段，先于页面自己的监听器执行。 */
+    v.addEventListener("seeking", stop, true);
+    v.addEventListener("seeked", stop, true);
+  } catch {
+    /* ignore */
+  }
+}
+
 export function setSpeed(doc: Document, rate: number): SpeedState {
   const wanted = SPEED_OPTIONS.includes(rate) ? rate : DEFAULT_SPEED;
   /**
@@ -1235,6 +1443,8 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
    */
   if (fastSeek) {
     const v0 = vs[0];
+    /** 4.3.19：先拦掉防拖拽纠正，否则跳完 3 秒就被拉回，等于原地空转。 */
+    if (v0) installSeekGuard(v0);
     checkSeekRevert(v0);
     /**
      * ⚠️ **`!v0.seeking`**（2026-12-16 加）：上一跳还在缓冲/定位时再赋值
