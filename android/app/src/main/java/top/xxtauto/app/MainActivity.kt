@@ -3520,7 +3520,15 @@ eadChaptersFromDom 读活的 DOM。
                         state.addLog("shuake", "warn", "验证码没识别出字符，请手输")
                         retryCaptchaLater(attempt + 1)
                     } else if (confident &&
-                        (state.shuake.autoRunning || state.shuake.phase == "过验证码")
+                        /**
+                         * **4.3.32：不再要求"自动刷课开着"才自动提交。**
+                         *
+                         * 用户要求「验证码让程序自己过，不行告诉我，我肉眼看完输入好自己提交」。
+                         * 之前只在 `autoRunning` 或 phase=过验证码 时才自动交，
+                         * 手动进章节遇到验证码时会停在"已识别，等你点提交"。
+                         * 现在只要识别到了就交（最多 3 轮），3 轮不过才发通知转人工。
+                         */
+                        true
                     ) {
                         /**
                          * **无人值守：识别到就自动交**（2026-12-17 加）。
