@@ -504,9 +504,31 @@ export function readJobInfo(doc: Document): ReadJobInfo {
  * - 用页面自己的官方函数、带它自己算的 jtoken，**不伪造任何上报**（铁律 5）；
  * - 不模拟点击 `.readInfo`，避免连带 `window.open` 被 WebView 丢弃时抛异常。
  *
- * @returns 是否找到并调用了 finishJob（真正完成与否由服务端 status 决定）。
+ * ## 4.3.18：连服务端回执一起拿（不再靠猜）
+ *
+ * `finishJob` 走 `Ext.Ajax` 异步，光看 `.ans-job-finished` 要等 DOM 刷新；
+ * 而服务端 body 里 `{"msg":"…","status":true|false}` 才是唯一权威答复。
+ * 这里在调用前先给那一层的 `Ext.Ajax.request` 装一次钩子（只装一次），
+ * 命中 `/job/readv2` 就把 `status` / `msg` 记进该 window 的 `__xxtReadResult`。
+ * 上层 `readFinishReceipt()` 直接读这个盒子 → 秒级知道成没成、为什么没成。
+ *
+ * 钩子只读取响应，不改写、不伪造、不重发（铁律：不伪造任何上报）。
+ *
+ * @returns `fired` = 是否找到并调用了 finishJob（真正完成与否看回执）。
  */
-export function finishReadJob(doc: Document, jobid: string): boolean {
+export interface ReadFinishResult {
+  fired: boolean;
+  /** 服务端 status：true=考核点完成；false=被拒（通常是时长不够）。未返回则 undefined。 */
+  status?: boolean;
+  /** 服务端 msg，例如「考核点已经完成」「阅读时间不足」。 */
+  msg?: string;
+}
+
+/** 回执盒子：放在 finishJob 所在那层 window 上，跨 tick 可读。 */
+const READ_RESULT_KEY = "__xxtReadResult";
+const READ_HOOK_KEY = "__xxtReadHooked";
+
+export function finishReadJob(doc: Document, jobid: string): ReadFinishResult {
   for (const d of allDocs(doc)) {
     try {
       const w = d.defaultView as unknown as Record<string, unknown> | null;
@@ -515,13 +537,82 @@ export function finishReadJob(doc: Document, jobid: string): boolean {
       const thisJob = data?.["jobid"] ?? data?.["_jobid"];
       // 只认挂着我们目标 jobid 的那一层（preview 的父 iframe = indexV2）
       if (thisJob && thisJob !== jobid) continue;
+
+      /** 装钩子（每层只装一次）：只旁观 readv2 的响应，不动任何参数。 */
+      const ext = w["Ext"] as { Ajax?: Record<string, unknown> } | undefined;
+      const ajax = ext?.Ajax;
+      if (ajax && typeof ajax["request"] === "function" && !w[READ_HOOK_KEY]) {
+        w[READ_HOOK_KEY] = true;
+        const orig = ajax["request"] as (cfg: Record<string, unknown>) => unknown;
+        ajax["request"] = function (cfg: Record<string, unknown>): unknown {
+          try {
+            if (/\/job\/readv2/.test(String(cfg["url"] ?? ""))) {
+              const oldSuccess = cfg["success"] as ((r: Record<string, unknown>) => void) | undefined;
+              cfg["success"] = function (r: Record<string, unknown>): void {
+                let status: boolean | undefined;
+                let msg = "";
+                try {
+                  const j = JSON.parse(String(r?.["responseText"] ?? "")) as {
+                    status?: unknown;
+                    msg?: unknown;
+                  };
+                  status = j.status === true;
+                  msg = String(j.msg ?? "");
+                } catch {
+                  /* 非 JSON（登录失效页等）→ 记为 undefined，上层按"没回执"处理 */
+                }
+                /** 盒子可能被页面重载清掉；拿不到就自己建一个，绝不让钩子抛错
+                 *  （抛错会跳过下面的 oldSuccess → 页面自己的 greenligth 不执行 → 白点亮）。 */
+                const box = (w[READ_RESULT_KEY] ??= {} as Record<string, unknown>) as Record<
+                  string,
+                  unknown
+                >;
+                box["jobid"] = jobid;
+                box["status"] = status;
+                box["msg"] = msg;
+                box["at"] = Date.now();
+                if (oldSuccess) oldSuccess(r);
+              };
+            }
+          } catch {
+            /* 钩子失败不影响 finishJob 本身 */
+          }
+          return orig.call(this, cfg);
+        };
+      }
+
+      if (!w[READ_RESULT_KEY]) w[READ_RESULT_KEY] = { jobid, at: 0, status: undefined, msg: "" };
       (w["finishJob"] as (id: string) => void)(jobid);
-      return true;
+      return { fired: true };
     } catch {
       /* 单个 iframe 访问失败不影响其它层 */
     }
   }
-  return false;
+  return { fired: false };
+}
+
+/**
+ * 读 `finishReadJob` 留下的服务端回执。
+ *
+ * - `null` = 还没回执（请求在飞，或钩子没装上）→ 上层继续等 / 重试；
+ * - `status:true` = 服务端已确认考核点完成 → **立即切下一节**，不用再读一分钟；
+ * - `status:false` = 被拒（如「阅读时间不足」）→ 这才是真的需要时长，走长兜底。
+ */
+export function readFinishReceipt(doc: Document, jobid: string): ReadFinishResult | null {
+  for (const d of allDocs(doc)) {
+    try {
+      const w = d.defaultView as unknown as Record<string, unknown> | null;
+      const box = w?.[READ_RESULT_KEY] as Record<string, unknown> | undefined;
+      if (!box || box["jobid"] !== jobid) continue;
+      if (typeof box["status"] === "boolean") {
+        return { fired: true, status: box["status"], msg: String(box["msg"] ?? "") };
+      }
+      return null;
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
 }
 
 /**
