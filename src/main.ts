@@ -23,7 +23,9 @@ import { submitQuestion, submitPaper, encodeAnswer, callRedo } from "./adapters/
 import { readOptions } from "./adapters/chaoxing/answer";
 import { parseCourseList, parseChapterTree, parseTaskCards, parseTasksFromCardsPage, parseChaptersFromDom, DEFAULT_SPEED,} from "./adapters/chaoxing/shuake";
 import {
+  installMediaLogRecorder,
   installVideoProgressBoost,
+  lastMediaLog,
   MAX_MEDIA_SPEED,
   seekJumps,
 } from "./adapters/chaoxing/shuakeDriver";
@@ -112,7 +114,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.20";
+export const VERSION = "4.3.21";
 
 /**
  * **图书阅读：兜底的"真读时长"参数**（4.3.18，2026-12-19）。
@@ -734,6 +736,8 @@ let selectedRate = (() => {
     return 2;
   }
 })();
+  /** 切节前"等上报落地"的轮数（4.3.21，每节重置）。 */
+  let logWaitTicks = 0;
   let autoNextClickedAt = 0;
   /**
    * FR-09c 随课做题开关（宿主下发，存 sessionStorage 跨页面导航保留）。
@@ -1494,6 +1498,12 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 * 现在开头/结尾各一条，一眼定位。     */
     let st: SpeedState;    try {      /** 每轮先确保暂停自愈 + 倍速自锁已挂上（iframe 可能是后来才创建的）。 */
       installPauseGuard();
+      /** 4.3.21：记录每次 /multimedia/log 的 (playingTime, duration, isPassed)。 */
+      try {
+        installMediaLogRecorder(document);
+      } catch {
+        /* ignore */
+      }
       /** 守卫目标必须钳到媒体层上限 —— 否则极速档(rate=3)时守卫会把 2x 写回 3 造成拉锯。 */
       installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED), autoRate >= 3);      st = setSpeed(document, autoRate);
       /**
@@ -1860,7 +1870,37 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 *    
 * 任务点走完阅读/播放流程后，模块容器会带 `.ans-job-finished` 类。    
 * 检测到就当本节完成、走切节逻辑，不再重复播放/下滚（对齐「完成的不要动」）。     */
-    if (docFinished(document)) {      sectionDone = true;      action = "任务已完成，跳过";    } else if (readConfirmed) {      /**
+    if (docFinished(document)) {
+      /**
+       * **4.3.21：切节前核一次真实上报。**
+       *
+       * 页面自己 `ended` 之后可能立刻切下一节，最后那跳心跳还没落地 ——
+       * 服务端就漏记（真机现象：自动推进 52 节、页头只从 2 涨到 4）。
+       * 所以：本节有视频、但最近一次 `/multimedia/log` 既没 `isPassed=true`、
+       * 也没报到 `duration` 附近 → **先等**（最多 4 轮 ≈ 12 秒），别切。
+       */
+      const mlog = lastMediaLog(document);
+      const reported =
+        (!!mlog && mlog.passed) || (!!mlog && mlog.dur > 0 && mlog.pt >= mlog.dur - 2);
+      if (st.videoCount > 0 && !reported && logWaitTicks < 4) {
+        logWaitTicks += 1;
+        sectionDone = false;
+        action =
+          `等进度上报落地（${mlog ? mlog.pt : 0}/${mlog ? mlog.dur : 0}，第 ${logWaitTicks} 轮）`;
+        report({
+          kind: "shuakeSpeed",
+          ...st,
+          auto: autoTimer !== null,
+          autoAction: action,
+          docBlocked: false,
+        });
+        stateLastAutoAction = action;
+        return;
+      }
+      logWaitTicks = 0;
+      sectionDone = true;
+      action = "任务已完成，跳过";
+    } else if (readConfirmed) {      /**
 * **4.3.18：服务端回执已确认完成 → 不再用 DOM 猜**。
 *
 * 拿回执到 DOM 刷出 `.ans-job-finished` 之间可能差一个 tick，
