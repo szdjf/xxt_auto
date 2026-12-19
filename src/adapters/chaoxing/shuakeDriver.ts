@@ -1421,6 +1421,8 @@ function installSeekGuard(v: HTMLVideoElement): void {
 
 /** 最近一次视频进度上报（从 `/multimedia/log` 的请求 + 响应里拆出来）。 */
 export interface MediaLog {
+  /** 这条上报属于哪一节（URL 里的 objectId）。 */
+  oid: string;
   /** 已播放到第几秒（URL 里的 playingTime）。 */
   pt: number;
   /** 视频总时长（URL 里的 duration）。 */
@@ -1472,6 +1474,7 @@ export function installMediaLogRecorder(doc: Document): void {
         self["addEventListener"] instanceof Function &&
           (self["addEventListener"] as (ev: string, fn: () => void) => void)("load", () => {
             try {
+              const oid = /objectId=([^&]+)/.exec(u)?.[1] ?? "";
               const pt = Number(/playingTime=(\d+)/.exec(u)?.[1] ?? 0);
               const dur = Number(/duration=(\d+)/.exec(u)?.[1] ?? 0);
               let passed = false;
@@ -1481,12 +1484,161 @@ export function installMediaLogRecorder(doc: Document): void {
               } catch {
                 passed = false;
               }
-              const rec: MediaLog = { pt, dur, passed, at: Date.now() };
+              const rec: MediaLog = { oid, pt, dur, passed, at: Date.now() };
               w["__xxtMediaLog"] = rec;
             } catch {
               /* ignore */
             }
           });
+      }
+    } catch {
+      /* ignore */
+    }
+    return origSend.apply(this, arguments as unknown as []);
+  };
+}
+
+/**
+ * **拦住「进度回退」上报**（4.3.28 加，治「越刷越少」）。
+ *
+ * ## 问题
+ *
+ * 学习通那节视频的进度只有一个字段，`/multimedia/log?playingTime=X`
+ * 是**后来者覆盖**（不是取 max）。我们每次重新打开一节，哪怕它昨天已经刷到 1311/1311，
+ * 页面也会从 `0:00` 起步，第一跳心跳报 `playingTime≈5` —— 服务端就把 1311 改成 5，
+ * 学习通客户端那边立刻从「已完成」退回「未完成」。
+ *
+ * ## 做法
+ *
+ * 记住每个 `objectId` **本机见过的最小可信进度**（其实就是历史最大值），
+ * 在 `XMLHttpRequest.send` 里比一下：
+ *
+ * - 这节已经**接近完成**（`floor >= duration - 2`）且本次 `playingTime` 明显更小
+ *   → **不发这条请求**，直接合成一个 200 响应喂给页面
+ *   （`isPassed` 按 floor 是否到顶给），页面以为上报成功，不会重试、也不会把服务端写小；
+ * - 其它情况（还没刷完的节）→ 照常放行，允许从 0 继续推进。
+ *
+ * 记录存在 `localStorage`（页面重建后可能丢，丢了只是退化成"不拦"，不会更糟）。
+ */
+const PROGRESS_FLOOR_KEY = "xxt_progress_floor";
+
+function readFloorMap(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(PROGRESS_FLOOR_KEY) ?? "{}";
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, number> = {};
+    for (const k of Object.keys(obj)) {
+      const v = Number(obj[k]);
+      if (Number.isFinite(v) && v > 0) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeFloorMap(m: Record<string, number>): void {
+  try {
+    localStorage.setItem(PROGRESS_FLOOR_KEY, JSON.stringify(m));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 拦掉的回退上报条数（宿主日志用来看"有没有在止血"）。 */
+let rollbackBlocked = 0;
+
+/**
+ * **把某一节的"进度底"直接抬到指定值**（4.3.28 加）。
+ *
+ * 首次运行时 `localStorage` 里还没有底值，第一跳 `playingTime≈5` 会先被放行、
+ * 把服务端的 1311 覆盖掉。所以 `autoTick` 一旦发现这一节**已经是完成态**
+ * （`docFinished`），就把它的底直接设成 `duration-1`，先把防线立起来。
+ */
+export function setProgressFloor(oid: string, pt: number): void {
+  if (!oid || !(pt > 0)) return;
+  const map = readFloorMap();
+  if ((map[oid] ?? 0) >= pt) return;
+  map[oid] = pt;
+  writeFloorMap(map);
+}
+
+export function rollbackBlockedCount(): number {
+  return rollbackBlocked;
+}
+
+export function installLogRollbackGuard(doc: Document): void {
+  const w = doc.defaultView as unknown as Record<string, unknown> | null;
+  if (!w || w["__xxtRollbackHooked"]) return;
+  const P = w["XMLHttpRequest"] as { prototype: Record<string, unknown> } | undefined;
+  const proto = P?.prototype;
+  if (!proto) return;
+  const origOpen = proto["open"] as ((m: string, u: string) => void) | undefined;
+  const origSend = proto["send"] as (() => void) | undefined;
+  if (typeof origOpen !== "function" || typeof origSend !== "function") return;
+  w["__xxtRollbackHooked"] = true;
+
+  proto["open"] = function (this: Record<string, unknown>, m: string, u: string): void {
+    void m;
+    try {
+      this["__xxtUrl2"] = String(u ?? "");
+    } catch {
+      /* ignore */
+    }
+    return origOpen.apply(this, arguments as unknown as [string, string]);
+  };
+
+  proto["send"] = function (this: Record<string, unknown>): void {
+    const self = this;
+    try {
+      const u = String(self["__xxtUrl2"] ?? "");
+      if (/multimedia\/log/.test(u)) {
+        const oid = /objectId=([^&]+)/.exec(u)?.[1] ?? "";
+        const pt = Number(/playingTime=(\d+)/.exec(u)?.[1] ?? 0);
+        const dur = Number(/duration=(\d+)/.exec(u)?.[1] ?? 0);
+        if (oid && dur > 2) {
+          const map = readFloorMap();
+          const floor = map[oid] ?? 0;
+          /** 这节在本机已经刷到过接近完成 → 任何明显更小的上报一律拦下。 */
+          const finishedBefore = floor >= dur - 2;
+          if (finishedBefore && pt < floor - 5) {
+            rollbackBlocked += 1;
+            const body = JSON.stringify({
+              isPassed: true,
+              videoTimeLimit: false,
+              hasJobLimit: false,
+            });
+            /**
+             * 合成一个"成功"响应：页面拿到 `isPassed:true` 会认为这节已过，
+             * 不会再重试上报，服务端那份 1311 也就保住了。
+             */
+            const EvCtor =
+              (doc.defaultView as unknown as { Event?: typeof Event } | null)?.Event ?? Event;
+            setTimeout(() => {
+              try {
+                Object.defineProperty(self, "readyState", { value: 4, configurable: true });
+                Object.defineProperty(self, "status", { value: 200, configurable: true });
+                Object.defineProperty(self, "responseText", { value: body, configurable: true });
+                Object.defineProperty(self, "response", { value: body, configurable: true });
+                const fire = (name: string): void => {
+                  if (typeof self["dispatchEvent"] === "function") {
+                    (self["dispatchEvent"] as (e: Event) => void)(new EvCtor(name));
+                  }
+                };
+                fire("readystatechange");
+                fire("load");
+                fire("loadend");
+              } catch {
+                /* ignore */
+              }
+            }, 20);
+            return;
+          }
+          if (pt > floor) {
+            map[oid] = pt;
+            writeFloorMap(map);
+          }
+        }
       }
     } catch {
       /* ignore */
