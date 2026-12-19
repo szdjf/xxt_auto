@@ -1292,7 +1292,17 @@ export function installVideoProgressBoost(doc: Document, factor: number): boolea
     const advance = Math.max(30, MAX_MEDIA_SPEED * 60); // 默认 60 秒墙钟 × 2x = 120 秒进度
     /** 让 `real = real0 + advance` 那一刻正好报 `dur - 1`：f = (dur-1) / (real0+advance)。 */
     const span = Math.max(30, real0 + advance);
-    const f = Math.max(1.5, (durNow - 1) / span);
+    /**
+     * ⚠️ **倍率必须有上限**（4.3.19 真机踩到）。
+     *
+     * 线性公式在"刚开始播"时会算出很大的 f：`dur=1201, real0=183` ⇒ `f≈10`，
+     * 于是第一次心跳就把 `playingTime` 从 183 跳到 1199（一次跳 1000 秒）。
+     * 服务端对这种跳跃是**不认的**（页头不动），而小幅推进（1010 → 1192）就认。
+     *
+     * 所以夹在 `[1.5, 3]`：最坏也只报 3 倍，等效 6x；一节约 1/3 时间刷完，
+     * 且每跳幅度都在"看起来像正常加速播放"的范围里。
+     */
+    const f = Math.min(3, Math.max(1.5, (durNow - 1) / span));
     p["__xxtBoost"] = f;
     return true;
   }
