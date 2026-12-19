@@ -92,6 +92,8 @@ fun ShuakeScreen(
     onPause: () -> Unit = {},
     onNext: () -> Unit,
     onToggleAuto: (Boolean) -> Unit,
+    /** 隐藏说明小字（2026-12-19）：档位解释等帮助文案跟随设置页总开关一起收起。 */
+    hideHints: Boolean = false,
     /** 随课做题开关（FR-09c）。 */
     onToggleDoWork: (Boolean) -> Unit,
     /** 打开网页让用户自己点课程（抓 enc 用）。 */
@@ -813,7 +815,7 @@ fun ShuakeScreen(
 
             else -> {
                 // 刷课中
-                SpeedPanel(state, onSetSpeed, onPlay, onPause, onNext, onToggleAuto, onToggleDoWork)
+                SpeedPanel(state, onSetSpeed, onPlay, onPause, onNext, onToggleAuto, onToggleDoWork, hideHints)
                 Spacer(Modifier.height(XxtDimens.spaceSm))
                 LazyColumn(
                     modifier = Modifier.weight(1f),
@@ -983,6 +985,7 @@ fun ShuakeScreen(
                         onNext = onNext,
                         onToggleAuto = onToggleAuto,
                         onToggleDoWork = onToggleDoWork,
+                        hideHints = hideHints,
                     )
                     if (state.consoleLastAction != null) {
                         Spacer(Modifier.height(XxtDimens.spaceXs))
@@ -1725,6 +1728,8 @@ private fun SpeedPanel(
     onNext: () -> Unit,
     onToggleAuto: (Boolean) -> Unit,
     onToggleDoWork: (Boolean) -> Unit,
+    /** 2026-12-19：「上报加速」的解释小字跟随「隐藏说明小字」总开关。 */
+    hideHints: Boolean = false,
 ) {
     Column(Modifier.padding(horizontal = XxtDimens.spaceMd)) {
         /**
@@ -1885,7 +1890,12 @@ private fun SpeedPanel(
                                     onSetSpeed(s)
                                 },
                                 shape = XxtDimens.pill,
-                                label = { Text(if (s == 3) "极速" else "${s}x") },
+                                /**
+                                 * 档位名（2026-12-19 改）：原来叫「极速」，但它既不是真跳段、
+                                 * 也不是真倍速 —— 实做的是「把上报的观看进度放大」。
+                                 * 叫「极速」会让人以为是播放更快，所以改成「上报加速」。
+                                 */
+                                label = { Text(if (s == 3) "上报加速" else "${s}x") },
                                 colors = FilterChipDefaults.filterChipColors(
                                     containerColor = Color.Transparent,
                                     labelColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -1906,12 +1916,30 @@ private fun SpeedPanel(
                         // 2026-11-12：实测有效倍速优先（"多少倍速就是多少"）
                         when {
                             state.speed == 3 && state.effRate >= 0.1 -> "实测 %.1fx".format(state.effRate)
-                            state.speed == 3 -> "极速"
+                            state.speed == 3 -> "上报加速中"
                             state.effRate >= 0.1 -> "实测 %.1fx".format(state.effRate)
                             else -> "${state.currentRate}x"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+
+                /**
+                 * **「上报加速」是什么**（2026-12-19 加）。
+                 *
+                 * 用户要求：这档原来叫「极速」，但实际干的事是"把上报给服务端的观看进度
+                 * 放大 2~3 倍"，不是播放更快。所以要在这里说人话讲清楚，并且
+                 * **跟随「隐藏说明小字」总开关一起收起**（hideHints）。
+                 */
+                if (state.speed == 3 && !hideHints) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "播放仍是 2x；真正加速的是「上报给服务端的观看进度」——\n" +
+                            "把它放大到 2~3 倍，服务端按这个进度记账，一节约 1/3 时间。\n" +
+                            "代价是进度曲线不像人手看，偶发漏记；介意就切回 2x。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.xxt.containerMuted,
                     )
                 }
 

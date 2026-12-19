@@ -114,7 +114,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.23";
+export const VERSION = "4.3.24";
 
 /**
  * **图书阅读：兜底的"真读时长"参数**（4.3.18，2026-12-19）。
@@ -510,7 +510,15 @@ try {      const el = document.querySelector<HTMLInputElement>("#enc");      if 
     }
     const rate = Math.min(wanted, MAX_MEDIA_SPEED);
     if (wanted > MAX_MEDIA_SPEED) {
-      reportLog("warn", `「极速」跳段服务端不记任务点（实测无效）→ 已改为 ${MAX_MEDIA_SPEED}x 真实播放`);
+      /**
+       * 2026-12-19 改口径：这一档已经不叫「极速」、也不再是"跳段骗自己"。
+       * 它现在做的是「上报加速」：播放仍 2x，把上报给服务端的观看进度放大 2~3 倍，
+       * 服务端按进度记账（实测能点亮，见 docs 4.3.23）。
+       */
+      reportLog(
+        "info",
+        `上报加速档：播放 ${MAX_MEDIA_SPEED}x + 上报进度放大（服务端按进度记账）`,
+      );
     }
     /**     * **手动换挡要同步更新自锁目标**（2026-11-09 加）。     *     * 否则用户点 2x、而自锁里还是 16x，`playbackRate` 会被     * 静默改写回 16 —— 用户会觉得"点了没反应"。     * ⚠️ 自锁目标钳到媒体层上限（2026-11-12）：极速档 rate=3 时     *    媒体实际只能 2x，守卫目标若是 3 会把 2x 写回 3 造成拉锯。     */    guardTargetRate = Math.min(rate, MAX_MEDIA_SPEED);
     /**     * **用户手动选档 → 暂停自动试探**（2026-11-13 加）。     *     * 自适应本来会在 1x / 2x / 极速 之间自己升降；     * 但用户明确点了某一档时，应该**尊重手动选择**，别过几秒又给改回去。     * 这里让探针冷静 10 轮（约 30 秒），并同步档位索引。     */    noteManualSpeed();    const manualIdx = AUTO_TIERS.indexOf(wanted);    if (manualIdx >= 0) autoTierIdx = manualIdx;
@@ -1548,8 +1556,8 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
           bw["__xxtSeekModeLogged"] = true;
           reportLog(
             "info",
-            `极速档（激进）：进度上报按自适应倍率放大（播放仍 ${MAX_MEDIA_SPEED}x，` +
-              `一节约 60 秒到顶）；服务端按上报进度记账 —— 想稳妥就切回 2x`,
+            `上报加速：播放仍 ${MAX_MEDIA_SPEED}x，把上报进度放大后交给服务端记账` +
+              `（3x 档一节约 30 秒到顶）—— 偶发漏记，想稳妥就切回 2x`,
           );
         }
         if (selectedRate < 3) bw["__xxtSeekModeLogged"] = false;
