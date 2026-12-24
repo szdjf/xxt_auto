@@ -1485,7 +1485,17 @@ export function installVideoProgressBoost(doc: Document, factor: number): boolea
           for (let i = 0; i < buf.length; i++) {
             if (buf.start(i) <= real + 1) end = Math.max(end, buf.end(i));
           }
-          if (end > 3) limit = Math.min(limit, end - 2);
+          /**
+           * **缓冲感知上限改为可调（2026-12-24 23:5x）**。
+           *
+           * 12-23 写死的 `end - 2` 让读数死贴缓冲尾：22:19 实测 `buf=+2s`、`paused` 反复、
+           * 实测倍速掉到 0.6x，一整小时页头 69 没动。12-22 能记账的那版没有这层限制
+           * （上限只有 `capRatio`）。现在默认 `gap=0`（不限制），
+           * 需要时在页面里设 `__xxtBoostBufGap=2` 再把这层加回来做对照。
+           */
+          const gapRaw = (w as Record<string, unknown>)["__xxtBoostBufGap"];
+          const gap = gapRaw === undefined ? 0 : Number(gapRaw) || 0;
+          if (gap > 0 && end > 3) limit = Math.min(limit, end - gap);
         } catch {
           /* 拿不到 buffered 就用时长上限 */
         }
