@@ -28,6 +28,9 @@ import {
   installMediaLogRecorder,
   rollbackBlockedCount,
   setProgressFloor,
+  progressFloorSnapshot,
+  seedProgressFloors,
+  installClockBoost,
   installVideoProgressBoost,
   lastMediaLog,
   MAX_MEDIA_SPEED,
@@ -61,6 +64,9 @@ import type { AnswerPageQuestion } from "./adapters/chaoxing/answer";
 import { parseTypeSummary } from "./core/triage";
 import { buildDetailUrl, classifyDetail, debugScoreFragments, type ModifiableProbe,} from "./adapters/chaoxing/modifiable";
 import { hasBridge, installCommandBridge, registerCommand, report, reportLog, canCall,} from "./platform/bridge";
+// 本地内嵌签到模块（v4.4.0）：零服务器依赖，复用页面登录态，按 otherId 分派 6 种签到。
+import { SignClient, currentUid, currentFid, type SignActivity, type SignSubmitParams } from "./adapters/chaoxing/sign";
+import { installSignPanel, openSignPanelAndList, toggleSignPanel } from "./adapters/chaoxing/signUI";
 
 
 /**
@@ -119,7 +125,7 @@ try {      const params = await probeCourseParams(courseId, clazzId, cpi);      
 /** * **诊断：enc 到底从哪来**（2026-11-06）。 * * 实测：enc 从中间页取到了（e91acb26…），但服务端仍返回「参数验证不通过」。 * * 怀疑：**cpi 是用户级的、enc 是课程级的，我可能都取错了来源**。 * 用户给的真实 URL（进入某门具体课程后）： * ``` * ?courseid=266056900&clazzid=151850451&cpi=414308353&enc=668549ab… * ``` * 而课程列表里的 cpi 对所有课都是 414308353 —— 说明它来自列表页，不带课程信息。 * * 这里做对照实验：把中间页里所有可能的参数位置都打出来。 */
 
 /** 注入脚本版本（跟 App 版本保持一致，日志里能看到）。 */
-export const VERSION = "4.3.32";
+export const VERSION = "4.3.35";
 
 /**
  * **图书阅读：兜底的"真读时长"参数**（4.3.18，2026-12-19）。
@@ -173,7 +179,98 @@ const __xxtWin = window as unknown as Record<string, unknown>;
 const __xxtFirst = !__xxtWin["__xxtBooted"];
 if (__xxtFirst) {
   __xxtWin["__xxtBooted"] = true;
+  /**
+   * **宿主回灌「进度底」**（2026-12-21 加）。
+   *
+   * Android 侧 `ShuakeProgressStore` 每次进入章节前把 `{"<objectId>": 已播秒数}`
+   * 挂到 `window.__xxtFloorSeed`。页面重建（学习通换章会重建视频 iframe）后
+   * `localStorage` 有时是干净的一份，没有这份回灌，第一跳 `playingTime≈5`
+   * 就会把服务端的满进度盖掉。
+   */
+  try {
+    const seed = __xxtWin["__xxtFloorSeed"] as Record<string, number> | undefined;
+    if (seed && typeof seed === "object") {
+      const n = seedProgressFloors(seed);
+      if (n > 0) reportLog("info", `已回灌 ${n} 节的进度底（防回退）`);
+    }
+  } catch {
+    /* ignore */
+  }
   installCommandBridge();
+
+  // ── 本地内嵌签到（v4.4.0） ──────────────────────────────────────
+  // 面板默认不显示，由命令打开；命令通道和 UI 两条路都能用。
+  try {
+    installSignPanel();
+  } catch (e) {
+    reportLog("warn", `[sign] 面板安装失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+  /** 打开/关闭签到面板。 */
+  registerCommand("signPanel", () => {
+    toggleSignPanel();
+    reportLog("info", "[sign] 签到面板已切换");
+  });
+  /** 打开面板并列出所有进行中的签到。 */
+  registerCommand("signList", () => {
+    void openSignPanelAndList().then(() => {
+      report({ kind: "log", level: "info", msg: "[sign] 签到列表已刷新" });
+    });
+  });
+  /** 直接签一个活动（不经 UI）——供宿主自动化调用。 */
+  registerCommand("signDo", async (arg) => {
+    const a = (arg ?? {}) as {
+      activeId?: string;
+      courseId?: string;
+      classId?: string;
+      type?: SignActivity["type"];
+      name?: string;
+      latitude?: string;
+      longitude?: string;
+      address?: string;
+      enc?: string;
+      signCode?: string;
+      objectId?: string;
+    };
+    if (!a.activeId) {
+      report({ kind: "error", msg: "[sign] 缺 activeId" });
+      return;
+    }
+    const act: SignActivity = {
+      activeId: a.activeId,
+      courseId: a.courseId ?? "",
+      classId: a.classId ?? "",
+      name: a.name ?? "签到",
+      type: a.type ?? "general",
+      startTime: 0,
+      endTime: 0,
+      otherId: -1,
+      ifphoto: 0,
+      activeSort: 0,
+    };
+    const params: SignSubmitParams = {
+      name: a.name,
+      latitude: a.latitude,
+      longitude: a.longitude,
+      address: a.address,
+      enc: a.enc,
+      signCode: a.signCode,
+      objectId: a.objectId,
+    };
+    const trace: string[] = [];
+    const res = await new SignClient().sign(act, params, trace);
+    report({ kind: "log", level: res.ok ? "info" : "warn", msg: `[sign] ${res.message}` });
+    report({ kind: "signResult", ok: res.ok, raw: res.raw, message: res.message, trace });
+  });
+  /** 诊断：读当前登录态 uid/fid（vc3 读不到，属正常）。 */
+  registerCommand("signWhoami", async () => {
+    const name = await new SignClient().whoami();
+    report({
+      kind: "log",
+      level: "info",
+      msg: `[sign] uid=${currentUid() || "(无)"} fid=${currentFid()} 姓名=${name || "(未取到)"}`,
+    });
+  });
+  reportLog("info", "[sign] 本地签到模块已就绪（命令：signPanel/signList/signDo/signWhoami）");
 }
   /**   * 详情页 → 答题页 的跳转。   *   * ⚠️ **不能用页面自己的 `jump()`**：它调 `processOpenUrl(url, "", 1)`，   *    那是**学习通 App 客户端**的桥，WebView 里没有 → 点了没反应（实测踩过）。   *   * ⚠️ **也不能读 DOM 拿参数**：详情页的隐藏字段**只有 `vx` 和 `courseId` 两个**，   *    `enc` / `workId` / `classId` / `cpi` / `workAnswerId` 全都**写在 `jump()` 的源码里**   *    （服务端渲染进 JS 的）。所以只能**解析 jump() 的源码文本**。   *   * 实测 jump() 原文：   *   function jump(){     var url = location.origin + _CP_ + '/work/phone/doHomeWork?courseId=266056900     &workId=57277457&cpi=414308353&workAnswerId=56873372&classId=151850451     &oldWorkId=&mooc=1&msgId=0&source=0&checkIntegrity=true&enc=96da47a0e7d6124eb25ea00282e42b0e'     + '&' + ios_focus_problem;     processOpenUrl(url, "", 1);   }   */  function jumpToAnswerPage(): boolean {    const w = window as unknown as {      jump?: () => void;      _CP_?: string;      ios_focus_problem?: string;    };    if (typeof w.jump !== "function") {      report({ kind: "error", msg: "当前页没有 jump()，不是作业详情页" });      return false;    }    // 从 jump() 源码里抠出完整的 doHomeWork 路径
   const src = w.jump.toString();    const m = /\/work\/phone\/doHomeWork\?[^'"]+/.exec(src);    if (!m) {      report({ kind: "error", msg: "jump() 里找不到 doHomeWork 路径" });      return false;    }    const path = m[0];    const tail = w.ios_focus_problem ?? "";    const url = location.origin + (w._CP_ ?? "/mooc-ans") + path + "&" + tail;    reportLog("info", "详情页 → 答题页（从 jump() 源码取参数）");    location.href = url;    return true;  }  registerCommand("jumpToAnswer", () => {    jumpToAnswerPage();  });
@@ -614,6 +711,27 @@ try {      const el = document.querySelector<HTMLInputElement>("#enc");      if 
 * `window.__xxtNetLog`，宿主用 `shuakeDumpNet` 取出来。  
 *  
 * ⚠️ 只记录**不阻断**：页面该怎么跑还怎么跑。   */
+  /**
+   * **取本机「进度底」快照**（2026-12-21 加）。
+   *
+   * 宿主（Android `ShuakeProgressStore`）定时调用并落盘，
+   * 这样 WebView 清缓存、学习通换域、App 重装都不会把防线弄丢。
+   */
+  registerCommand("shuakeFloors", () => {
+    report({ kind: "shuakeFloors", floors: progressFloorSnapshot() });
+  });
+  /**
+   * **宿主回灌「进度底」**（2026-12-21 加）。
+   *
+   * 参数：`{ floors: { "<objectId>": 已播秒数 } }`。
+   * 只抬不降，回到 `n` 表示实际抬升了几条。
+   */
+  registerCommand("shuakeSeedFloors", (arg) => {
+    const a = (arg ?? {}) as { floors?: Record<string, number> };
+    const n = seedProgressFloors(a.floors ?? {});
+    reportLog("info", `回灌进度底 ${n} 条（防「重新打开一节被 0 覆盖」）`);
+    report({ kind: "shuakeSeedFloors", n });
+  });
   registerCommand("shuakeHookNet", () => {    interface NetRec {      t: number;      method: string;      url: string;      body: string;      status?: number;      len?: string;      head?: string;    }    const w = window as unknown as Record<string, unknown> & {      __xxtNetLog?: NetRec[];      __xxtNetHooked?: boolean;    };    if (w.__xxtNetHooked) {      reportLog("info", "网络钩子已在（不重复安装）");      return;    }    w.__xxtNetLog = [];    w.__xxtNetHooked = true;    const push = (r: NetRec) => {      const log = w.__xxtNetLog!;      log.push(r);      if (log.length > 200) log.shift();    };
     /** 只留和"章节/验证码/任务"相关的，避免把统计脚本全记进来。 */
     const interesting = (u: string) =>      /studentstudy|studentcourse|verifycode|verif|chapter|teacherAjax|getTeacher/i.test(u);    const XO = XMLHttpRequest.prototype.open;    const XS = XMLHttpRequest.prototype.send;    const urlMap = new WeakMap<XMLHttpRequest, { method: string; url: string }>();    XMLHttpRequest.prototype.open = function (      this: XMLHttpRequest,      method: string,      url: string,      ...rest: unknown[]    ) {      urlMap.set(this, { method, url: String(url) });      return XO.apply(this, [method, url, ...rest] as never);    } as typeof XMLHttpRequest.prototype.open;    XMLHttpRequest.prototype.send = function (this: XMLHttpRequest, body?: unknown) {      const meta = urlMap.get(this);      if (meta && interesting(meta.url)) {        const rec: NetRec = {          t: Date.now(),          method: meta.method,          url: meta.url,          body: typeof body === "string" ? body.slice(0, 800) : "(非字符串)",        };        push(rec);        this.addEventListener("load", () => {          rec.status = this.status;          try {            const txt = this.responseText || "";            rec.len = `${txt.length}B`;            rec.head = txt.slice(0, 200);          } catch {            /* 二进制响应读不了，忽略 */
@@ -731,6 +849,8 @@ pendingCollect.value = loadPending();  // ── 自动刷课的推进循环（2
    * 真机表现就是"自动刷课看着在跑，但倍速始终 1x、卡住没人救"。
    * 现在统一用 `autoOn` 表示"用户开着自动刷课"，守卫只看它。
    */
+  /** 本注入上下文的身份令牌（见 autoTick 的跨上下文单例守卫）。 */
+  const AUTO_OWNER = Math.random().toString(36).slice(2);
   let autoOn = false;  let autoRate = DEFAULT_SPEED;
   /**
    * **用户最后选的档位**（4.3.19 加）。
@@ -766,6 +886,8 @@ let selectedRate = (() => {
 })();
   /** 切节前"等上报落地"的轮数（4.3.21，每节重置）。 */
   let logWaitTicks = 0;
+  /** 到过片尾的"视频签名"（用 duration 近似）。见 done 的 sticky 注释。 */
+  let endedDur = 0;
   let autoNextClickedAt = 0;
   /**
    * FR-09c 随课做题开关（宿主下发，存 sessionStorage 跨页面导航保留）。
@@ -781,6 +903,16 @@ let selectedRate = (() => {
 * 定时器的节流）；前台时页面 setInterval 也在跑。2 秒最小间隔守卫  
 * 保证两路驱动谁先到谁跑、不会一轮跑两次（极速档 seek 不会翻倍）。   */
   let lastAutoTickAt = 0;
+  /**
+   * **卡在放大上限的时刻**（2026-12-21 加，治「一节卡住十几分钟」）。
+   *
+   * 真机实测：读数到 92% 后，视频 `readyState` 掉到 1（拿不到数据流），
+   * `paused=false` 但进度不动；页面不会 `ended`、也不会自己切节，
+   * 只能干等心跳判过 —— 一节能耗十几分钟（84→86 花了一个多小时）。
+   */
+  let capStallSinceAt = 0;
+  /** 上一次读到的「到顶」进度值（用来判「读数不再变化」）。 */
+  let capLastT = -1;
   /**  
 * **卡顿自救：连续几轮"在播但进度不动"就轻推一下**（2026-12-16 加）。  
 *  
@@ -1036,7 +1168,7 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 * 0.97~1.00 之间抖（采样间隔 3s、浏览器有时掉帧），几乎不可能连续    
 * 3 轮都 ≥1.0 ⇒ 永远不升档。放低到 0.9 只影响"稳定在 1x"这一档，    
 * 2x/极速档的门限（1.6 / 2.0）不动，仍然能挡住真跑不动的机器。     */
-    const expectMin = curTier === 3 ? 2.0 : curTier === 2 ? 1.6 : 0.9;    if (st.playing && eff >= expectMin) {      autoGoodStreak++;      if (autoGoodStreak >= 3 && autoTierIdx < AUTO_PROBE_MAX_IDX && !(seekBlockedEver && AUTO_TIERS[autoTierIdx + 1] === 3)) {        autoTierIdx++;        autoCooldown = 5;        autoGoodStreak = 0;        const nt = AUTO_TIERS[autoTierIdx] ?? 2;        reportLog(          "info",          `[autoProbe] 运行顺畅（eff=${eff.toFixed(2)}）→ 升档到 ${nt === 3 ? "极速" : nt + "x"}`,        );        return nt;      }    } else {      autoGoodStreak = 0;    }    return curTier;  }  /**
+    const expectMin = curTier === 3 ? 2.0 : curTier === 2 ? 1.6 : 0.9;    if (st.playing && eff >= expectMin) {      autoGoodStreak++;      if (autoGoodStreak >= 3 && autoTierIdx < AUTO_PROBE_MAX_IDX && (AUTO_TIERS[autoTierIdx + 1] ?? 0) <= selectedRate && !(seekBlockedEver && AUTO_TIERS[autoTierIdx + 1] === 3)) {        autoTierIdx++;        autoCooldown = 5;        autoGoodStreak = 0;        const nt = AUTO_TIERS[autoTierIdx] ?? 2;        reportLog(          "info",          `[autoProbe] 运行顺畅（eff=${eff.toFixed(2)}）→ 升档到 ${nt === 3 ? "极速" : nt + "x"}`,        );        return nt;      }    } else {      autoGoodStreak = 0;    }    return curTier;  }  /**
    * **去本章第 2 张卡（`num=1`）里找章节测验的真实地址**（2026-12-17 加）。
    *
    * ## 为什么必须这么绕
@@ -1497,6 +1629,18 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 
   function autoTick(): void {
     /**
+     * **跨注入上下文单例守卫**（2026-12-23 修）。
+     *
+     * 真机 logcat 实测：`AUTO_INTERVAL_MS=1200`，但 1 秒内打出 8 条 autoTick
+     * （相距 6ms 两条），说明**同一个 window 上挂着 8 个注入上下文的 interval 都在跑**。
+     * `startAuto` 里的 `clearInterval(autoTimer)` 只清得掉本上下文的 timer，
+     * 旧上下文的 interval 仍活着 → 每 tick 全遍历 DOM/改倍速/装守卫 → CPU 打满 →
+     * 视频 `readyState` 1↔4 抖、实测速度只剩 0.6x（正常应 2x）。
+     *
+     * 现在：只有**最近一次 startAuto 的上下文**能干活，其余一律直接 return。
+     */
+    if ((window as unknown as Record<string, unknown>)["__xxtAutoOwner"] !== AUTO_OWNER) return;
+    /**
      * **答题页/测验页不参与刷课推进**（2026-12-17 修，真机实测踩到）。
      *
      * 章节测验打开后，页面里没有 video → `sectionDone` 立刻为真 → 走到
@@ -1528,14 +1672,31 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
       installPauseGuard();
       /** 4.3.21：记录每次 /multimedia/log 的 (playingTime, duration, isPassed)。 */
       try {
-        installMediaLogRecorder(document);
-        /** 4.3.28：拦住「进度回退」上报（治「越刷越少」）。 */
-        installLogRollbackGuard(document);
+        /**
+         * ⚠️ **必须给每个同源 iframe 都挂**（2026-12-23 16:3x 修「lastMediaLog 永远 0/0」）。
+         *
+         * 心跳 XHR 是**视频 iframe 自己的 window** 发的；只挂顶层 document 的话
+         * `__xxtMediaLog` 永远不被赋值 → `lastMediaLog()` 恒 null → App 一直
+         * 「等进度上报落地（0/0）」，播完 30 轮也不切节。
+         */
+        for (const d of allDocsForDiag(document)) {
+          /** 顺序要紧：先 rollback（内层），再 recorder（最外层）—— 被拦掉的 send 也要能被记到。 */
+          installLogRollbackGuard(d);
+          installMediaLogRecorder(d);
+        }
       } catch {
         /* ignore */
       }
       /** 守卫目标必须钳到媒体层上限 —— 否则极速档(rate=3)时守卫会把 2x 写回 3 造成拉锯。 */
-      installRateGuard(Math.min(autoRate, MAX_MEDIA_SPEED), autoRate >= 3);      st = setSpeed(document, autoRate);
+      /**
+       * **上报加速档锁死播放 2x**（2026-12-21，用户口径）。
+       *
+       * 自适应探针遇到"实测偏慢"会把档位降到 1x，于是加速档实际只剩 2x
+       * （1x 播放 + extra 1）—— 真机日志反复出现 `rate=1 want=2 tier=2` 就是这个。
+       * 这条路加速靠"上报放大"，不该靠播放倍率，所以播放倍率固定在 2x（媒体层上限）。
+       */
+      const playRate = selectedRate >= 3 ? MAX_MEDIA_SPEED : Math.min(autoRate, MAX_MEDIA_SPEED);
+      installRateGuard(playRate, playRate >= 3);      st = setSpeed(document, playRate);
       /**
        * **4.3.19：两档并行 —— 极速（激进：跳进度）/ 1x·2x（保守：真实播放）**。
        *
@@ -1572,8 +1733,219 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
          * `installVideoProgressBoost(…, 1)` 会把算好的倍率又重置成 1 ——
          * 真机表现就是 `wrapped=true` 但 `boost=1`、进度始终 +9/4s（纯 2x）。
          */
-        installVideoProgressBoost(document, selectedRate >= 3 ? 3 : 1);
+        /**
+         * **2026-12-20 安全档：关闭上报放大。**
+         *
+         * 用户要求「先稳一点把课和作业完成，别玩花里胡哨的」。
+         * 昨晚的教训很直接：上报加速（等效 3x）+ 1 分钟切一节 ⇒ 学习通
+         * 判成脚本，弹验证码、进反爬，进度从 16 被冲回 4。
+         *
+         * 现在固定传 1（不装 boost）：播放就是真实 2x，上报值 == 真实进度，
+         * 每一跳增量都在"正常加速播放"范围内，服务端不会质疑。
+         * 代价是一节 20 分钟的视频要跑 10 分钟 —— 慢，但刷一个算一个。
+         */
+        /**
+         * **2026-12-21：重新开启「上报放大」，只挂在 1x/2x 档**（网页实测已复现）。
+         *
+         * 实测（2026-12-21 11:xx，无头 CDP，2x 真播 + 读取值线性爬升）：
+         * - 2.1 节 playingTime 240→356→476→597→717→837→958，`isPassed=true`，服务端节点变 `icon_yiwanc`；
+         * - 3.1 节 0→359→720，`isPassed=true`，页头 67/109 → 68/109（服务端记账为证）。
+         *
+         * 所以 2x 档传 3（额外 +1.0 秒/秒 ⇒ 等效 3x）；1x 档仍传 1 保持保守。
+         * 3x「极速档」继续走 seek 路径，**不叠加放大** —— 两条路一起用会双重加速，
+         * 且 seek 的 `isdrag` 会被服务端判成拖动、不记账（4.3.20 实测）。
+         */
+        /**
+         * **停刷兜底**（2026-12-21 加，真机实测）。
+         *
+         * 现象：某节播到 92%（放大上限）时被页面自己 `pause()`，
+         * 而 `readSpeed` 只统计**未完成模块**里的 video ⇒ `videoCount=0` ⇒
+         * 下面的暂停自愈全部跳过 ⇒ 整条刷课停住（真机 20:30 卡在选章节页）。
+         *
+         * 这里补一条：只要当前是 `knowledge/cards` 页、且确实存在暂停的 video，
+         * 不管它被判定成完成还是未完成，都拉起来继续播（真播，不加别的花样）。
+         */
+        try {
+          if (/knowledge\/cards/i.test(location.href)) {
+            const docs: Document[] = [];
+            (function walkDoc(d: Document, dep: number): void {
+              if (dep > 4) return;
+              docs.push(d);
+              let frames: HTMLIFrameElement[] = [];
+              try {
+                frames = Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[];
+              } catch {
+                return;
+              }
+              for (const f of frames) {
+                try {
+                  const inner = f.contentDocument;
+                  if (inner) walkDoc(inner, dep + 1);
+                } catch {
+                  /* 跨域 */
+                }
+              }
+            })(document, 0);
+            for (const d of docs) {
+              for (const v of Array.from(d.querySelectorAll("video")) as HTMLVideoElement[]) {
+                if (v.paused && v.readyState >= 2) {
+                  v.muted = true;
+                  void v.play().catch(() => {});
+                }
+              }
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+        /**
+         * **2026-12-21 用户口径**：三个按钮各司其职 ——
+         * `1x` 就是 1x、`2x` 就是真实 2x，**只有「上报加速」才突破 2x**。
+         * 之前写成 `>=2`，等于 2x 档也偷偷放大了（实测 3.0x），与按钮语义不符。
+         */
+        /**
+         * **卡节自救**（2026-12-21 加）：读数已到 92% 上限、却 `readyState<=1`
+         * （数据流断了）连续 90 秒 → 直接把真实进度推到片尾前 2 秒，
+         * 让它自然 `ended`、页面自己切下一节（92% 的心跳此时多半已经判过了）。
+         */
+        try {
+          const docs2: Document[] = [];
+          (function walkD2(d: Document, dep: number): void {
+            if (dep > 4) return;
+            docs2.push(d);
+            try {
+              for (const f of Array.from(d.querySelectorAll("iframe")) as HTMLIFrameElement[]) {
+                const inner = f.contentDocument;
+                if (inner) walkD2(inner, dep + 1);
+              }
+            } catch {
+              /* 跨域 */
+            }
+          })(document, 0);
+          let pick: HTMLVideoElement | null = null;
+          for (const d of docs2) {
+            for (const v of Array.from(d.querySelectorAll("video")) as HTMLVideoElement[]) {
+              if (v.duration > 2) {
+                pick = v;
+                break;
+              }
+            }
+            if (pick) break;
+          }
+          /**
+           * **2026-12-22：不再要求"未暂停"**。
+           * 真机白天现象：跑过 2.3/2.4/2.5/2.7/3.2/3.3 但页头一直是 71 —— 没入账。
+           * 原因是"播到 90%+ 后 ended/paused → 直接切下一节"，没触发记账心跳。
+           * 现在只要到 90% 且停下（缓冲/暂停/结束）超 30 秒，就重载本页触发初始化心跳。
+           */
+          if (pick && pick.duration > 2 && pick.currentTime >= pick.duration * 0.9) {
+            /**
+             * **2026-12-22：判定改成「读数到顶后 15 秒不再变化」**。
+             *
+             * 旧条件要求 `paused/ended/readyState<=1`。但放大上限是 `0.92×duration`，
+             * 到顶后播放器仍在正常播放（readyState 4、paused=false），条件永远不成立
+             * → 重载记账一次都没触发过（真机日志 `重新加载本页` 计数一直是 0）。
+             * 现在只看「读数卡在 ≥90% 不动」，到点就重载，触发那一次初始化心跳。
+             */
+            const atNow = Math.round(pick.currentTime);
+            if (capLastT !== atNow) {
+              capLastT = atNow;
+              capStallSinceAt = Date.now();
+            } else if (false && Date.now() - capStallSinceAt > 75_000) {
+              {
+                capStallSinceAt = Date.now();
+                const dur = pick.duration;
+                const at = Math.round(pick.currentTime);
+                /**
+                 * **2026-12-21 改：重载入账，而不是跳到片尾。**
+                 *
+                 * 服务端判"这节过没过"看心跳；跑到 92% 上限后页面既不 `ended`、
+                 * 也不再发心跳，只能靠**重新加载**触发一次"初始化心跳" ——
+                 * 它会带着服务端已存的 `lastTime`（≈92%）回去，服务端直接判 PASS。
+                 * 实测这是唯一稳定的入账路径（2.6 节就是这么记上的）。
+                 */
+                const w0 = document.defaultView as unknown as Record<string, unknown> | null;
+                const key = "__xxtReloadAt";
+                const lastAt = Number(w0?.[key] ?? 0) || 0;
+                if (Date.now() - lastAt > 120_000) {
+                  if (w0) w0[key] = Date.now();
+                  reportLog("info", `本节 ${at}/${Math.round(dur)}s 已到顶，重载本页触发记账心跳`);
+                  try {
+                    location.reload();
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+            }
+          } else {
+            capStallSinceAt = 0;
+            capLastT = -1;
+          }
+        } catch {
+          /* ignore */
+        }
+        /**
+         * **诊断开关**（2026-12-22 临时加）：`localStorage.xxt_disable_patches === "1"` 时
+         * 不装 boost、不 patch 时钟，用来做「裸页面 vs 注入后」的对照实验，查心跳为什么消失。
+         */
+        let patchesOn = true;
+        try {
+          patchesOn = localStorage.getItem("xxt_disable_patches") !== "1";
+        } catch {
+          patchesOn = true;
+        }
+        installVideoProgressBoost(document, patchesOn && selectedRate >= 3 ? 3 : 1);
+        /**
+         * **上报加速档 = 页面时钟 3 倍速**（2026-12-22 实测：心跳 pt 942、页头 74→75）。
+         * 只有在「上报加速」档才 patch，1x/2x 保持页面的真实时间。
+         */
+        /**
+         * **时钟 patch 已停用**（2026-12-23）：实测 `Date.now` 确实被放大 8 倍
+         * （真实 5s → 页面 40s），但心跳 `playingTime` **就等于 `currentTime`**
+         * （601|602、714|714），根本不吃这口时钟；反而给 videojs 内部计时添乱。
+         * 加速只保留「缓冲感知的进度放大」一条。
+         */
+        /**
+         * **2026-12-24 22:xx：恢复「上报加速」档的时钟加速**（12-23 为稳 2x 停用，导致 3x 档名存实亡）。
+         *
+         * 12-22 实测：时钟 patch 3x~4x 让页面墙钟累计器按倍数涨（pt 119→239→…→954），
+         * 页头 73→75→76 记账。12-23 把这里传 1（停用）后，「上报加速」档 = 纯 2x 真播，
+         * 既没时钟也没 boost → 一节都记不上（12-24 晚 2.4 节 pt=1254 isPassed=false）。
+         * 现在只在「上报加速」档（selectedRate>=3）开 3 倍时钟，1x/2x 保持真实时间。
+         */
+        installClockBoost(document, patchesOn && selectedRate >= 3 ? 3 : 1);
         const bw = window as unknown as Record<string, unknown>;
+        /** 真机排查：boost 每一步的计数，变化时打一条日志（桌面端不装也可以照打）。 */
+        try {
+          const dg = bw["__xxtBoostDiag"];
+          const ds = dg ? JSON.stringify(dg) : "";
+          if (ds && bw["__xxtBoostDiagShown"] !== ds) {
+            bw["__xxtBoostDiagShown"] = ds;
+            reportLog("debug", `[boostDiag] ${ds}`);
+          }
+        } catch {
+          /* ignore */
+        }
+        /**
+         * 把「服务端已确认记账」这件事写进页面：boost 的读数上限据此从 80% 放开到片尾。
+         */
+        try {
+          const ml = lastMediaLog(document);
+          if (ml && ml.passed) {
+            for (const d of Array.from(document.querySelectorAll("iframe")) as HTMLIFrameElement[]) {
+              try {
+                const w0 = d.contentDocument?.defaultView as unknown as Record<string, unknown> | null;
+                if (w0) w0["__xxtCreditSeen"] = true;
+              } catch {
+                /* 跨域 */
+              }
+            }
+            (window as unknown as Record<string, unknown>)["__xxtCreditSeen"] = true;
+          }
+        } catch {
+          /* ignore */
+        }
         const blockedN = rollbackBlockedCount();
         if (blockedN > 0 && bw["__xxtRollbackLogged"] !== blockedN) {
           bw["__xxtRollbackLogged"] = blockedN;
@@ -1595,7 +1967,12 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
       {
         const tNow = st.currentTime;
         /** 极速档(rate>=3)每轮都在 seek，进度"停住"是缓冲不是卡死，轻推只会再触发一次 seek 加重缓冲。 */
-        if (autoRate < 3 && st.playing && st.videoCount > 0 && tNow === stallTickT) {
+        /**
+         * ⚠️ **2026-12-23 关闭**：实测「进度不动 → 推 0.4 秒」会触发 seek → 重新缓冲 →
+         * 更不动，每 3 轮一次机械循环（真机 cur 40 秒只涨 29 秒，rs 在 1/4 之间抖）。
+         * 越救越卡。改成**只在用户真的看到播放器卡死时**才用（默认关）。
+         */
+        if (false && autoRate < 3 && st.playing && st.videoCount > 0 && tNow === stallTickT) {
           stallTicks += 1;
           if (stallTicks >= 3) {
             stallTicks = 0;
@@ -1686,6 +2063,8 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
     let docBlocked = false;
     /** 这一节是否已完成（视频播完 / 文档读完），统一走下面的切节逻辑。 */
     let sectionDone = false;
+  /** 任务卡是否已渲染（见文档分支里的死循环注释）。切节前用它做总闸。 */
+  let hasTaskCardsNow = true;
     /**
      * 4.3.18：本节任务点**已被服务端回执确认为完成**（readv2 `status:true`）。
      *
@@ -1928,6 +2307,11 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
        * 等于"跳了 4 下就换台"，服务端当然没记。现在等 30 轮（90 秒），
        * 覆盖 1800 秒以内的一节；到顶后页面自己会发 pt=duration 的心跳。
        */
+      /**
+       * ⚠️ 2026-12-23 15:5x **撤销 atEnd 旁路**：一到片尾就立刻切走 → 最后一拍心跳
+       * （pt=duration，服务端靠它判完成）根本来不及发 → 15:00-15:55 推进 7 节、
+       * 页头 70/109 一节都没涨。必须等 `reported`（或 30 轮兜底）再切。
+       */
       if (st.videoCount > 0 && !reported && logWaitTicks < 30) {
         logWaitTicks += 1;
         sectionDone = false;
@@ -1966,7 +2350,33 @@ Object.defineProperty(proto, "playbackRate", {        configurable: true,       
 * 日志能直接告诉我们页面到底是什么样子。       */
       if (Date.now() - lastNoVideoDiagAt > 30_000) {        lastNoVideoDiagAt = Date.now();        const path = location.pathname;        const iframes = document.querySelectorAll("iframe").length;        const ananas = document.querySelectorAll("[class*=ananas],#ananas").length;        reportLog(          "warn",          `[noVideo] 检测不到 video：path=${path} iframes=${iframes} ` +            `ananas节点=${ananas} bodyLen=${document.body?.innerHTML.length ?? 0} ` +            `readyState=${document.readyState}`,        );      }      // 文档类：渐进下滚（等价于人工一屏一屏往下读，任务点要求从头滑到尾）
 // 图片 PDF 阅读器的内容在跨域隔离帧里，注入 JS 读不到/滚不动 → 标记给主机层滑动
-      if (!docFinished(document) && hasCrossOriginFrame(document)) {        docBlocked = true;        action = "跨域文档：主机滑动";      }      if (docFinished(document)) {        // 阅读器自己走完阅读流程、上报成功后加的 `.ans-job-finished` 标记
+      /**
+       * ⚠️⚠️ **任务卡还没渲染时绝不能判完成**（2026-12-23 修，真机 71 次切章死循环）。
+       *
+       * 现场：宿主切下一章后，新页面的任务卡 DOM 还没渲染出来 —— 此时
+       * `videoCount=0` → `isDocument=true` → `docFinished()` 因为"没有未完成模块"
+       * 直接返回 true → `sectionDone` → 再上报切章 → 新页面又没渲染……
+       * 3 秒一轮，`cur` 永远归零，页头永远不动。
+       *
+       * 现在：页面里连任务卡容器都没有，就只等，不判完成。
+       */
+      /**
+       * 只认**真正的任务卡元素**。`#prevNextNode` 之类的导航骨架切章后一直在，
+       * 带上它闸就形同虚设（实测还是 3 秒一轮切章）。
+       */
+      hasTaskCardsNow =
+        document.querySelectorAll(".ans-attach-ct, .ans-job-icon, .ans-job-finished, .videoContainer").length > 0;
+      if (!hasTaskCardsNow) {
+        action = "等任务卡渲染";
+      } else if (!docFinished(document) && hasCrossOriginFrame(document)) {        docBlocked = true;        action = "跨域文档：主机滑动";      }      /**
+       * ⚠️⚠️ **有视频卡却没 video → 是在加载中，不是"文档读完"**（2026-12-23 修死循环）。
+       *
+       * 真机：切章后 1~3 秒内 `videoCount=0`，但 `.videoContainer` / `.ans-job-icon` 已在
+       * → `docFinished()` 因"没有未完成模块"返回 true → 判完成 → 再切章 → 3 秒一轮，
+       * 一轮切了 70+ 次，`cur` 永远归零。这里把它挡成"等加载"。
+       */
+      const hasVideoCard = document.querySelectorAll(".videoContainer, .ans-job-icon").length > 0;
+      if (hasVideoCard && st.videoCount === 0) {        action = "等视频加载";      } else if (docFinished(document)) {        // 阅读器自己走完阅读流程、上报成功后加的 `.ans-job-finished` 标记
 sectionDone = true;        action = "文档已完成";
       } else if (scrollDocument(document)) {        action = "下滚文档";        docBottomSince = 0;      } else if (docBottomReached(document)) {        /**        
 * 滚到底了：翻页式阅读器先试「下一页」；        
@@ -1975,7 +2385,26 @@ sectionDone = true;        action = "文档已完成";
 * **用 setSpeed 返回的进度判"播完"**（2026-11-08 修）。      
 * `st.currentTime` / `st.duration` 来自 iframe 内的真 video，      
 * 不再依赖顶层 `document.querySelector("video")`。       */
-      const done =        st.duration > 0 && st.currentTime >= st.duration - 2;      if (done) {        /**         * **视频播完 ≠ 整章完成**（2026-12-16 加）。         * 同章还可能挂着别的任务点（文档 / 第二个视频）。         * 旧代码 done 就直接 sectionDone → 宿主切下一章，剩下的任务点全被跳过。         * 现在要等 docFinished()（所有可自动完成任务点都带 .ans-job-finished）         * 为真才切；等的时候下一轮视频模块会被 videos() 过滤掉 → 自动转文档/下一个视频分支。         */        if (docFinished(document)) {          sectionDone = true;        } else {          if (videoDoneSince === 0) videoDoneSince = Date.now();          if (Date.now() - videoDoneSince < SECTION_REPORT_WAIT_MS) {            action = "视频播完，等同章其它任务点";          } else {            sectionDone = true;          }        }      } else {        videoDoneSince = 0;        if (!st.playing) {          // 没播 → 播它
+      /**
+       * ⚠️ 2026-12-23 回滚：这里曾用 `docFinished()` 判"绿了就算完成"，
+       * 但新页面**还没渲染出容器时 docFinished 走兜底也返回 true** → 6 分钟切 16 章。
+       * 回到只用读数判完成（这版 12:24~13:00 实测记账 +1、切章 1 次）。
+       */
+      /**
+       * **到过片尾就记住（sticky）**（2026-12-23 15:5x）。
+       *
+       * 页面播完会自己从 0 重播 —— `cur >= dur-2` 只在播完那一瞬成立。
+       * 不记住的话，等上报落地那 30 轮里一重播，`done` 就翻回 false，永远错过切节。
+       * 用 duration 当视频签名（换节后 duration 变 → 自动失效）。
+       */
+      /**
+       * ⚠️ 2026-12-23 18:1x：**片尾窗口放宽到 5 秒**。
+       * 2x 下 autoTick 每 1.2 秒走 2.4 秒，「dur-2」只有 2 秒宽 → 有一半概率整格跳过
+       * （18:11 那趟就没踩到 1173，`endedDur` 没设上，片尾后照旧重播不切）。
+       */
+      const nearEnd = st.duration > 0 && st.currentTime >= st.duration - 5;
+      if (nearEnd) endedDur = Math.round(st.duration);
+      const done = (endedDur > 0 && Math.abs(endedDur - Math.round(st.duration)) < 1) || nearEnd;      if (done) {        /**         * **视频播完 ≠ 整章完成**（2026-12-16 加）。         * 同章还可能挂着别的任务点（文档 / 第二个视频）。         * 旧代码 done 就直接 sectionDone → 宿主切下一章，剩下的任务点全被跳过。         * 现在要等 docFinished()（所有可自动完成任务点都带 .ans-job-finished）         * 为真才切；等的时候下一轮视频模块会被 videos() 过滤掉 → 自动转文档/下一个视频分支。         */        if (docFinished(document)) {          sectionDone = true;        } else {          if (videoDoneSince === 0) videoDoneSince = Date.now();          if (Date.now() - videoDoneSince < SECTION_REPORT_WAIT_MS) {            action = "视频播完，等同章其它任务点";          } else {            sectionDone = true;          }        }      } else {        videoDoneSince = 0;        if (!st.playing) {          // 没播 → 播它
           if (ensurePlaying(document)) action = "已恢复播放";        }      }    }
     /**
      * FR-09c 随课做题（R27 §3.2）：本节视频/文档都过、但还有**未完成的章节测验**时，
@@ -2032,7 +2461,63 @@ sectionDone = true;        action = "文档已完成";
         }
       }
     }
-    if (sectionDone) {      // 这一节完成了 → 点下一节（**同一节 8 秒内不重复点**，避免连点）
+    /** 任务卡没渲染 → 一律不切节（否则 3 秒一轮的空转切章死循环）。 */
+    if (!hasTaskCardsNow) sectionDone = false;
+    /**
+     * 还有视频卡却没 video（iframe 加载中）→ 也不能切。
+     * `if (sectionDone)` 里那段 `st.videoCount > 0 && !reported` 等待在 videoCount=0 时
+     * 会被整段跳过 → 直接 "任务已完成，跳过" → 切章，实测 3 秒一轮。
+     */
+    /**
+     * ⚠️ 2026-12-23 实测：用 `.ans-job-finished` 来判断"已完成可切"会**反向复活死循环**
+     * （新页面残留旧卡 → 立刻判完成 → 3 秒一轮切章 71 次）。
+     * 所以这里维持"videoCount=0 一律等"，完成后交给宿主 120 秒看门狗点下一节
+     * —— 这就是 12:24~12:26 成功记上 69→70 的那版行为。
+     */
+    if (st.videoCount === 0 && document.querySelectorAll(".videoContainer, .ans-job-icon").length > 0) {
+      sectionDone = false;
+    }
+    /**
+     * **到过片尾 → 强制进入切节流程**（sticky，2026-12-23 17:3x）。
+     *
+     * 真机：17:22:46 `t=1173/1174` 到片尾，下一拍 `video=0 t=0/0`（页面重载视频）→
+     * 上面那道闸门把刚设好的 `sectionDone` 又清成 false，`logWaitTicks` 归零 →
+     * 永远切不了。这里用 `endedDur`（到过片尾的 duration 签名）在闸门后兜回来，
+     * 换节后 duration 变 → 自动失效。
+     */
+    if (endedDur > 0 && st.duration > 0 && Math.abs(endedDur - st.duration) < 1) sectionDone = true;
+    if (sectionDone) {
+      /**
+       * **「没记账就不切节」**（2026-12-22 加，治「跑得快但页头不动」）。
+       *
+       * 真机现象：一节被判完成、自动切下一节，页头却一动不动，事后查这一节
+       * **一条 /multimedia/log 都没发**（`hbs` 为空）——所以切得越快，漏得越多。
+       *
+       * 现在：完成时先看最近一次心跳回执有没有 `isPassed:true`；
+       * 没有就**重载本页一次**（重载会发 pt≈0 的初始化心跳，服务端按已存进度判 PASS），
+       * 150 秒内只重载一次，避免和页面自己打架。重载后仍没记账才放行切节。
+       */
+      const mlg = lastMediaLog(document);
+      const credited = !!mlg && mlg.passed;
+      const wv = window as unknown as Record<string, unknown>;
+      const key = "__xxtNoCreditReloadAt";
+      const lastReload = Number(wv[key] ?? 0) || 0;
+      /**
+       * ⚠️ **2026-12-22 19:3x 关闭**：这条"没记账就重载"会和"压到 80% 等计数器"冲突 ——
+       * 每次重载都把页面计数器清零，`pt` 永远追不到 90%，越修越糟（实测原地打转）。
+       * 现在只靠「压 80% + 时钟加速」让计数器自己涨上去，不再重载。
+       */
+      if (false && !credited && selectedRate >= 3 && Date.now() - lastReload > 150_000) {
+        wv[key] = Date.now();
+        reportLog("info", "本节已完成但服务端没记账 → 重载一次，触发初始化心跳");
+        try {
+          location.reload();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      // 这一节完成了 → 点下一节（**同一节 8 秒内不重复点**，避免连点）
       const now = Date.now();      if (now - autoNextClickedAt > 8000) {        autoNextClickedAt = now;        /** 换节了 → 重新给新视频一次极速机会（各课播放器不一样）。 */        seekBlockedEver = false;        progressHigh = 0;        progressFlatTicks = 0;        const ok = clickNext(document);        action = ok ? "已点下一节" : "完成了但找不到下一节";        if (!ok) {            /**            
 * **原生注入页没有「下一节」按钮 → 交宿主切章**（2026-11-11 加）。            
 *            
@@ -2088,7 +2573,21 @@ sectionDone = true;        action = "文档已完成";
 * autoTierIdx 还是新页面的初始值 0（1x）—— 探针以为当前在 1x 档，    
 * 启动缓冲期一慢就会把 极速/2x 直接降回 1x（3→1 跳降）。    
 * 同时给 3 轮冷静期，别把启动缓冲误判成"卡顿"。     */
-    seekBlockedEver = false;    progressHigh = 0;    progressFlatTicks = 0;    const savedIdx = AUTO_TIERS.indexOf(rate);    if (savedIdx >= 0) autoTierIdx = savedIdx;    autoCooldown = Math.max(autoCooldown, 3);    autoGoodStreak = 0;    autoBadStreak = 0;    saveAuto({ rate });    if (autoTimer !== null) clearInterval(autoTimer);    autoTimer = window.setInterval(autoTick, AUTO_INTERVAL_MS);    autoTick(); // 立刻跑一轮，别等 3 秒
+    seekBlockedEver = false;    progressHigh = 0;    progressFlatTicks = 0;    const savedIdx = AUTO_TIERS.indexOf(rate);    if (savedIdx >= 0) autoTierIdx = savedIdx;    autoCooldown = Math.max(autoCooldown, 3);    autoGoodStreak = 0;    autoBadStreak = 0;    saveAuto({ rate });    /** 跨上下文单例：先把**别的注入上下文**留下的 interval 也清掉，再接管 owner。 */
+    const wgAuto = window as unknown as Record<string, unknown>;
+    wgAuto["__xxtAutoOwner"] = AUTO_OWNER;
+    const oldTid = wgAuto["__xxtAutoTimer"] as number | undefined;
+    if (typeof oldTid === "number") {
+      try {
+        clearInterval(oldTid);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (autoTimer !== null) clearInterval(autoTimer);
+    autoTimer = window.setInterval(autoTick, AUTO_INTERVAL_MS);
+    wgAuto["__xxtAutoTimer"] = autoTimer;
+    autoTick(); // 立刻跑一轮，别等 3 秒
 }
 
   /**  
@@ -2212,8 +2711,18 @@ sectionDone = true;        action = "文档已完成";
          * 一律按 2x 上限来，不再把极速带进新页面。
          */
         const restoreRate = Math.min(saved.rate, 2);
-        reportLog("info", `检测到上次的自动刷课未结束，继续（${restoreRate}x）`);
-        startAuto(restoreRate);
+        /**
+         * ⚠️ **补注入不得重启自动推进**（2026-12-23）：
+         * 同一 window 里已有 `__xxtAutoTimer` 时直接跳过 —— 否则每补注入一次
+         * `startAuto()` 就会清掉 `logWaitTicks` / `endedDur` / `videoDoneSince`，
+         * 片尾后的等待窗口永远累不满，视频一遍遍重播不切节。
+         */
+        if (typeof (window as unknown as Record<string, unknown>)["__xxtAutoTimer"] === "number") {
+          reportLog("info", "补注入：已有自动推进实例在跑，不重启（保留等待/完成计数）");
+        } else {
+          reportLog("info", `检测到上次的自动刷课未结束，继续（${restoreRate}x）`);
+          startAuto(restoreRate);
+        }
       } else {        saveAuto(null);      }    }  }
   /** 真正的采集逻辑。 */
   /**

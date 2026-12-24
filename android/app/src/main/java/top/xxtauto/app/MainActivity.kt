@@ -222,9 +222,15 @@ eadChaptersFromDom 读活的 DOM。
              * 宿主是唯一可靠的持久层（SharedPreferences 的 speed），所以每轮补发；
              * 注入侧 `setSpeed` 有 alreadyOk 判断，不会重复点倍速控件。
              */
-            if (state.shuake.speed >= 3) {
-                shell.sendCommand("shuakeSetSpeed", "{\"rate\":${state.shuake.speed}}")
-            }
+            /**
+             * **2026-12-22 修：每轮都下发当前档位（不再只发 >=3 的档）**。
+             *
+             * 旧写法只在 `speed >= 3` 时补发，于是用户从「上报加速」切回 **2x** 后，
+             * 宿主不再发 rate=2，页面里 `selectedRate` 还停在 localStorage 的 3
+             * → 放大没关 → 界面明明选着 2x、实测却一直是 3.0x（用户实测反馈）。
+             * 现在无条件补发，注入侧 `setSpeed` 自带 alreadyOk 判断，不会重复点控件。
+             */
+            shell.sendCommand("shuakeSetSpeed", "{\"rate\":${state.shuake.speed}}")
             shell.sendCommand("shuakeTick", "{}")
             /**
              * **随课做题卡死兜底**（4.3.12 加）。
@@ -928,6 +934,13 @@ eadChaptersFromDom 读活的 DOM。
         state.emptyCourseIds = settings.emptyCourseIds
         state.onMarkCourseEmpty = { cid -> settings.markCourseEmpty(cid) }
         /**
+         * **刷课进度落盘**（2026-12-21 加）：任务点 + 每节视频的「进度底」。
+         * 没它的话，拉章节响应少一个字段就把进度显示成 0，重新打开一节还会
+         * 用 `playingTime≈5` 把服务端进度盖掉（用户说的「刷了白刷」）。
+         */
+        state.progressStore = top.xxtauto.app.shuake.ShuakeProgressStore(applicationContext)
+        state.uidProvider = { currentUid() }
+        /**
          * **验证码图片到达 → 交给视觉模型识别**（2026-11-06）。
          */
         state.onVerifyCaptchaImage = { b64, mime -> onVerifyCaptchaImage(b64, mime) }
@@ -1623,6 +1636,24 @@ eadChaptersFromDom 读活的 DOM。
                     "《${sk.selectedCourse?.title ?: courseId}》${chapterCount} 个章节全部完成，已移入「已刷完」",
                 )
                 saveShuakeArchive()
+            }
+        }
+
+        /**
+         * **归档自愈**（2026-12-22 加）：重新拉章节发现已归档课程还有待完成 →
+         * 摘掉「已刷完」放回主线并落盘（防止服务端回退后课程被藏在归档区里）。
+         */
+        state.onUnmarkCourseDone = { courseId, openCount ->
+            runOnUiThread {
+                val sk = state.shuake
+                if (courseId in sk.doneCourseIds) {
+                    sk.doneCourseIds = sk.doneCourseIds - courseId
+                    state.addLog(
+                        "shuake", "info",
+                        "《${sk.selectedCourse?.title ?: courseId}》还有 $openCount 个章节未完成，已从「已刷完」移回待刷",
+                    )
+                    saveShuakeArchive()
+                }
             }
         }
 
@@ -2368,8 +2399,18 @@ eadChaptersFromDom 读活的 DOM。
                         state.shuake.selectedCourse = c
                         state.shuake.chapters = emptyList()
                         state.shuake.tasks = emptyList()
-                        state.shuake.pointsDone = 0
-                        state.shuake.pointsTotal = 0
+                        /**
+                         * **不再无条件置 0**（2026-12-21 改，治「切课/重进就变 0/109」）。
+                         * 先用本地落盘的进度顶上，等服务端响应回来再在 `onShuakeChapters`
+                         * 里取 max 合并 —— 这样中途网络慢或响应缺字段都不会显示成清零。
+                         */
+                        run {
+                            val uid = currentUid()
+                            val pts =
+                                if (uid.isNotBlank()) state.progressStore?.points(uid, c.courseId) else null
+                            state.shuake.pointsDone = pts?.first ?: 0
+                            state.shuake.pointsTotal = pts?.second ?: 0
+                        }
                         state.shuake.phase = "拉章节"
                         state.shuake.statusText = "正在拉《${c.title}》的章节…"
                         /**
@@ -4844,7 +4885,10 @@ eadChaptersFromDom 读活的 DOM。
              */
             var workSince = 0L
             var lastAdvanceCount = -1
+            var lastWatchT = -1
             var stallSince = System.currentTimeMillis()
+            /** 2026-12-21：进度底快照的节流时间（每 10 秒取一次，别每轮都发）。 */
+            var lastFloorPullAt = 0L
             while (shuakePolling) {
                 try {
                     Thread.sleep(2000)
@@ -4883,8 +4927,18 @@ eadChaptersFromDom 读活的 DOM。
                     val autoOn = sk.autoRunning
                     if (autoOn && phase == "刷课中") {
                         val cnt = sk.autoNextCount
-                        if (cnt != lastAdvanceCount) {
+                        /**
+                         * **2026-12-22 修：进度在走就不算卡住**。
+                         *
+                         * 旧判据只看 `autoNextCount`（切节次数），于是「上报加速」档一节课
+                         * 要 5~6 分钟才到 90%，2 分钟没切节就被这里当成卡死、强行点「下一节」
+                         * —— 真机日志 13:07:38 `自动刷课 120 秒没推进`，当时 t 正以 3/s 往前跑。
+                         * 现在把 `currentTime` 变化也算「有推进」。
+                         */
+                        val tNow = sk.currentTime
+                        if (cnt != lastAdvanceCount || tNow != lastWatchT) {
                             lastAdvanceCount = cnt
+                            lastWatchT = tNow
                             stallSince = System.currentTimeMillis()
                         } else if (stallSince > 0 && System.currentTimeMillis() - stallSince > 120_000L) {
                             stallSince = System.currentTimeMillis()
@@ -4902,6 +4956,17 @@ eadChaptersFromDom 读活的 DOM。
                         sk.phase != "拉章节" && sk.phase != "拉课程"
                     ) continue
                     shell.sendCommand("shuakeStatus", "{}")
+                    /**
+                     * **每 10 秒取一次进度底快照**（2026-12-21 加）。
+                     *
+                     * 页面里的 `localStorage` 记着 `objectId → 已播秒数`，但 WebView
+                     * 清缓存/换域会丢；这里同步回宿主落盘，下次进页面再回灌。
+                     */
+                    val nowFloor = System.currentTimeMillis()
+                    if (nowFloor - lastFloorPullAt > 10_000L) {
+                        lastFloorPullAt = nowFloor
+                        shell.sendCommand("shuakeFloors", "{}")
+                    }
                 } catch (_: InterruptedException) {
                     pollLog("刷课轮询被中断")
                     shuakePolling = false

@@ -528,4 +528,27 @@ object ShuakeArchive {
      */
     fun shouldAutoArchive(chapters: List<ShuakeChapter>): Boolean =
         chapters.isNotEmpty() && chapters.all { it.finished }
+
+    /**
+     * **2026-12-22：并入「剩余任务点 0」这条判据。**
+     *
+     * 只靠章节 `finished` 会漏两种情况：某门课有非章节任务点、或空节被过滤后
+     * 章节看着全绿而页头仍有待完成；反过来 `pointsDone==pointsTotal` 时章节也可能没全绿。
+     *
+     * ⚠️ `serverDone / serverTotal` 必须是**本次服务端响应里的原值**，不能传本地
+     * 合并后的 `shuake.pointsDone`（那份是 max(本地, 服务端) 抬过的，
+     * 2026-12-22 实测本地 87 / 服务端 71，拿它归档会把没刷完的课误归档）。
+     * 传 -1 表示「这次没拿到服务端真值」→ 退回只看章节。
+     */
+    fun shouldAutoArchive(
+        chapters: List<ShuakeChapter>,
+        serverDone: Int,
+        serverTotal: Int,
+    ): Boolean {
+        if (chapters.isEmpty()) return false
+        /** 服务端给了页头真值 → 以它为准（它说没刷完就是没刷完，章节绿了也不算）。 */
+        if (serverTotal > 0) return serverDone >= serverTotal
+        /** 没带页头字段 → 退回章节判定。 */
+        return chapters.all { it.finished }
+    }
 }

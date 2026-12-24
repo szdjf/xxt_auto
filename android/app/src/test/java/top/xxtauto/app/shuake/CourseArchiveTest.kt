@@ -104,4 +104,83 @@ class CourseArchiveTest {
         assertFalse(ShuakeArchive.shouldAutoArchive(emptyList()))
         assertFalse(ShuakeArchive.shouldAutoArchive(listOf(chapter("1", false))))
     }
+
+    // ── 2026-12-22：并入「服务端剩余任务点 0」判据 ────────────
+
+    @Test
+    fun `服务端任务点已满 章节没全绿也归档`() {
+        // 有非章节任务点 / 空节被过滤时，页头 109/109 但章节列表还有 false
+        assertTrue(
+            ShuakeArchive.shouldAutoArchive(
+                listOf(chapter("1", true), chapter("2", false)),
+                serverDone = 109,
+                serverTotal = 109,
+            ),
+        )
+    }
+
+    @Test
+    fun `服务端还剩任务点 章节全绿也不归档`() {
+        assertFalse(
+            ShuakeArchive.shouldAutoArchive(
+                listOf(chapter("1", true), chapter("2", true)),
+                serverDone = 87,
+                serverTotal = 109,
+            ),
+        )
+    }
+
+    @Test
+    fun `服务端没带字段 退回只看章节`() {
+        assertTrue(
+            ShuakeArchive.shouldAutoArchive(
+                listOf(chapter("1", true)),
+                serverDone = -1,
+                serverTotal = -1,
+            ),
+        )
+        assertFalse(
+            ShuakeArchive.shouldAutoArchive(
+                listOf(chapter("1", false)),
+                serverDone = -1,
+                serverTotal = -1,
+            ),
+        )
+    }
+
+    @Test
+    fun `任务点 0 比 0 不算刷完 不归档`() {
+        // 空课（0/0）走 emptyCourseIds 那条路，不能当成「已刷完」归档
+        assertFalse(
+            ShuakeArchive.shouldAutoArchive(
+                listOf(chapter("1", false)),
+                serverDone = 0,
+                serverTotal = 0,
+            ),
+        )
+    }
+
+    @Test
+    fun `章节列表为空 即使任务点满了也不归档`() {
+        // 解析失败的保护优先于任务点判据
+        assertFalse(
+            ShuakeArchive.shouldAutoArchive(
+                emptyList(),
+                serverDone = 109,
+                serverTotal = 109,
+            ),
+        )
+    }
+
+    @Test
+    fun `服务端超额上报 也算已满`() {
+        // pointsDone 偶尔会比 pointsTotal 大一位（服务端计数口径），不能因此不归档
+        assertTrue(
+            ShuakeArchive.shouldAutoArchive(
+                listOf(chapter("1", false)),
+                serverDone = 110,
+                serverTotal = 109,
+            ),
+        )
+    }
 }

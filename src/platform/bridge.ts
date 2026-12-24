@@ -46,6 +46,9 @@ export interface BridgeMessage {
     /** 上报加速的步长回执（4.3.25，隐藏旋钮）。 */
     | "shuakeStep"
     | "shuakeNext"
+    /** 2026-12-21：本机「进度底」快照（宿主落盘用）；回灌结果条数。 */
+    | "shuakeFloors"
+    | "shuakeSeedFloors"
     /**
      * NATIVE 注入页没有「下一节」按钮时，请求宿主切章
      * （2026-11-13 补类型：宿主 AppState 早就在处理，只是 TS 联合类型漏了）。
@@ -77,7 +80,9 @@ export interface BridgeMessage {
     /** 验证码已提交，等跳转（2026-11-06）。 */
     | "verifyCaptchaSubmitted"
     /** 当前页面结构 dump（2026-11-06 诊断用）。 */
-    | "pageDump";
+    | "pageDump"
+    /** 本地签到结果（2026-12-21，v4.4.0）。 */
+    | "signResult";
   [key: string]: unknown;
 }
 
@@ -117,11 +122,11 @@ export function registerCommand(name: string, fn: CommandHandler): void {
  * ⚠️ `addJavascriptInterface` 暴露的对象**任何页面都能调**，
  * 所以这里必须有白名单：未知命令直接忽略，且参数当不可信输入处理。
  */
-export function dispatchCommand(cmd: string, argJson: string): void {
+export function dispatchCommand(cmd: string, argJson: string): string {
   const fn = handlers.get(cmd);
   if (!fn) {
     reportLog("warn", `未知命令被忽略：${cmd}`);
-    return;
+    return "unknown";
   }
   let arg: unknown = null;
   try {
@@ -130,7 +135,7 @@ export function dispatchCommand(cmd: string, argJson: string): void {
     arg = cleaned ? JSON.parse(cleaned) : null;
   } catch {
     reportLog("warn", `命令 ${cmd} 的参数不是合法 JSON`);
-    return;
+    return "bad-arg";
   }
   try {
     const r = fn(arg);
@@ -141,7 +146,19 @@ export function dispatchCommand(cmd: string, argJson: string): void {
     }
   } catch (e) {
     report({ kind: "error", msg: `命令 ${cmd} 异常：${e instanceof Error ? e.message : String(e)}` });
+    return "err";
   }
+  /**
+   * ⚠️ **必须返回非 null**（2026-12-23 修「每 4 秒补注入 → 切节永不超时」）。
+   *
+   * 宿主 `WebShell.kt` 用 `evaluateJavascript("window.__xxtDispatch(...)") { result -> ... }`
+   * 的回调判活：拿到 `null` / `"null"` 连计 5 次就认为注入脚本失联、触发补注入。
+   * 旧版这里返回 void → JS 表达式值 undefined → 回调恒 `"null"` → 每 ~4 秒补注入一次；
+   * 每次补注入都会重跑恢复块 `startAuto()`，把 `AUTO_OWNER` / `__xxtAutoTimer` /
+   * `logWaitTicks` / `endedDur` / `videoDoneSince` 全部清零 —— 于是片尾后的
+   * 12 秒同章等待、30 轮心跳等待永远累不满，视频一遍遍重播、页头不动。
+   */
+  return "ok";
 }
 
 /**
@@ -152,7 +169,7 @@ export function dispatchCommand(cmd: string, argJson: string): void {
  *  - `__xxtDispatch`：宿主直接调（也方便 CDP 调试）。
  */
 export function installCommandBridge(): void {
-  const w = window as unknown as { XXT?: XxtBridge; __xxtDispatch?: (c: string, a: string) => void };
+  const w = window as unknown as { XXT?: XxtBridge; __xxtDispatch?: (c: string, a: string) => string };
   w.__xxtDispatch = (cmd: string, arg: string) => dispatchCommand(cmd, arg);
   if (!w.XXT) return;
   if (typeof w.XXT.call === "function") return; // 宿主已实现
