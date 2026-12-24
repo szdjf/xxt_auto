@@ -17,14 +17,15 @@ export default defineConfig({
         namespace: "https://github.com/local/xxt-auto",
         /** 必须与 src/main.ts 的 VERSION 和 App 的 versionName 保持一致（4.3.0）。 */
         version: "4.3.0",
-        description: "学习通作业辅助：列出未交作业、填入答案草稿，由人工核对后自行提交",
+        description: "学习通作业辅助：列出未交作业、填入答案草稿；含本地内嵌签到模块（零服务器依赖）",
         author: "local",
         license: "MIT",
         match: [
           "https://*.chaoxing.com/*",
           "https://i.mooc.chaoxing.com/*",
         ],
-        grant: ["GM_setValue", "GM_getValue", "GM_deleteValue"],
+        // GM_xmlhttpRequest：签到接口在 mobilelearn.chaoxing.com，跨子域时用它绕开 CORS。
+        grant: ["GM_setValue", "GM_getValue", "GM_deleteValue", "GM_xmlhttpRequest"],
         connect: ["*.chaoxing.com"],
         "run-at": "document-end",
       },

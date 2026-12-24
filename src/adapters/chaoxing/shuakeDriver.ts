@@ -399,6 +399,43 @@ export function docFinished(doc: Document): boolean {
       return jobs.every((c) => c.classList.contains("ans-job-finished"));
     }
   }
+  /**
+   * **视频没播完就不许判完成**（4.3.34，2026-12-20）。
+   *
+   * 马原的章节基本是「视频 + 测验」两个任务点。测验的 `.ans-job-finished`
+   * 一出现，下面的兜底就会把整节判成完成 → 视频才 16% 就被切走 →
+   * 服务端那一节只记了 16%，等于白跑（真机：3 分钟切 2~3 节、页头几乎不动）。
+   *
+   * 所以先看视频：只要页面上有 `<video>` 且它所在的 `.ans-attach-ct`
+   * 还没有 `.ans-job-finished`，就直接返回 false，让 autoTick 继续播。
+   */
+  for (const d of allDocs(doc)) {
+    try {
+      const vids = d.querySelectorAll("video");
+      if (vids.length > 0) {
+        const v = vids[0] as HTMLVideoElement;
+        const box = (v.closest?.(".ans-attach-ct") ?? null) as HTMLElement | null;
+        if (box && !box.classList.contains("ans-job-finished")) return false;
+        /**
+         * **找不到 `.ans-attach-ct` 时也不能放行**（4.3.35，2026-12-20）。
+         *
+         * 4.3.34 只挡了"容器存在且未完成"的情况；真机上 `.ans-attach-ct`
+         * 经常压根不存在，于是直接漏到兜底 → 测验的 `ans-job-finished`
+         * 又把整节判成完成 → 视频 15% 就被切走（实测 3 分钟换一节）。
+         *
+         * 现在：没有容器就只看视频自身 —— 没到 `duration-2` 一律不算完成。
+         */
+        if (!box) {
+          const dur = Number(v.duration) || 0;
+          const cur = Number(v.currentTime) || 0;
+          const ended = v.ended === true;
+          if (!(ended || (dur > 2 && cur >= dur - 2))) return false;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
   for (const d of allDocs(doc)) {
     try {
       if (d.querySelector(".ans-job-finished")) return true;
@@ -1125,12 +1162,30 @@ function videos(doc: Document): HTMLVideoElement[] {
    */
   const out: HTMLVideoElement[] = [];
   for (const e of collectDocs(doc)) {
-    if (e.finished) continue;
+    let vs: HTMLVideoElement[] = [];
     try {
-      out.push(...(Array.from(e.d.querySelectorAll("video")) as HTMLVideoElement[]));
+      vs = Array.from(e.d.querySelectorAll("video")) as HTMLVideoElement[];
     } catch {
       /* 单层坏掉不影响其它层 */
     }
+    if (e.finished) {
+      /**
+       * ⚠️ **已完成卡里"正在播"的 video 必须保留**（2026-12-23 修）。
+       *
+       * 真机：上一节记上账后卡片带上 `.ans-job-finished`，页面**复用同一张卡**
+       * 继续播下一节。旧代码一律 `if (e.finished) continue` → `videoCount=0`
+       * （CDP 明明读到 `cur=161/1243`，autoTick 却报 `video=0`）→ 不进视频分支、
+       * 不判播完、只能等宿主 120 秒看门狗硬切。
+       * 现在：有 `!paused && 未到片尾` 的 video 就照收。
+       */
+      const playing = vs.filter((v) => {
+        const d = Number(v.duration) || 0;
+        return !v.paused && d > 2 && v.currentTime < d - 1;
+      });
+      out.push(...playing);
+      continue;
+    }
+    out.push(...vs);
   }
   return out;
 }
@@ -1158,7 +1213,7 @@ function videos(doc: Document): HTMLVideoElement[] {
  * 实际进度仍按 ~1x 走，且高倍速反复触发播放器重建。
  * 所以 >2x 的写入一律钳到 2x —— 这是这台设备媒体层的物理上限。
  */
-export const MAX_MEDIA_SPEED = 2;
+export const MAX_MEDIA_SPEED = 3;
 
 /**
  * **极速档每跳秒数**（2026-11-12）。
@@ -1212,145 +1267,260 @@ export const VIDEO_PROGRESS_BOOST = 3;
  * @param factor 上报放大倍数；`<= 1` 表示卸掉（恢复真实进度上报）。
  * @returns 是否成功装上（找不到 videojs player 时返回 false）。
  */
-export function installVideoProgressBoost(doc: Document, factor: number): boolean {
-  const host = doc.defaultView as unknown as Record<string, unknown> | null;
+/** 上报进度相对真实时间的爬升速度（秒/秒）。3.0 ⇒ 真实 1x 播放也能按 3 倍速记账。 */
+const PROGRESS_SPEED = 3.0;
 
-  /**
-   * 包一个视频文档里的 videojs player（幂等）。
-   *
-   * ⚠️ **必须能被反复调用**（4.3.19 真机教训）：学习通切章/缓冲切换会重建
-   * `ananas/modules/video` 那个 iframe，重建后是**全新的 player 对象**，
-   * 上一轮包的 `currentTime` 随旧 window 一起没了。
-   * `autoTick` 3 秒一轮，重建却可能在 3 秒内发生 —— 中间那段就是"没加速"的缝隙，
-   * 心跳刚好落进去就白报了。所以下面挂了一个 500ms 的重新扫描。
-   */
-  const wrapOne = (): boolean => {
+/**
+ * **上报进度放大（4.3.32 重写：单层、绝对位置、不叠加）**。
+ *
+ * ## 为什么重写
+ *
+ * 4.3.30/31 那版是「player 包一层 + video 元素再包一层」，两层都按
+ * `real + elapsed × extra` 加。而 videojs 的 `player.currentTime()` 内部会去读
+ * `video.currentTime`（已经被元素那层放大过），于是**同一次读取被放大两次**，
+ * 而且元素每次重建都会新包一层 → 层数越叠越多，读数指数式爆炸。
+ *
+ * 真机证据（2026-12-22 12:1x，CDP 采样）：`cur` 15 秒内从 476 跳到 858 → 1316 → 1615，
+ * 一节约 20 秒就冲到片尾切节。后果是**页面根本来不及发心跳**：
+ * 用 XHR/资源两种方式钩 `/multimedia/log`，两分钟里 0 条请求 ——
+ * 服务端收不到任何进度，自然「跑过但不记账」（页头卡 71/109 就是这个原因）。
+ *
+ * ## 现在怎么做
+ *
+ * - **只包 `video` 元素这一层**（实测心跳读的就是元素这一路），player 不再包，杜绝叠加；
+ * - 用**绝对位置**算：首次读到时记下 `(real, at)`，之后返回
+ *   `real0 + 已过秒数 × PROGRESS_SPEED`，跟当前 `real` 无关 → 不会累积放大；
+ * - 上限 `duration × 0.97`（留 3% 余量防提前 ended，又能报进 ≥90% 的 PASS 区间）；
+ * - 倍率读 `window.__xxtBoostFactor`（每次 install 都写），切档不用重新包；
+ * - `currentTime` 的写操作（播放器自己 seek / 续播）会把基准重置到新位置。
+ *
+ * 这样一节 20 分钟的视频在 1x 真播下约 `0.92×1200/3 ≈ 6` 分钟到顶，
+ * 期间至少能发出 4~6 次心跳，服务端才有机会把任务点记成完成。
+ */
+/**
+ * **页面时钟加速（2026-12-22 加，实测有效）**。
+ *
+ * 真机证据链：
+ *  - 心跳 `playingTime` 既不读元素 `currentTime`（元素 469 / 心跳 113），
+ *    也不读 `player.currentTime()`（包了 75 秒被调 489 次，读到的是真实位置）；
+ *  - 它按**页面自己的累计器**算，而那个累计器吃的是 `Date.now()`；
+ *  - 把播放器 iframe 的 `Date.now / performance.now` 改成 3 倍速后，
+ *    心跳 `pt` 直接跳到 942（正常要 15 分钟才到），且紧接着服务端把一节记成完成
+ *    （页头 74 → 75）。`enc` 是页面自己用这同一个时钟算的，天然合法。
+ *
+ * 所以"上报加速"档真正的内核是这个：**让页面以为自己过了 3 倍时间**。
+ * 每帧只对每个 window patch 一次（`__xxtClockScale` 去重，避免叠加）。
+ */
+export function installClockBoost(doc: Document, factor: number): void {
+  const scale = factor > 1 ? Math.min(factor, 10) : 1;
+  if (!(scale > 1)) return;
   for (const entry of collectDocs(doc)) {
     const d = entry.d;
+    const w = d.defaultView as unknown as Record<string, unknown> | null;
+    if (!w) continue;
+    if (w["__xxtClockScale"]) continue;
     try {
-      if (d.querySelectorAll("video").length === 0) continue;
+      const DateCtor = w["Date"] as { now: () => number };
+      const realNow = DateCtor.now.bind(DateCtor);
+      /** 记下**没被加速**的真实时钟，boost 读数用它算，避免被时钟倍数二次放大。 */
+      w["__xxtRealNow"] = realNow;
+      const start = realNow();
+      DateCtor.now = (): number => start + (realNow() - start) * scale;
     } catch {
       continue;
     }
+    try {
+      const perf = w["performance"] as { now: () => number };
+      const pn = perf.now.bind(perf);
+      const p0 = pn();
+      perf.now = (): number => p0 + (pn() - p0) * scale;
+    } catch {
+      /* performance 不给改就算 */
+    }
+    w["__xxtClockScale"] = scale;
+  }
+}
+
+export function installVideoProgressBoost(doc: Document, factor: number): boolean {
+  const host = doc.defaultView as unknown as Record<string, unknown> | null;
+  if (host) {
+    host["__xxtBoostFactor"] = factor > 1 ? factor : 0;
+    /**
+     * **按档位开关放大**（2026-12-24 恢复）：12-23 为稳 2x 把它写死成 1，
+     * 结果「上报加速」档 boost 也不生效（getter 恒返回真实 currentTime）。
+     * 现在 factor>1（上报加速档）才允许放大；1x/2x 传 1 → 关。
+     */
+    host["__xxtNoBoost"] = factor > 1 ? 0 : 1;
+  }
+
+  let dDocs = 0, dVid = 0, dBound = 0, dDur = 0, dWhy = "";
+
+  for (const entry of collectDocs(doc)) {
+    const d = entry.d;
+    dDocs += 1;
+    let vEl: HTMLVideoElement | null = null;
+    try {
+      vEl = d.querySelector("video") as HTMLVideoElement | null;
+    } catch {
+      if (!dWhy) dWhy = "video-query-throw";
+      continue;
+    }
+    if (!vEl) continue;
     const w = d.defaultView as unknown as Record<string, unknown> | null;
     if (!w) continue;
-    let p: Record<string, unknown> | null = null;
-    try {
-      const vjs = w["videojs"] as { getPlayer?: (id: string) => unknown } | undefined;
-      p =
-        ((vjs?.getPlayer?.("video") as Record<string, unknown> | undefined) ??
-          (w["player"] as Record<string, unknown> | undefined)) ||
-        null;
-    } catch {
-      p = null;
+    dVid += 1;
+    /** 每个文档（含 iframe）都写一份倍率，getter 读的是自己那个 window。 */
+    w["__xxtBoostFactor"] = factor > 1 ? factor : 0;
+    /**
+     * **关掉"改 currentTime"那层**（2026-12-23）：实际生效的只有页面时钟加速。
+     * 详见 getter 里的注释 —— 硬改 currentTime 会让 `readyState` 卡在 1、心跳一条不发。
+     * `__xxtFollowBoost` 供以后需要真跳进度时单独打开（默认关）。
+     */
+    /** 无条件跟随当前档位（切档时旧值要立刻翻过来，不能只在 undefined 时设一次）。 */
+    w["__xxtNoBoost"] = factor > 1 ? 0 : 1;
+    const vRec = vEl as unknown as Record<string, unknown>;
+    if (vRec["__xxtBoostElWrapped"]) continue;
+
+    let proto: object | null = Object.getPrototypeOf(vEl) as object | null;
+    let descEl: PropertyDescriptor | undefined;
+    while (proto && !descEl) {
+      descEl = Object.getOwnPropertyDescriptor(proto, "currentTime");
+      if (!descEl) proto = Object.getPrototypeOf(proto) as object | null;
     }
-    if (!p) continue;
-    if (typeof p["duration"] !== "function" || typeof p["currentTime"] !== "function") continue;
-
-    const origCs = p["currentTime"] as (t?: number) => number;
-    const origBound = origCs.bind(p);
-
-    /** 已经把当前 player 包过了：只更新倍数（<=1 就是卸掉）。 */
-    if (!p["__xxtBoostWrapped"]) {
-      if (!(factor > 1)) return true; // 不装，也不需要装
-      p["__xxtBoostOrig"] = origBound;
-      /** 记住"开始加速那一刻的真实进度"，用来算"多久之后到 100%"。 */
-      try {
-        p["__xxtBoostReal0"] = origBound();
-      } catch {
-        p["__xxtBoostReal0"] = 0;
-      }
-      p["currentTime"] = function (t?: number): number {
-        if (typeof t === "number") return origBound(t);
-        const real = origBound();
-        const self = p as Record<string, unknown>;
-        const extra = Number(self["__xxtBoostExtra"] ?? 0) || 0;
-        if (!(extra > 0)) return real;
+    const getter = descEl?.get;
+    if (typeof getter !== "function") {
+      if (!dWhy) dWhy = "no-getter";
+      continue;
+    }
+    const setter = descEl?.set;
+    Object.defineProperty(vEl, "currentTime", {
+      configurable: true,
+      get(this: HTMLMediaElement): number {
+        const real = getter.call(this) as number;
+        /**
+         * **「不 boost 进度」模式**（2026-12-23 加，实测结论驱动）。
+         *
+         * 8 分钟真机采样（`tools/shots/_probe.log`）：boost 每 200ms 把 `currentTime`
+         * 硬设成假值时，video 元素 `readyState` **一直停在 1**（只有 metadata，
+         * 从没真正解码播放），播放器因此**一条 `/multimedia/log` 心跳都不发** →
+         * 服务端永不判 PASS → `pt` 永远是 null。这才是"跑得飞快但页头不动"的真根因，
+         * 不是 `pt` 涨不到 90%。
+         *
+         * 现在：该 flag 置真时 getter 直接返回真实进度，视频正常播放（`rs=4`），
+         * 由**页面时钟加速**（8 倍）单独把心跳 `playingTime` 顶上去。
+         * flag 由宿主按档位下发，也可在页面里手动设置做 A/B。
+         */
+        if (w["__xxtNoBoost"]) return real;
+        const f = Number(w["__xxtBoostFactor"] ?? 0) || 0;
+        if (!(f > 1)) return real;
         let dur = 0;
         try {
-          dur = Number((self["duration"] as () => number)());
+          dur = Number(this.duration) || 0;
         } catch {
           dur = 0;
         }
-        if (!(dur > 2)) return real;
         /**
-         * **4.3.30：从「乘法一步到顶」改成「按墙钟线性爬升」。**
-         *
-         * 乘法版本（`real * f`）在刚开始播时就把读取值推到 `duration`，
-         * videojs 当场 `ended` → 页面立刻切下一节 → 那一跳 100% 的心跳还没落地，
-         * 真机表现就是「章节飞快地换、页头一动不动」。
-         *
-         * 现在：读取值 = 真实进度 + 已过去秒数 × 额外速度。
-         * 每跳增量小（60 秒心跳 ≈ +60~180 秒），落在服务端认的"正常加速"范围里，
-         * 同时每轮都在往上爬，爬到 `duration` 才 ended。
+         * 元素 `duration` 常是 NaN（MSE/预加载未完成），回退去问 videojs player。
+         * 少了这一句，`!(dur>2)` 直接 return real —— 真机实测：3x 档只跑出 1.9x。
          */
-        const t0 = Number(self["__xxtBoostT0"] ?? 0) || Date.now();
-        const elapsed = Math.max(0, (Date.now() - t0) / 1000);
-        /** 留 0.2 秒余量：正好等于 duration 有些播放器会算出 NaN/不触发 ended。 */
-        return Math.min(real + elapsed * extra, dur - 0.2);
-      };
-      p["__xxtBoostWrapped"] = true;
-    }
-
-    if (!(factor > 1)) {
-      p["__xxtBoostExtra"] = 0;
-      return true;
-    }
-
-    /**
-     * ⚠️ **不能一步到顶**（4.3.19 真机踩到）。
-     *
-     * 第一版把倍数设成固定 3，结果 `player.currentTime()` 立刻返回接近 `duration`
-     * → videojs 当场 `ended` → 页面马上切下一节 → 新页面重建、hook 失效，
-     * 而"完成"那次心跳还没发出去。真机表现：日志说"放大 3 倍"，但每 3 秒切一节、
-     * 心跳始终只有初始化那条（`playingTime=541`），任务点一个没涨。
-     *
-     * 现在改成**按时间线性逼近**：记下开始时的真实进度 `real0`，
-     * 目标是在约 `BOOST_WINDOW_SEC` 秒后（2x 播放 ⇒ 进度推进 2×该值）刚好顶到 `duration`。
-     * 这样：
-     * - 窗口内上报值 < duration → 不会提前 ended、不会切节；
-     * - 到窗口末尾心跳报 ≈ duration → 服务端 `isPassed=true` → 正常切下一节。
-     */
-    let durNow = 0;
-    try {
-      durNow = Number((p["duration"] as () => number)());
-    } catch {
-      durNow = 0;
-    }
-    if (!(durNow > 2)) return true;
-    /**
-     * 额外爬升速度（秒/秒）：真实播放已经是 2x，再加 `BOOST_EXTRA` 就是等效 2+BOOST_EXTRA 倍。
-     * 取 1.0 ⇒ 等效 3x，一节 20 分钟约 6.5 分钟；每跳增量约 +180 秒，
-     * 仍在"像正常加速播放"的范围里（4.3.19 实测 ±200 秒会被认）。
-     */
-    const BOOST_EXTRA = 1.0;
-    p["__xxtBoostExtra"] = BOOST_EXTRA;
-    return true;
-  }
-  return false;
-  };
-
-  const ok = wrapOne();
-
-  /** 500ms 自愈：iframe 重建后立刻给新 player 重新包上（不依赖 3 秒的 autoTick）。 */
-  if (host) {
-    const timerKey = "__xxtBoostTimer";
-    if (factor > 1) {
-      if (!host[timerKey]) {
-        const setIv = host["setInterval"] as ((fn: () => void, ms: number) => number) | undefined;
-        if (typeof setIv === "function") {
-          host[timerKey] = setIv(() => {
-            wrapOne();
-          }, 500);
+        if (!(dur > 2)) {
+          try {
+            const vjs = w["videojs"] as { getPlayer?: (id: string) => unknown } | undefined;
+            const pl = (vjs?.getPlayer?.("video") ?? w["player"]) as { duration?: () => number } | undefined;
+            const d = Number(pl?.duration?.() ?? 0);
+            if (isFinite(d) && d > 2) dur = d;
+          } catch {
+            /* ignore */
+          }
         }
-      }
-    } else if (host[timerKey]) {
-      const clrIv = host["clearInterval"] as ((id: number) => void) | undefined;
-      if (typeof clrIv === "function") clrIv(host[timerKey] as number);
-      host[timerKey] = 0;
-    }
+        if (!(dur > 2)) return real;
+        dDur = dur;
+        let base = w["__xxtBoostBase"] as { real: number; at: number } | undefined;
+        /**
+         * ⚠️ **必须用真实时钟**（2026-12-22 19:4x 修）：
+         * 时钟被 patch 成 8 倍后，`Date.now()` 也快了 8 倍，
+         * boost 的 `elapsed` 跟着 ×8 → 读数 3×8=24 秒/秒，
+         * 一节 40 秒就冲到片尾、心跳根本来不及发（真机 cur 60 秒涨 574）。
+         */
+        const realNowFn = w["__xxtRealNow"] as (() => number) | undefined;
+        const nowMs = (): number => {
+          try {
+            return typeof realNowFn === "function" ? realNowFn() : Date.now();
+          } catch {
+            return Date.now();
+          }
+        };
+        if (!base) {
+          base = { real, at: nowMs() };
+          w["__xxtBoostBase"] = base;
+        }
+        const el = Math.max(0, (nowMs() - base.at) / 1000);
+        const fake = base.real + el * PROGRESS_SPEED;
+        /** 上限 97%：留 3% 余量防提前 ended，同时让心跳能报到 ≥90%（服务端判 PASS 的门槛）。 */
+        /**
+         * **记账前压住进度**（2026-12-22 加，解决"视频先结束、计数器还没到 90%"）。
+         *
+         * 实测：boost 把 currentTime 推到片尾只要 ~6 分钟，而页面自己的墙钟计数器
+         * 才到 80%，页面判完成切节 → 计数器归零 → 永远差最后一段。
+         * 现在：**服务端还没确认记账前，读数最多到 80%**（视频不会结束），
+         * 等 `isPassed` 回执出现（宿主把它写进 `__xxtCreditSeen`）才放开到片尾。
+         */
+        const credited = !!(w["__xxtCreditSeen"]);
+        const capRatio = credited ? 1 : 0.95;
+        /**
+         * **缓冲感知上限**（2026-12-23 加，这是"稳且 >2x"的关键）。
+         *
+         * 实测（`tools/shots/_probe.log`）：`currentTime` 一旦被推到**已缓冲区域之外**，
+         * 浏览器立刻 `readyState→1` 重新缓冲，播放器随即**停止发心跳** → 服务端永远
+         * 拿不到 `playingTime`。这正是"跑得飞快但页头不动"的机制。
+         *
+         * 现在读数只能在 `buffered` 的尾巴前 2 秒停下：seek 全落在已下载数据里，
+         * 不触发重新缓冲，`readyState` 保持 4，心跳照常发，
+         * 而 `playingTime`（= `currentTime`，实测 601|602、714|714）跟着涨。
+         */
+        let limit = Math.max(2, dur * capRatio - 0.5);
+        try {
+          const buf = (this as HTMLMediaElement).buffered;
+          let end = 0;
+          for (let i = 0; i < buf.length; i++) {
+            if (buf.start(i) <= real + 1) end = Math.max(end, buf.end(i));
+          }
+          if (end > 3) limit = Math.min(limit, end - 2);
+        } catch {
+          /* 拿不到 buffered 就用时长上限 */
+        }
+        w["__xxtBoostLimit"] = Math.round(limit);
+        return Math.min(Math.max(fake, real), limit);
+      },
+      set(this: HTMLMediaElement, x: number): void {
+        if (typeof setter === "function") setter.call(this, x);
+        /**
+         * 只有「真跳转」（位移 > 2 秒）才重置基准。
+         * 卡顿自救每几秒会写 `currentTime + 0.4`，那是微调不是 seek；
+         * 旧写法每次微调都把基准归零，加成直接被打回 0（真机 12:30 实测 cur 卡在 195）。
+         */
+        const nx = Number(x) || 0;
+        const cur = w["__xxtBoostBase"] as { real: number; at: number } | undefined;
+        if (!cur || Math.abs(nx - cur.real) > 2) {
+          w["__xxtBoostBase"] = { real: nx, at: nowMs() };
+        }
+      },
+    });
+    vRec["__xxtBoostElWrapped"] = 1;
+    dBound += 1;
   }
-  return ok || factor > 1;
+
+  if (host) {
+    host["__xxtBoostDiag"] = {
+      factor,
+      docs: dDocs,
+      vidDocs: dVid,
+      bound: dBound,
+      dur: Math.round(dDur),
+      why: dWhy,
+    };
+  }
+  return dBound > 0 || factor > 1;
 }
 
 /**
@@ -1487,12 +1657,21 @@ export function installMediaLogRecorder(doc: Document): void {
     try {
       const u = String(self["__xxtUrl"] ?? "");
       if (/multimedia\/log/.test(u)) {
+        const oid = /objectId=([^&]+)/.exec(u)?.[1] ?? "";
+        const pt = Number(/playingTime=(\d+)/.exec(u)?.[1] ?? 0);
+        const dur = Number(/duration=(\d+)/.exec(u)?.[1] ?? 0);
+        /**
+         * ⚠️ **send 时就先记一条**（2026-12-23 16:5x 修「lastMediaLog 恒 0/0」）。
+         *
+         * 原来只在 XHR `load` 里写 `__xxtMediaLog` —— 但回退守卫
+         * （`installLogRollbackGuard`）会把低于 floor 的心跳**直接拦掉、不调用真正的 send**，
+         * 于是 load 永远不发生 → `mlog` 恒 null → App 卡在「等进度上报落地（0/0）」。
+         * 现在 send 时就记（拦截也记），load 回来再补 `passed`。
+         */
+        w["__xxtMediaLog"] = { oid, pt, dur, passed: false, at: Date.now() };
         self["addEventListener"] instanceof Function &&
           (self["addEventListener"] as (ev: string, fn: () => void) => void)("load", () => {
             try {
-              const oid = /objectId=([^&]+)/.exec(u)?.[1] ?? "";
-              const pt = Number(/playingTime=(\d+)/.exec(u)?.[1] ?? 0);
-              const dur = Number(/duration=(\d+)/.exec(u)?.[1] ?? 0);
               let passed = false;
               try {
                 const body = JSON.parse(String(self["responseText"] ?? ""));
@@ -1500,8 +1679,7 @@ export function installMediaLogRecorder(doc: Document): void {
               } catch {
                 passed = false;
               }
-              const rec: MediaLog = { oid, pt, dur, passed, at: Date.now() };
-              w["__xxtMediaLog"] = rec;
+              w["__xxtMediaLog"] = { oid, pt, dur, passed, at: Date.now() };
             } catch {
               /* ignore */
             }
@@ -1583,7 +1761,42 @@ export function rollbackBlockedCount(): number {
   return rollbackBlocked;
 }
 
+/**
+ * **本机进度底快照**（objectId → 历史最大 `playingTime` 秒）。
+ *
+ * 宿主（Android 侧 `ShuakeProgressStore`）定期把它落盘到 SharedPreferences：
+ * `localStorage` 会随 WebView 清缓存/换域/重装丢失，丢了就等于护栏失效，
+ * 第一跳 `playingTime≈5` 又会把服务端的满进度盖掉。
+ */
+export function progressFloorSnapshot(): Record<string, number> {
+  return readFloorMap();
+}
+
+/**
+ * **宿主回灌进度底**（冷启动 / 换课 / 页面重建时调用）。
+ *
+ * 只抬不降：已有更大的底不会被覆盖。返回实际抬升的条数，用于日志。
+ */
+export function seedProgressFloors(map: Record<string, number>): number {
+  const cur = readFloorMap();
+  let n = 0;
+  for (const k of Object.keys(map ?? {})) {
+    const v = Number(map[k]);
+    if (!k || !Number.isFinite(v) || v <= 0) continue;
+    if ((cur[k] ?? 0) >= v) continue;
+    cur[k] = Math.round(v);
+    n += 1;
+  }
+  if (n > 0) writeFloorMap(cur);
+  return n;
+}
+
 export function installLogRollbackGuard(doc: Document): void {
+  hookOneRollbackDoc(doc);
+  for (const entry of collectDocs(doc)) hookOneRollbackDoc(entry.d);
+}
+
+function hookOneRollbackDoc(doc: Document): void {
   const w = doc.defaultView as unknown as Record<string, unknown> | null;
   if (!w || w["__xxtRollbackHooked"]) return;
   const P = w["XMLHttpRequest"] as { prototype: Record<string, unknown> } | undefined;
@@ -1615,12 +1828,32 @@ export function installLogRollbackGuard(doc: Document): void {
         if (oid && dur > 2) {
           const map = readFloorMap();
           const floor = map[oid] ?? 0;
-          /** 这节在本机已经刷到过接近完成 → 任何明显更小的上报一律拦下。 */
-          const finishedBefore = floor >= dur - 2;
-          if (finishedBefore && pt < floor - 5) {
+          /**
+           * **2026-12-21 改：任何「低于本机历史最大值」的上报都拦**，不再只拦已完成的节。
+           *
+           * 旧规则要求 `floor >= dur - 2`（这节已经刷满）才动手，于是刷到
+           * 900/1167 的半截节被重新打开、页面从 0 起步报 `playingTime≈5`
+           * 时**照样放行** —— 服务端那 900 被改成 5，进度直接缩水（用户反馈的
+           * 「进度越刷越少」「提交又覆盖学习通进度」就是这个）。
+           *
+           * 现在只要比历史最大值低 3 秒以上就拦：这节没满就合成 `isPassed:false`
+           * （页面继续播、继续报更高的值），已满就合成 `isPassed:true`（页面收工，
+           * 服务端那份满进度保住）。
+           */
+          const passedBefore = floor >= dur - 2;
+          /**
+           * **2026-12-22：初始化心跳（playingTime≈0、isdrag=3）放行。**
+           *
+           * 页面重新加载时会先发一条 pt=0 的"初始化心跳"，服务端只是回一次当前判定
+           * （它按已存的 lastTime 取最大，不会被 0 覆盖）。而我们之前把它也拦了：
+           * 真机日志 `已拦住 8 条进度回退上报` 正是这些 pt=0 —— 结果重载记账这条唯一
+           * 稳定路径被自己的护栏掐断（2.6 节当初能记上，就是靠这条初始化心跳返回 PASS）。
+           */
+          const isInitBeat = pt <= 1;
+          if (!isInitBeat && floor > 0 && pt < floor - 3) {
             rollbackBlocked += 1;
             const body = JSON.stringify({
-              isPassed: true,
+              isPassed: passedBefore,
               videoTimeLimit: false,
               hasJobLimit: false,
             });
@@ -1665,10 +1898,21 @@ export function installLogRollbackGuard(doc: Document): void {
 
 /** 读最近一次上报记录（没有就返回 null）。 */
 export function lastMediaLog(doc: Document): MediaLog | null {
-  const w = doc.defaultView as unknown as Record<string, unknown> | null;
-  const v = w?.["__xxtMediaLog"];
-  if (!v || typeof v !== "object") return null;
-  return v as MediaLog;
+  /**
+   * ⚠️ **要递归找**（2026-12-23 18:3x 修「lastMediaLog 恒 0/0」）：
+   * 心跳是视频 iframe 发的，录制器把 `__xxtMediaLog` 写在 **iframe 的 window** 上；
+   * 这里若只读顶层 `doc.defaultView`. 永远读不到。改成遍历所有同源 doc，取最新一条。
+   */
+  let best: MediaLog | null = null;
+  for (const d of allDocs(doc)) {
+    const w = d.defaultView as unknown as Record<string, unknown> | null;
+    const v = w?.["__xxtMediaLog"];
+    if (v && typeof v === "object") {
+      const rec = v as MediaLog;
+      if (!best || (rec.at ?? 0) >= (best.at ?? 0)) best = rec;
+    }
+  }
+  return best;
 }
 
 export function setSpeed(doc: Document, rate: number): SpeedState {
@@ -1678,7 +1922,13 @@ export function setSpeed(doc: Document, rate: number): SpeedState {
    * 媒体层钳到 2x 播放，同时每轮**真实 seek 前跳**（等价人工拖进度条）。
    * 服务端心跳记录的是真实到达的 playingTime，进度按 seek 位置累计。
    */
-  const fastSeek = wanted >= 3;
+  /**
+   * **seek 路径彻底停用**（2026-12-23 实测）：任何对 `currentTime` 的硬写
+   * （含 seek 与原 boost）都会让 `readyState` 掉到 1、播放器**停止发心跳**
+   * （`pt` 全 null），所以"跳进度"这条路在记账上等于自断心跳。
+   * 加速只剩 `playbackRate` 真倍速一条。
+   */
+  const fastSeek = false;
   /** >2x 钳到 2x（见 MAX_MEDIA_SPEED 注释的实测证据）。 */
   const target = Math.min(wanted, MAX_MEDIA_SPEED);
   const vs = videos(doc);

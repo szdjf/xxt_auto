@@ -409,8 +409,23 @@ class WebShell(
     private fun inject(view: WebView?) {
         if (view == null) return
         val script = readInjectScript() ?: return
+        /**
+         * **回灌「进度底」**（2026-12-21 加）。
+         *
+         * 页面每次重建（学习通换章会重建视频 iframe）前，把本地存的
+         * `objectId → 已播秒数` 塞进 `window.__xxtFloorSeed`，
+         * 注入脚本 boot 时读它并写进 localStorage —— 这样即使 WebView 清过缓存，
+         * 护栏也还在，第一跳 `playingTime≈5` 不会把服务端进度盖掉。
+         */
+        val seedJson = try {
+            val uid = state.uidProvider?.invoke() ?: ""
+            if (uid.isBlank()) "{}" else state.progressStore?.floorSeedJson(uid) ?: "{}"
+        } catch (e: Exception) {
+            "{}"
+        }
         // 必须用字符串拼接而不是 Kotlin 字符串模板：脚本里含 $ 会被模板引擎吃掉
-        val wrapped = "(function(){try{" + script +
+        val wrapped = "(function(){try{window.__xxtFloorSeed=$seedJson;}catch(e){}})();" +
+            "(function(){try{" + script +
             "\n}catch(e){try{XXT.report(JSON.stringify({kind:'error',msg:'inject failed: '+String(e&&e.message||e)}))}catch(_){}}})();"
         view.evaluateJavascript(wrapped) { result ->
             state.addLog("shell", "debug", "注入执行返回：${result ?: "null"}")

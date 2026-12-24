@@ -1,6 +1,8 @@
 package top.xxtauto.app.app
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import top.xxtauto.app.llm.LlmProviders
 import android.util.Log
 import androidx.compose.runtime.getValue
@@ -214,6 +216,18 @@ class AppState {
     var onMarkCourseEmpty: ((String) -> Unit)? = null
 
     /**
+     * **刷课进度持久化**（2026-12-21 加，治「进度清零 / 被 0 覆盖」）。
+     *
+     * 由 `MainActivity` 在 onCreate 里注入；为空时所有合并逻辑退化为原行为。
+     */
+    var progressStore: top.xxtauto.app.shuake.ShuakeProgressStore? = null
+
+    /** 当前登录 uid（宿主提供，用于按账号隔离进度，换号不串数据）。 */
+    var uidProvider: (() -> String)? = null
+
+    private fun uidNow(): String = uidProvider?.invoke() ?: ""
+
+    /**
      * **章节拉到且全部完成 → 通知宿主自动归档**（2026-12-01 加，需求二）。
      *
      * 参数：`courseId`、章节数。
@@ -226,6 +240,18 @@ class AppState {
      * 记不记最终由宿主决定（用户已手动移回过的课不再自动归档）。
      */
     var onMarkCourseDone: ((String, Int) -> Unit)? = null
+
+    /**
+     * **已归档课程「复活」回调**（2026-12-22 加）。
+     *
+     * 归档判定只在「判定成立那一刻」触发一次；如果之后服务端进度回退
+     * （2026-12-22 实测 87→71，十几节退回待完成），那门课会一直躺在「已刷完」区、
+     * 主线里再也看不到 → 用户以为刷完了。
+     *
+     * 所以每次重新拉到章节、发现它并不满足归档条件时，让宿主把它从
+     * `doneCourseIds` 摘掉放回主线。参数：课程 id、待完成章节数。
+     */
+    var onUnmarkCourseDone: ((String, Int) -> Unit)? = null
 
     /** WebView 能不能返回（顶栏「‹ 返回」按钮用）。 */
     var canGoBack by mutableStateOf(false)
@@ -1208,8 +1234,20 @@ class AppState {
     fun addLog(source: String, level: String, msg: String) {
         val text = msg.trim()
         if (text.isEmpty()) return
-        logs.add(LogItem(System.currentTimeMillis(), source, level, text))
-        while (logs.size > MAX_LOGS) logs.removeAt(0)
+        /**
+         * **写日志必须回主线程**（2026-12-21 修 `ConcurrentModificationException`）。
+         *
+         * 真机实测 12:23 崩过一次：`java.util.ConcurrentModificationException at
+         * SnapshotStateList.kt:341`，进程直接死、刷课中断。
+         *
+         * 原因：`logs` 是 Compose 的 `SnapshotStateList`，**不是线程安全的**。
+         * 而这里会被三方同时写：UI 线程（用户操作）、刷课轮询线程（每 2 秒）、
+         * bridge 线程（注入脚本上报）。UI 正在遍历渲染时另一个线程 `add/removeAt`，
+         * 就会踩崩。
+         *
+         * 现在：非主线程一律 `post` 到主线程再改，UI 遍历与写入都在同一线程，冲突消失。
+         */
+        appendLog(source, level, text)
         // 同时打到 logcat：MIUI 上 adb 截图被限制，logcat 是唯一可靠的自动化验证通道
         when (level.lowercase()) {
             "error" -> Log.e(TAG, "[$source] $text")
@@ -1219,7 +1257,22 @@ class AppState {
         }
     }
 
-    fun clearLogs() = logs.clear()
+    private val logPoster = Handler(Looper.getMainLooper())
+
+    /** 真正改列表的地方（只在主线程执行）。 */
+    private fun appendLog(source: String, level: String, text: String) {
+        val item = LogItem(System.currentTimeMillis(), source, level, text)
+        val doIt = {
+            logs.add(item)
+            while (logs.size > MAX_LOGS) logs.removeAt(0)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) doIt() else logPoster.post(doIt)
+    }
+
+    fun clearLogs() {
+        val doIt = { logs.clear() }
+        if (Looper.myLooper() == Looper.getMainLooper()) doIt() else logPoster.post(doIt)
+    }
 
     /**
      * **把题目缓存里的选项打出来**（2026-11-29 诊断「选项只显示 A. B. 没内容」）。
@@ -1523,6 +1576,25 @@ class AppState {
             "shuakeChapters" -> onShuakeChapters(obj)
             "shuakeTasks" -> onShuakeTasks(obj)
             "shuakeSpeed" -> onShuakeSpeed(obj)
+            /**
+             * **进度底回执**（2026-12-21 加）：把页面里的 `objectId → 已播秒数`
+             * 合并落盘（只抬不降）。下次进章节/重启 App 靠它回灌防线。
+             */
+            "shuakeFloors" -> {
+                try {
+                    val uid = uidNow()
+                    val f = obj.optJSONObject("floors")
+                    if (uid.isNotBlank() && f != null) {
+                        val m = mutableMapOf<String, Int>()
+                        for (k in f.keys()) {
+                            val v = f.optInt(k, 0)
+                            if (v > 0) m[k] = v
+                        }
+                        if (m.isNotEmpty()) progressStore?.mergeFloors(uid, m)
+                    }
+                } catch (_: Exception) {
+                }
+            }
             "shuakeNext" -> {
                 val ok = obj.optBoolean("ok", false)
                 addLog("shuake", "info", if (ok) "已点下一节" else "没找到下一节按钮")
@@ -1970,8 +2042,38 @@ class AppState {
         shuake.chapterFetchStarted = false
         shuake.courseEnc = obj.optString("enc").takeIf { it.isNotBlank() }
         // 页头「已完成任务点: X/Y」总进度（2026-12-16 加，章节没整章过时也能量出真实进度）
-        shuake.pointsDone = obj.optInt("pointsDone", 0)
-        shuake.pointsTotal = obj.optInt("pointsTotal", 0)
+        /**
+         * **只增不减**（2026-12-21 改，治「APP 进度清零」）。
+         *
+         * 原来是 `pointsDone = optInt("pointsDone", 0)`：只要这次响应没带字段、
+         * 或课程空/解析失败，进度立刻掉成 0，界面看着像被清零了。
+         * 现在：服务端没给 → 保留旧值；服务端给了 → 与本地落盘值取 max。
+         */
+        /** 本次服务端响应的任务点真值（-1 = 没带字段）；归档判据只认这个，不认合并后的本地值。 */
+        var srvDone = -1
+        var srvTotal = -1
+        run {
+            val cid = shuake.selectedCourse?.courseId ?: ""
+            val uid = uidNow()
+            val sDone = obj.optInt("pointsDone", -1)
+            val sTotal = obj.optInt("pointsTotal", -1)
+            srvDone = sDone
+            srvTotal = sTotal
+            val stored = if (cid.isNotBlank() && uid.isNotBlank()) progressStore?.points(uid, cid) else null
+            val mergedDone = maxOf(
+                if (sDone >= 0) sDone else shuake.pointsDone,
+                stored?.first ?: 0,
+            )
+            val mergedTotal = maxOf(
+                if (sTotal > 0) sTotal else shuake.pointsTotal,
+                stored?.second ?: 0,
+            )
+            shuake.pointsDone = mergedDone
+            shuake.pointsTotal = mergedTotal
+            if (cid.isNotBlank() && uid.isNotBlank()) {
+                progressStore?.savePoints(uid, cid, mergedDone, mergedTotal)
+            }
+        }
         shuake.phase = "选章节"
         /**
          * **区分「确实没内容」和「拉取失败」**（2026-11-05 修）。
@@ -2012,10 +2114,12 @@ class AppState {
          * 其余「不要归档」的闸门（不用刷 / 手动移回过 / 已在名单里）
          * 在宿主 `MainActivity.state.onMarkCourseDone` 里统一判，不在这里重复。
          */
-        if (top.xxtauto.app.shuake.ShuakeArchive.shouldAutoArchive(list)) {
-            shuake.selectedCourse?.courseId?.takeIf { it.isNotBlank() }?.let { cid ->
-                onMarkCourseDone?.invoke(cid, list.size)
-            }
+        val curCid = shuake.selectedCourse?.courseId?.takeIf { it.isNotBlank() }
+        if (top.xxtauto.app.shuake.ShuakeArchive.shouldAutoArchive(list, srvDone, srvTotal)) {
+            curCid?.let { cid -> onMarkCourseDone?.invoke(cid, list.size) }
+        } else if (curCid != null && curCid in shuake.doneCourseIds && list.isNotEmpty()) {
+            /** 归档后服务端回退 / 仍有待完成 → 摘掉「已刷完」，放回主线（自愈）。 */
+            onUnmarkCourseDone?.invoke(curCid, openCount)
         }
         shuake.statusText = when {
             list.isNotEmpty() ->
@@ -2257,10 +2361,34 @@ class AppState {
         shuake.duration = obj.optInt("duration", 0)
         shuake.docProgress = obj.optInt("docProgress", 0)
         shuake.sectionDone = obj.optBoolean("sectionDone", false)
+        checkArchiveAfterSectionDone()
         obj.optString("autoAction", "").takeIf { it.isNotBlank() }?.let {
             shuake.autoActionText = it
         }
         watchShuakeStall()
+    }
+
+    /**
+     * **刷课中「整课刷完」即时判定**（2026-12-22 加）。
+     *
+     * 原来只有 `onShuakeChapters`（进课时拉一次章节）会判 `shouldAutoArchive`。
+     * 刷课中途自动推进把最后一节刷完，宿主手里还是进课那刻的旧快照 →
+     * 课程继续挂在主线，必须退出重进才会归档（实测 2026-12-22）。
+     *
+     * 这里在每节上报 `sectionDone=true` 时即时重算：把**当前节**视作已完成
+     * （不改写列表，避免误标 `finished` 影响后续跳章），其余章节全绿 → 归档。
+     */
+    private fun checkArchiveAfterSectionDone() {
+        if (!shuake.sectionDone) return
+        val list = shuake.chapters
+        if (list.isEmpty()) return
+        val curId = shuake.selectedChapter?.chapterId ?: return
+        if (curId.isBlank()) return
+        val allDone = list.all { it.finished || it.chapterId == curId }
+        if (!allDone) return
+        val cid = shuake.selectedCourse?.courseId?.takeIf { it.isNotBlank() } ?: return
+        if (cid in shuake.doneCourseIds || cid in shuake.noBrushCourseIds || cid in shuake.doneReturnCourseIds) return
+        onMarkCourseDone?.invoke(cid, list.size)
     }
 
     /**
