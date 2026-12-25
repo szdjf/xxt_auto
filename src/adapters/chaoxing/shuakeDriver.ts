@@ -1472,7 +1472,14 @@ export function installVideoProgressBoost(doc: Document, factor: number): boolea
          * 等 `isPassed` 回执出现（宿主把它写进 `__xxtCreditSeen`）才放开到片尾。
          */
         const credited = !!(w["__xxtCreditSeen"]);
-        const capRatio = credited ? 1 : 0.95;
+        /**
+         * **未记账前的读数上限可调**（2026-12-25 加）：`window.__xxtBoostCap`（0.5~1），默认 0.95。
+         * 实测 3x 到 0.95×dur 就卡住（4.4 节 742/782=94.9%，isPassed 一直 false）；
+         * 2x 是播到 100% 才记上 → 把上限抬到 0.99 才能让 3x 也摸到能记账的位置。
+         */
+        const capRaw = Number((w as Record<string, unknown>)["__xxtBoostCap"] ?? 0);
+        const capUncredited = capRaw >= 0.5 && capRaw <= 1 ? capRaw : 0.95;
+        const capRatio = credited ? 1 : capUncredited;
         /**
          * **缓冲感知上限**（2026-12-23 加，这是"稳且 >2x"的关键）。
          *
