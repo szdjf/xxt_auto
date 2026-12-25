@@ -2059,6 +2059,9 @@ class AppState {
             val sTotal = obj.optInt("pointsTotal", -1)
             srvDone = sDone
             srvTotal = sTotal
+            /** 平台原值单独存一份，界面和合并值（本地累计）分开显示（2026-12-25 加）。 */
+            if (sDone >= 0) shuake.pointsSrvDone = sDone
+            if (sTotal > 0) shuake.pointsSrvTotal = sTotal
             val stored = if (cid.isNotBlank() && uid.isNotBlank()) progressStore?.points(uid, cid) else null
             val mergedDone = maxOf(
                 if (sDone >= 0) sDone else shuake.pointsDone,
@@ -2332,10 +2335,30 @@ class AppState {
             chapters.drop(idx + 1).firstOrNull { !it.finished }
         }
         if (next == null) {
-            addLog("shuake", "info", "已是最后一章 —— 自动刷课完成 ✅")
-            shuake.autoRunning = false
-            shuake.phase = "完成"
-            shuake.statusText = "本课程章节全部刷完"
+            /**
+             * **「本地章节全绿」≠「平台已记账」**（2026-12-25 加）。
+             *
+             * 实测：章节列表全标 finished、界面写「本课程章节全部刷完」，
+             * 但服务端页头只认 69/109（本地合并值 87/109）—— 差 18 个任务点。
+             * 现在按平台原值区分：没刷满就明确说「平台还差 N 个」，别报「刷完」。
+             */
+            val srvTotal = shuake.pointsSrvTotal
+            val srvDone = shuake.pointsSrvDone
+            if (srvTotal > 0 && srvDone < srvTotal) {
+                addLog(
+                    "shuake", "warn",
+                    "本地章节都走完了，但平台只确认 $srvDone/$srvTotal —— 还差 ${srvTotal - srvDone} 个任务点，已暂停",
+                )
+                shuake.autoRunning = false
+                shuake.phase = "完成"
+                shuake.statusText =
+                    "平台确认 $srvDone/$srvTotal 任务点（差 ${srvTotal - srvDone} 个）—— 本地显示完成不算数"
+            } else {
+                addLog("shuake", "info", "已是最后一章 —— 自动刷课完成 ✅")
+                shuake.autoRunning = false
+                shuake.phase = "完成"
+                shuake.statusText = "本课程章节全部刷完"
+            }
             return
         }
         addLog("shuake", "info", "宿主切下一章（$source）：${next.index} ${next.title}")

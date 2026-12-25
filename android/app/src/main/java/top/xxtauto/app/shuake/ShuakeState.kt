@@ -133,6 +133,16 @@ class ShuakeState {
     var pointsDone by mutableStateOf(0)
     var pointsTotal by mutableStateOf(0)
 
+    /**
+     * **平台确认的任务点进度**（服务端页头原值，2026-12-25 加）。
+     *
+     * `pointsDone/pointsTotal` 是 max(本地落盘, 服务端) 的合并值（防「进度清零」），
+     * 实测出现「本地 87 / 平台 69」的假完成 —— 这里单独存一份服务端原值，
+     * 界面把「平台确认」和「本地累计」分开显示，不再拿本地值冒充平台记账。
+     */
+    var pointsSrvDone by mutableStateOf(0)
+    var pointsSrvTotal by mutableStateOf(0)
+
     var selectedCourse by mutableStateOf<ShuakeCourse?>(null)
     var selectedChapter by mutableStateOf<ShuakeChapter?>(null)
 
