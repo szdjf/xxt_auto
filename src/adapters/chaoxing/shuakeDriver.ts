@@ -1455,7 +1455,13 @@ export function installVideoProgressBoost(doc: Document, factor: number): boolea
           w["__xxtBoostBase"] = base;
         }
         const el = Math.max(0, (nowMs() - base.at) / 1000);
-        const fake = base.real + el * PROGRESS_SPEED;
+        /**
+         * **放大速率可调**（2026-12-25 加）：`window.__xxtBoostSpeed`（1~10），默认 3。
+         * 冷却后测「2.5x」这类中间档不用重编：CDP 给每个同源 window 设 `__xxtBoostSpeed=2.5` 即可。
+         */
+        const speedRaw = Number((w as Record<string, unknown>)["__xxtBoostSpeed"] ?? 0);
+        const boostSpeed = speedRaw > 1 && speedRaw <= 10 ? speedRaw : PROGRESS_SPEED;
+        const fake = base.real + el * boostSpeed;
         /** 上限 97%：留 3% 余量防提前 ended，同时让心跳能报到 ≥90%（服务端判 PASS 的门槛）。 */
         /**
          * **记账前压住进度**（2026-12-22 加，解决"视频先结束、计数器还没到 90%"）。
