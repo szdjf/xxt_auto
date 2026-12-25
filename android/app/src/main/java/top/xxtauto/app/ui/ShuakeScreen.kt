@@ -210,15 +210,29 @@ fun ShuakeScreen(
                     it.isNotBlank() && !it.contains("未完成") && !it.contains("个章节") &&
                         !it.contains("个任务")
                 }
+                /**
+                 * **2026-12-25：平台确认 vs 本地累计分开显示**。
+                 *
+                 * `pointsDone/pointsTotal` 是 max(本地落盘, 平台) 的合并值（防清零），
+                 * 实测「本地 87 / 平台 69」—— 直接把合并值当进度会把本地当成平台已确认。
+                 * 现在有平台原值时主数字用平台值，本地合并值只在不同的时候作为副行提示。
+                 */
+                val srvOn = scopeUnit == "个任务点" && state.pointsSrvTotal > 0
+                val shownDone = if (srvOn) state.pointsSrvDone else scopeDone
+                val shownTotal = if (srvOn) state.pointsSrvTotal else scopeTotal
+                val localExtra = if (srvOn && (state.pointsDone != state.pointsSrvDone || state.pointsTotal != state.pointsSrvTotal)) {
+                    "本地累计 ${state.pointsDone} / ${state.pointsTotal}（含未确认，以平台为准）"
+                } else null
                 ProgressAnchor(
                     unit = scopeUnit,
-                    done = scopeDone,
-                    total = scopeTotal,
+                    done = shownDone,
+                    total = shownTotal,
                     hint = extraHint.orEmpty(),
                     // FR-09c 双进度：有章节测验时第二行显示「测验 a/b 已交」。
                     secondLine = if (state.workTotal > 0) {
                         "测验 ${state.workDone} / ${state.workTotal} 已交"
                     } else null,
+                    localLine = localExtra,
                 )
             } else {
                 Column(Modifier.padding(XxtDimens.spaceMd)) {
@@ -1201,6 +1215,8 @@ private fun ProgressAnchor(
     hint: String,
     /** FR-09c：第二行进度（测验已交数）；null = 不显示。 */
     secondLine: String? = null,
+    /** 2026-12-25：本地累计副行（与平台确认值不一致时才给）；null = 不显示。 */
+    localLine: String? = null,
 ) {
     val rest = (total - done).coerceAtLeast(0)
     val ratio = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
@@ -1257,6 +1273,15 @@ private fun ProgressAnchor(
                 secondLine,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.xxt.textSecondary,
+            )
+        }
+        /** 2026-12-25：本地累计与平台确认不一致时的副行（主数字已用平台值）。 */
+        if (localLine != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                localLine,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.xxt.textTertiary,
             )
         }
         if (hint.isNotBlank()) {

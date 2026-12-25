@@ -190,6 +190,14 @@ eadChaptersFromDom 读活的 DOM。
     private var captchaRetryRound = 0
 
     /**
+     * **验证码通知去重时间戳**（2026-12-25 加）。
+     *
+     * 验证页每次 onPageReady 都会再进来一次；没 Key（或自动识别失败）时
+     * 不能每次都弹通知，60 秒内只弹一次。
+     */
+    private var lastCaptchaNotifyAt = 0L
+
+    /**
      * **后台刷课驱动**（2026-11-27 加，修「退出软件刷课就停」）。
      *
      * Activity 退后台后 Chromium 节流隐藏 WebView 的 JS 定时器，
@@ -540,11 +548,11 @@ eadChaptersFromDom 读活的 DOM。
      * 3 轮还不过就停自动、弹系统通知，等用户点开 App 手动输一次。
      * 通知失败（没授权/渠道被关）只吞掉，不影响刷课主流程。
      */
-    private fun notifyCaptchaNeeded() {
+    private fun notifyCaptchaNeeded(customText: String? = null) {
         try {
             val nm = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
             val title = "刷课被验证码拦住了"
-            val text = "自动识别 3 次没通过，点开 App 手动输一次就能继续刷"
+            val text = customText ?: "自动识别 3 次没通过，点开 App 手动输一次就能继续刷"
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 nm.createNotificationChannel(
                     android.app.NotificationChannel(
@@ -573,6 +581,28 @@ eadChaptersFromDom 读活的 DOM。
             state.addLog("shuake", "info", "已发通知：验证码需要人工确认")
         } catch (e: Throwable) {
             state.addLog("shuake", "debug", "验证码通知没发出去：${e.message}")
+        }
+    }
+
+    /**
+     * **验证页拦路 → 暂停自动推进 + 弹通知**（2026-12-25 加）。
+     *
+     * 12-24 23:59 被 `antispiderShowVerify.ac` 拦在验证页后，宿主 tick 继续空转、
+     * 页面永远加载不完，直到 12-25 10:45 用户来问才发现 —— 整整 10 小时 50 分钟
+     * 没有任何告警。现在只要走到验证页且没法自动过，就把 `autoRunning` 关掉
+     * （下一轮 tick 会给页面发 `shuakeAuto{on:false}` 并停掉保活服务），
+     * 同时弹系统通知；通知 60 秒内只弹一次（验证页每次 onPageReady 都会重复进来）。
+     */
+    private fun pauseAutoForCaptcha(text: String) {
+        val wasRunning = state.shuake.autoRunning
+        state.shuake.autoRunning = false
+        if (wasRunning) {
+            state.addLog("shuake", "warn", "已暂停自动刷课（等手动过验证码）")
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastCaptchaNotifyAt > 60_000L) {
+            lastCaptchaNotifyAt = now
+            notifyCaptchaNeeded(text)
         }
     }
 
@@ -3321,18 +3351,20 @@ eadChaptersFromDom 读活的 DOM。
              */
             state.showShuakeWeb = true
             state.shuake.statusText =
-                "验证码自动识别没成功 —— 已把网页显示出来，请手动输入验证码"
+                "验证码自动识别没成功 —— 已暂停自动刷课并显示网页，请手动输入验证码"
             state.addLog(
                 "shuake", "warn",
                 "验证码自动识别 2 次失败，已自动显示网页，请手动输一次",
             )
+            pauseAutoForCaptcha("验证码自动识别 2 次失败，已暂停自动刷课")
             return
         }
         val cfg = llmConfig()
         if (cfg.apiKey.isBlank()) {
             state.shuake.phase = "需人工验证"
-            state.shuake.statusText = "没配模型 Key，无法自动识别验证码（去设置页填一个）"
-            state.addLog("shuake", "warn", "没 Key，跳过自动识别")
+            state.shuake.statusText = "没配模型 Key，验证码需手动输入；自动刷课已暂停"
+            state.addLog("shuake", "warn", "没 Key，跳过自动识别 → 暂停自动刷课并通知")
+            pauseAutoForCaptcha("没配模型 Key，验证码要手动输；已暂停自动刷课")
             return
         }
         /**
@@ -3593,8 +3625,8 @@ eadChaptersFromDom 读活的 DOM。
                         }
                         state.addLog("shuake", "warn", "验证码连续 3 次没通过 → 停止自动，转人工（并发通知提醒）")
                         state.showShuakeWeb = true
-                        state.shuake.statusText = "验证码自动识别 3 次没通过，请手动输一次"
-                        notifyCaptchaNeeded()
+                        state.shuake.statusText = "验证码自动识别 3 次没通过，请手动输一次（自动刷课已暂停）"
+                        pauseAutoForCaptcha("自动识别 3 次没通过，点开 App 手动输一次就能继续刷")
                         /**
                          * ⚠️⚠️ **只填值，不自动提交**（2026-11-10 改，修「提交后循环弹窗」）。
                          *
