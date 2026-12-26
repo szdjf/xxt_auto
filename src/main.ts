@@ -640,7 +640,26 @@ try {      const el = document.querySelector<HTMLInputElement>("#enc");      if 
     /**     * **手动换挡要同步更新自锁目标**（2026-11-09 加）。     *     * 否则用户点 2x、而自锁里还是 16x，`playbackRate` 会被     * 静默改写回 16 —— 用户会觉得"点了没反应"。     * ⚠️ 自锁目标钳到媒体层上限（2026-11-12）：极速档 rate=3 时     *    媒体实际只能 2x，守卫目标若是 3 会把 2x 写回 3 造成拉锯。     */    guardTargetRate = Math.min(rate, MAX_MEDIA_SPEED);
     /**     * **用户手动选档 → 暂停自动试探**（2026-11-13 加）。     *     * 自适应本来会在 1x / 2x / 极速 之间自己升降；     * 但用户明确点了某一档时，应该**尊重手动选择**，别过几秒又给改回去。     * 这里让探针冷静 10 轮（约 30 秒），并同步档位索引。     */    noteManualSpeed();    const manualIdx = AUTO_TIERS.indexOf(wanted);    if (manualIdx >= 0) autoTierIdx = manualIdx;
     /** 自动刷课开着时，让它后续每轮也用这个新倍速。 */    if (autoOn) {      autoRate = wanted;      saveAuto({ rate: wanted });    }    const st = setSpeed(document, wanted);    report({ kind: "shuakeSpeed", ...st });    reportLog(      "info",      `倍速 ${st.rate}x（video ${st.videoCount} 个，${st.playing ? "播放中" : "未播放"}，` +        `${st.currentTime}/${st.duration}s）`,    );  });
-  /**   * 读当前倍速/播放状态。   *   * ⚠️ **2026-11-08 修「选了 16x 但 UI 显示 1.0x」**。   *   * 原来用 `readSpeed(document)`，它只读 `videos(doc)[0].playbackRate`。   * 但页面里可能有多个 video（顶层占位 + iframe 内真播放器），   * `readSpeed` 读到的那个 1.0x 的，跟 `setSpeed` 设倍速的那个不是同一个。   *   * 现在改用 `setSpeed(document, 当前目标倍速)` —— 与自动刷课 `autoTick`   * **同一份数据、同一个 video 列表**，且顺手把倍速保持住（幂等，不会重复点控件）。   */  registerCommand("shuakeStatus", () => {    /**     * ⚠️ **纯读，不调 setSpeed**（2026-11-08 修「点一次看一秒」）。     *     * 上一版让 2 秒一次的 `shuakeStatus` 也走 `setSpeed()` 去"保持倍速"。     * 但 `setSpeed` 会点页面倍速控件、改 `playbackRate`，学习通自己的     * 播放器状态机会把它当成一次交互 → 视频被暂停、currentTime 归零。     * 这就是用户截图里「点一次看一秒」、autoTick 日志 `t=0↔1` 反复重置的来源。     *     * 状态轮询就该只轮询。倍速由 `shuakeSetSpeed` 和 `autoTick` 负责设置。     */    const st = readSpeed(document);
+  /**   * 读当前倍速/播放状态。   *   * ⚠️ **2026-11-08 修「选了 16x 但 UI 显示 1.0x」**。   *   * 原来用 `readSpeed(document)`，它只读 `videos(doc)[0].playbackRate`。   * 但页面里可能有多个 video（顶层占位 + iframe 内真播放器），   * `readSpeed` 读到的那个 1.0x 的，跟 `setSpeed` 设倍速的那个不是同一个。   *   * 现在改用 `setSpeed(document, 当前目标倍速)` —— 与自动刷课 `autoTick`   * **同一份数据、同一个 video 列表**，且顺手把倍速保持住（幂等，不会重复点控件）。   */  registerCommand("shuakeStatus", () => {    /**     * ⚠️ **纯读，不调 setSpeed**（2026-11-08 修「点一次看一秒」）。     *     * 上一版让 2 秒一次的 `shuakeStatus` 也走 `setSpeed()` 去"保持倍速"。     * 但 `setSpeed` 会点页面倍速控件、改 `playbackRate`，学习通自己的     * 播放器状态机会把它当成一次交互 → 视频被暂停、currentTime 归零。     * 这就是用户截图里「点一次看一秒」、autoTick 日志 `t=0↔1` 反复重置的来源。     *     * 状态轮询就该只轮询。倍速由 `shuakeSetSpeed` 和 `autoTick` 负责设置。     */
+    /**
+     * 🔧 4.3.41（2026-12-26）：自动刷课暂停时也要保住用户选的档位。
+     *
+     * 真机现场（6.6 节）：UI 上 2x 亮着，但自动刷课已暂停 → 没人去设 playbackRate，
+     * 页面起播/换线路又把它重置回 1x → 显示「2x / 实测 1.0x」，视频真的按 1x 播。
+     * 这里在 2 秒一次的状态轮询里做**只写 playbackRate** 的保速：不点页面控件、
+     * 不调 setSpeed，避免触发播放器状态机（那才是「点一次看一秒」的原因）。
+     */
+    const keepRate = Math.min(selectedRate, MAX_MEDIA_SPEED);
+    if (autoTimer === null && keepRate > 1) {
+      for (const v of videoElementsAll()) {
+        try {
+          if (Math.abs(v.playbackRate - keepRate) > 0.001) v.playbackRate = keepRate;
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const st = readSpeed(document);
     /**     * ⚠️ **用户点过播放、但视频还没真的起来** → 帮一次（2026-12-02 加）。     *     * 触发场景：《大学体育5》1.3 这类 `preload="none"` 的视频，点「播放本节」时     * 元数据还在下载，`play()` 必然落空。`ensurePlaying` 已挂 `loadedmetadata` 自愈，     * 但如果元数据到得慢、或那次回调没赶上，就需要再兜一层。     *     * 这里**只在用户明确点过播放**（`__xxtWantPlay` 为 true）且当前确实暂停时才补，     * 不做无条件播放 —— 保证「用户点暂停后不会被轮询偷偷播起来」。     * 一旦真播起来就清标记，恢复正常纯读语义。     */    const w = window as unknown as Record<string, unknown>;    if (w["__xxtWantPlay"] === true) {      if (st.playing) {        w["__xxtWantPlay"] = false;      } else {        try { ensurePlaying(document); } catch { /* ignore */ }      }    }    report({      kind: "shuakeSpeed",      ...st,      auto: autoTimer !== null,      autoAction: stateLastAutoAction || undefined,      /** 2026-12-01：让 2 秒轮询也带文档进度，文档类进度条才会动。 */      docProgress: st.docProgress,      sectionDone: st.sectionDone,      manualPlaying: !!(window as unknown as Record<string, unknown>)["__xxtManualPlay"],    });  });
   /** 自动刷课最近一次动作（给 shuakeStatus 一起带上去，UI 能看到）。 */  let stateLastAutoAction: string | null = null;
   /**   * 手动播放 / 暂停（2026-12-01 修「点了播放本节按钮还是播放本节、进度条不动」）。   *   * 原实现无条件 `ensurePlaying()`，而且暂停自愈守卫只在自动刷课开着时才挂 ——   * 手动点"播放"后学习通播放器马上 `pause()` + `currentTime` 归零，   * 2 秒后的状态轮询把 `playing` 改回 false → 按钮又变回"播放本节"。   * 现在手动播放也挂自愈守卫，并支持真正的暂停。   */  registerCommand("shuakePlay", () => {    /**     * 记住「用户希望播放」。视频元数据没下完时 `play()` 会落空，     * 靠 2 秒轮询看到这个标记后补播（真播起来即自动清掉）。     * 见 `shuakeStatus` 里的说明。     */    (window as unknown as Record<string, unknown>)["__xxtWantPlay"] = true;    const started = ensurePlaying(document);
