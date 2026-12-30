@@ -98,8 +98,8 @@ test("详情页 URL 拼装正确", () => {
     "https://mooc1-api.chaoxing.com",
     {
       taskrefId: "55377301",
-      courseId: "<id>",
-      clazzId: "<id>",
+      courseId: "266000002",
+      clazzId: "151000003",
       userId: "100000001",
       encTask: "593efc64",
       vx: "0",

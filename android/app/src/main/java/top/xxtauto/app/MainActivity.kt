@@ -380,8 +380,7 @@ eadChaptersFromDom 读活的 DOM。
                         .find(abs)?.groupValues?.getOrNull(1)
                     ?: ""
                 if (enc.isEmpty()) {
-                    enc = "<enc>"
-                    state.addLog("shuake", "debug", "enc 未从页面取到，用 toOld 常量兜底")
+                    state.addLog("shuake", "debug", "enc 未从页面取到（不再用硬编码常量兜底，enc 因用户/课程而异）")
                 }
 
                 state.addLog(
@@ -2003,7 +2002,7 @@ eadChaptersFromDom 读活的 DOM。
                         val url =
                             "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse" +
                                 "?courseid=${c.courseId}&clazzid=${c.clazzId}" +
-                                "&cpi=${c.cpi}&enc=${enc.ifBlank { "<enc>" }}&ut=s"
+                                "&cpi=${c.cpi}&enc=${enc}&ut=s"
                         val r = top.xxtauto.app.net.SimpleHttp
                             .fetchPageWithWebViewCookies(url = url, paceGapMs = 1_500L)
                         val html = r.body.toString(Charsets.UTF_8)
