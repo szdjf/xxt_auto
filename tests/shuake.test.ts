@@ -19,27 +19,27 @@ import {
 const COURSE_HTML = `
 <html><body>
   <div class="course-list" id="courseList">
-    <div class="course clearfix learnCourse stu_<id>" info="<id>_<cpi>" id="c_<id>">
+    <div class="course clearfix learnCourse stu_158000001" info="158000001_900000001" id="c_268000001">
       <div class="course-cover">
-        <input type="hidden" class="clazzId" name="clazzId" value="<id>"/>
-        <input type="hidden" class="courseId" name="courseId" value="<id>"/>
-        <input type="hidden" class="curPersonId" value="<cpi>"/>
+        <input type="hidden" class="clazzId" name="clazzId" value="158000001"/>
+        <input type="hidden" class="courseId" name="courseId" value="268000001"/>
+        <input type="hidden" class="curPersonId" value="900000001"/>
       </div>
       <div class="course-info">
         <h3 class="inlineBlock">
-          <a class="color1" href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=<id>&clazzid=<id>&cpi=<cpi>&ismooc2=1">
+          <a class="color1" href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=268000001&clazzid=158000001&cpi=900000001&ismooc2=1">
             <span class="course-name overHidden2" style="word-break: break-all;" title="机器学习">机器学习</span>
           </a>
         </h3>
       </div>
     </div>
-    <div class="course clearfix learnCourse stu_<id>" id="c_<id>">
+    <div class="course clearfix learnCourse stu_151000001" id="c_265000001">
       <div class="course-cover">
-        <input type="hidden" class="clazzId" name="clazzId" value="<id>"/>
-        <input type="hidden" class="courseId" name="courseId" value="<id>"/>
+        <input type="hidden" class="clazzId" name="clazzId" value="151000001"/>
+        <input type="hidden" class="courseId" name="courseId" value="265000001"/>
       </div>
       <div class="course-info">
-        <h3><a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=<id>&clazzid=<id>&cpi=<cpi>&x=1">
+        <h3><a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=265000001&clazzid=151000001&cpi=900000001&x=1">
           <span class="course-name overHidden2" title="离散数学">离散数学</span>
         </a></h3>
       </div>
@@ -52,9 +52,9 @@ test("解析课程列表", () => {
   assert.equal(cs.length, 2);
   const c0 = cs[0];
   assert.ok(c0);
-  assert.equal(c0.courseId, "<id>");
-  assert.equal(c0.clazzId, "<id>");
-  assert.equal(c0.cpi, "<cpi>");
+  assert.equal(c0.courseId, "268000001");
+  assert.equal(c0.clazzId, "158000001");
+  assert.equal(c0.cpi, "900000001");
   assert.equal(c0.title, "机器学习");
   /**
    * href 是课程的真实入口 URL（2026-11-06 加）。
@@ -62,18 +62,18 @@ test("解析课程列表", () => {
    */
   assert.equal(
     c0.href,
-    "https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=<id>&clazzid=<id>&cpi=<cpi>&ismooc2=1",
+    "https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=268000001&clazzid=158000001&cpi=900000001&ismooc2=1",
   );
   /** raw 是该课程的列表块原文（诊断用）。 */
-  assert.ok(c0.raw.includes("<id>"));
+  assert.ok(c0.raw.includes("268000001"));
   assert.equal(cs[1]?.title, "离散数学");
 });
 
 const TREE_HTML = `
 <html><body>
-  <input id="courseId" value="<id>">
-  <input id="clazzId" value="<id>">
-  <input id="cpi" value="<cpi>">
+  <input id="courseId" value="265000001">
+  <input id="clazzId" value="151000001">
+  <input id="cpi" value="900000001">
   <input id="enc" value="f66378fa31dac7ccfb2cfae6233ad906">
   <div class="chapter_item" id="">
     <div class="catalog_name newCatalog_name"><a class="clicktitle"><span title="第一单元">第一单元</span></a></div>
@@ -89,9 +89,9 @@ const TREE_HTML = `
 test("解析章节树 + 课程级 enc", () => {
   const t = parseChapterTree(TREE_HTML);
   assert.equal(t.enc, "f66378fa31dac7ccfb2cfae6233ad906");
-  assert.equal(t.courseId, "<id>");
-  assert.equal(t.clazzId, "<id>");
-  assert.equal(t.cpi, "<cpi>");
+  assert.equal(t.courseId, "265000001");
+  assert.equal(t.clazzId, "151000001");
+  assert.equal(t.cpi, "900000001");
   assert.equal(t.chapters.length, 2);
   assert.equal(t.chapters[0]?.chapterId, "1210560267");
   assert.equal(t.chapters[0]?.title, "第一课时");

@@ -2157,7 +2157,7 @@ eadChaptersFromDom 读活的 DOM。
                 "probeModifiable",
                 org.json.JSONObject()
                     .put("refs", org.json.JSONArray(refs.toString()))
-                    .put("cpi", state.homeworks.firstNotNullOfOrNull { it.ref?.cpi } ?: "<cpi>")
+                    .put("cpi", state.homeworks.firstNotNullOfOrNull { it.ref?.cpi } ?: "")
                     .toString(),
             )
             }

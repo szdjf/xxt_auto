@@ -92,3 +92,13 @@ tools/_quiz_url_probe*
 .workbuddy/memory/
 recon/live/
 tools/_read_phone_list.py
+tools/_stu*
+tools/_readfull*
+tools/_readtest*
+tools/_spd.log
+tools/_tgt2.json
+tools/_tl.png
+tools/_v37.png
+tools/_w4.png
+tools/_chapter_block.txt
+tools/_fetch_chapters.py

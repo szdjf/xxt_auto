@@ -100,14 +100,14 @@ test("详情页 URL 拼装正确", () => {
       taskrefId: "55377301",
       courseId: "<id>",
       clazzId: "<id>",
-      userId: "<uid-A>",
+      userId: "100000001",
       encTask: "593efc64",
       vx: "0",
     },
-    "<cpi>",
+    "900000001",
   );
   assert.ok(url.startsWith("https://mooc1-api.chaoxing.com/mooc-ans/work/phone/task-work?"));
   assert.ok(url.includes("taskrefId=55377301"));
   assert.ok(url.includes("enc_task=593efc64"));
-  assert.ok(url.includes("cpi=<cpi>"));
+  assert.ok(url.includes("cpi=900000001"));
 });
