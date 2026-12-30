@@ -91,3 +91,4 @@ tools/_openread.py
 tools/_quiz_url_probe*
 .workbuddy/memory/
 recon/live/
+tools/_read_phone_list.py
