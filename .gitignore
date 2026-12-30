@@ -73,3 +73,21 @@ tools/bdpan-storage/
 # Python ����
 __pycache__/
 *.pyc
+
+# ── 隐私保护：含 cookie/学籍/校园网/真实姓名的侦察与调试产物，永不入库 ──
+tools/_cookies*
+tools/_ck2.db
+tools/_cookies.db
+tools/_phone_list.xml
+tools/_list_cache.xml
+tools/_full*.log
+tools/_q*.log
+tools/_card*
+tools/_course_mid.html
+tools/_quiz_api*
+tools/_read_preview.html
+tools/_diag*.py
+tools/_openread.py
+tools/_quiz_url_probe*
+.workbuddy/memory/
+recon/live/
